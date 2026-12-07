@@ -8,6 +8,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { isCorrectAnswer, type QuizQuestion } from '@/lib/whisper-quiz';
+import { quizBankSchema } from '@/lib/env';
 
 const q = (answers: string[]): QuizQuestion => ({
   id: 'test',
@@ -56,4 +57,13 @@ test('a blank submission never matches, even against a blank answer', () => {
 test('does not match on a substring or a prefix', () => {
   assert.equal(isCorrectAnswer('bla', q(['black'])), false);
   assert.equal(isCorrectAnswer('blackish', q(['black'])), false);
+});
+
+// The id travels inside the dot-separated token, so a `.` in it splits the
+// token wrong and that question can never be answered.
+test('quiz ids are restricted to the token-safe alphabet', () => {
+  const parsed = quizBankSchema.safeParse([
+    { id: 'a.b', question: 'q?', answers: ['x'] },
+  ]);
+  assert.equal(parsed.success, false);
 });

@@ -17,7 +17,7 @@
 // task, since the real one throws outside a Next request scope.
 import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { LEGACY_URL, SITE_URL, WHISPER_EMAIL } from '@/lib/constants';
+import { SITE_URL, WHISPER_EMAIL } from '@/lib/constants';
 import { stub } from '@/tests/alias-hook.mjs';
 import { afterTasks } from '@/tests/fakes/next-server';
 import { setR2 } from '@/tests/fakes/r2';
@@ -144,13 +144,12 @@ async function token(quizId = QUIZ_ID, minted = Date.now() - 4000): Promise<stri
 function post(opts: {
   body: Record<string, unknown>;
   ip: string;
-  origin?: string;
 }): InstanceType<typeof NextRequest> {
   return new NextRequest(`${SITE_URL}/api/whisper`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
-      origin: opts.origin ?? SITE_URL,
+      origin: SITE_URL,
       'x-vercel-forwarded-for': opts.ip,
     },
     body: JSON.stringify(opts.body),
@@ -211,19 +210,6 @@ for (const [name, answer] of [
     assertNothingSpent();
   });
 }
-
-test('a legacy submission over quota never reaches proxycheck', async () => {
-  limiter.answer = (prefix) => ({ success: prefix !== 'whisper-legacy' });
-  const res = await POST(
-    post({
-      body: { token: await token('!legacy'), message: 'hello there' },
-      ip: '203.0.113.4',
-      origin: LEGACY_URL,
-    })
-  );
-  assert.equal(res.status, 429);
-  assert.equal(proxyCalls, 0);
-});
 
 for (const [name, answer] of [
   ['denied', () => Response.json({ status: 'denied', message: 'queries exhausted' })],
