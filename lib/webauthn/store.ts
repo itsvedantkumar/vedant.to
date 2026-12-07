@@ -103,16 +103,23 @@ export async function listCredentials(): Promise<StoredCredential[]> {
   return records.filter((c): c is StoredCredential => c !== null);
 }
 
+/**
+ * One transaction: verify trusts the record alone, so a failure part-way would
+ * leave a credential that logs in but is missing from the index, where the UI
+ * cannot show, count or delete it.
+ *
+ * The counter key is seeded with the record and any suspension is cleared, so a
+ * re-enrolled credential id never inherits a stale counter or a clone-suspect
+ * flag from whatever used that id before.
+ */
 export async function saveCredential(cred: StoredCredential): Promise<void> {
-  const client = db();
-  await client.set(credKey(cred.id), cred);
-  // Seed the counter key with the record, so a re-enrolled credential id can
-  // never inherit a stale counter from a previous registration.
-  await client.set(ctrKey(cred.id), cred.counter);
-  // Same reasoning for suspension: a re-enrolled id must start trusted, not
-  // inherit a clone-suspect flag left behind by whatever used this id before.
-  await client.del(suspKey(cred.id));
-  await client.sadd(CREDS_SET, cred.id);
+  await db()
+    .multi()
+    .set(credKey(cred.id), cred)
+    .set(ctrKey(cred.id), cred.counter)
+    .del(suspKey(cred.id))
+    .sadd(CREDS_SET, cred.id)
+    .exec();
 }
 
 /**
@@ -171,8 +178,9 @@ return 1
 
 /**
  * The exact rule BUMP_COUNTER_LUA implements, in TypeScript so it can be tested.
- * The Lua is the atomic implementation; this is the specification. Change one
- * and you must change the other — `tests/counter.test.ts` locks the table.
+ * The Lua is the atomic implementation; this is the specification.
+ * `tests/counter.test.ts` locks the table, and `tests/integration/redis-cas.test.ts`
+ * runs the Lua against a real Redis over the same table.
  */
 export function counterAdvances(current: number, next: number): boolean {
   if ((next > 0 || current > 0) && next <= current) return false;
@@ -207,21 +215,37 @@ export async function bumpCounter(
 }
 
 /**
- * Atomically remove an id from the index, returning 1 if it was present.
- * Callers that need a "never delete the last credential" guard must remove
- * first and re-add on regret — a read-then-delete check races with a concurrent
- * delete of a different credential and can empty the set.
+ * Remove a credential unless it is the last one, in one atomic script.
+ *
+ * The last-credential rule cannot be a check followed by a delete: two
+ * concurrent deletes of different ids both pass the check and empty the set.
+ * Removing first and re-adding on refusal leaves the set briefly empty, and an
+ * empty set is exactly what enrollment reads as "no passkeys yet". Redis runs
+ * this script atomically, so no reader ever sees the set without the id unless
+ * the removal really happened.
+ *
+ * Returns 1 removed, 0 refused as the last credential, -1 not in the set.
  */
-export async function unlinkCredentialId(id: string): Promise<number> {
-  return db().srem(CREDS_SET, id);
-}
+const REMOVE_CREDENTIAL_LUA = `
+if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 0 then return -1 end
+if ARGV[2] ~= '1' and redis.call('SCARD', KEYS[1]) <= 1 then return 0 end
+redis.call('SREM', KEYS[1], ARGV[1])
+redis.call('DEL', KEYS[2], KEYS[3], KEYS[4])
+return 1
+`;
 
-export async function relinkCredentialId(id: string): Promise<void> {
-  await db().sadd(CREDS_SET, id);
-}
-
-export async function deleteCredentialRecord(id: string): Promise<void> {
-  await db().del(credKey(id), ctrKey(id), suspKey(id));
+export async function removeCredential(
+  id: string,
+  allowLast: boolean
+): Promise<'removed' | 'last' | 'missing'> {
+  const result = await db().eval(
+    REMOVE_CREDENTIAL_LUA,
+    [CREDS_SET, credKey(id), ctrKey(id), suspKey(id)],
+    [id, allowLast ? '1' : '0']
+  );
+  if (result === 1) return 'removed';
+  if (result === 0) return 'last';
+  return 'missing';
 }
 
 export async function putChallenge(

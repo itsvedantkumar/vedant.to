@@ -1,6 +1,7 @@
 /**
  * Out-of-band alerts for anything that changes who can reach /keystatic.
- * Best-effort: never throws, never blocks the caller's result.
+ * Best-effort: never throws, so routes schedule it with `after()` and answer
+ * without waiting on the mail.
  * Node runtime only.
  */
 
@@ -16,16 +17,20 @@ export async function notifySecurityEvent(subject: string, text: string): Promis
   const mail = mailEnv();
   const toEmail = mail.KEYSTATIC_ALERT_EMAIL ?? mail.WHISPER_TO_EMAIL;
   if (!resend || !toEmail) return;
-  await resend.emails
+  // Resend reports API failures (bad key, unverified domain, quota) as a
+  // returned `error`, not a rejection. Only its name and status are logged.
+  const { error } = await resend.emails
     .send({
       from: SECURITY_EMAIL,
       to: toEmail,
       subject: `[${SITE_HOST}] ${subject}`,
       text,
     })
-    .catch((err: unknown) => {
-      console.error('[keystatic-auth] alert email failed:', err);
-    });
+    .catch((err: unknown) => ({ error: err }));
+  if (error) {
+    const { name, statusCode } = error as { name?: unknown; statusCode?: unknown };
+    console.error('[keystatic-auth] alert email failed:', { name, statusCode });
+  }
 }
 
 /**
