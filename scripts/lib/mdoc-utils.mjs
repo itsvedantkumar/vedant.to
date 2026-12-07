@@ -55,7 +55,9 @@ export function splitByFencedCode(body) {
     if (!inFence) {
       const fenceMatch = line.match(/^(`{3,}|~{3,})/);
       if (fenceMatch) {
-        segments.push({ type: 'text', lines: current, startLine: segStart });
+        if (current.length > 0) {
+          segments.push({ type: 'text', lines: current, startLine: segStart });
+        }
         current = [line];
         segStart = i;
         inFence = true;

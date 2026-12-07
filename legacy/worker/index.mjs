@@ -53,9 +53,11 @@ const contentType = (key) =>
 
 const bad = (message) => new Response(message, { status: 400, headers: { 'content-type': 'text/plain' } });
 
-/** Inclusive `from-to` pairs, in the order given. Returns null when unusable. */
+/**
+ * Inclusive `from-to` pairs of a spec already matched against RANGE_SPEC, in
+ * the order given. Returns null when unusable.
+ */
 function parseRanges(spec, size) {
-  if (!RANGE_SPEC.test(spec)) return null;
   const pairs = spec.split(',').map((p) => p.split('-').map(Number));
   if (pairs.length > MAX_RANGES) return null;
   let total = 0;
@@ -68,10 +70,14 @@ function parseRanges(spec, size) {
   return { pairs, total };
 }
 
-async function serveMirror(request, env, url) {
+async function serveMirror(request, env, ctx, url) {
   const key = url.pathname.slice(1);
   if (!key || key.includes('..')) return bad('bad key');
+  const spec = url.searchParams.get('range');
+  if (spec !== null && !RANGE_SPEC.test(spec)) return bad('bad range');
 
+  // Only the path and `range` decide the bytes; any other query parameter
+  // (Framer's `?width=`, or junk) would otherwise force a fresh R2 read each.
   // Framer names these files by a hash of *its* content, and the mirror
   // rewrites that content under the same name, so the filename is not a
   // truthful cache key. MIRROR_VERSION is a digest of the mirror manifest, set
@@ -79,7 +85,8 @@ async function serveMirror(request, env, url) {
   // actually reach visitors. Without it the edge serves the pre-rewrite bytes
   // for a year, which is exactly how the Framer editor-bar leak survived its
   // own fix once already.
-  const keyUrl = new URL(url);
+  const keyUrl = new URL(url.pathname, url.origin);
+  if (spec !== null) keyUrl.searchParams.set('range', spec);
   keyUrl.searchParams.set('__v', env.MIRROR_VERSION ?? '0');
   const cacheKey = new Request(keyUrl.toString(), { method: 'GET' });
 
@@ -90,19 +97,19 @@ async function serveMirror(request, env, url) {
   const object = await env.MIRROR.get(key);
   if (!object) return new Response('not found', { status: 404 });
 
-  const body = new Uint8Array(await object.arrayBuffer());
-  const spec = url.searchParams.get('range');
-
-  let payload = body;
+  let payload = object.body;
+  let length = object.size;
   if (spec !== null) {
-    const parsed = parseRanges(spec, body.length);
+    const parsed = parseRanges(spec, object.size);
     if (!parsed) return bad('bad range');
+    const body = new Uint8Array(await object.arrayBuffer());
     payload = new Uint8Array(parsed.total);
     let at = 0;
     for (const [from, to] of parsed.pairs) {
       payload.set(body.subarray(from, to + 1), at);
       at += to - from + 1;
     }
+    length = parsed.total;
   }
 
   const response = new Response(payload, {
@@ -112,12 +119,12 @@ async function serveMirror(request, env, url) {
       // the versioned icon modules the same way this Worker once did, so the
       // stored metadata is not trustworthy for them.
       'content-type': contentType(key),
-      'content-length': String(payload.length),
+      'content-length': String(length),
       'cache-control': IMMUTABLE,
       'x-content-type-options': 'nosniff',
     },
   });
-  if (request.method === 'GET') await cache.put(cacheKey, response.clone());
+  if (request.method === 'GET') ctx.waitUntil(cache.put(cacheKey, response.clone()));
   return response;
 }
 
@@ -127,7 +134,13 @@ export default {
       return new Response('method not allowed', { status: 405, headers: { allow: 'GET, HEAD' } });
     }
     const url = new URL(request.url);
-    if (url.pathname.startsWith(MIRROR_PREFIX)) return serveMirror(request, env, url);
+    // The API token cannot turn on the zone's "Always Use HTTPS", so the
+    // upgrade happens here; it is why every request runs through the Worker.
+    if (url.protocol === 'http:') {
+      url.protocol = 'https:';
+      return Response.redirect(url.toString(), 301);
+    }
+    if (url.pathname.startsWith(MIRROR_PREFIX)) return serveMirror(request, env, ctx, url);
 
     const res = await env.ASSETS.fetch(request);
     // The archive duplicates writing that also lives on the main site; keep it

@@ -35,6 +35,9 @@ const ASSETS_DIR = join(ROOT, 'legacy/assets');
 const ORIGIN = (process.env.LEGACY_ORIGIN ?? site.legacyUrl).replace(/\/$/, '');
 const RUNTIME = process.argv.includes('--runtime');
 const CONCURRENCY = 8;
+// Exact pin: a 0.x CLI changes flags between minors, and npx --yes would
+// otherwise run whatever release is newest.
+const AGENT_BROWSER = 'agent-browser@0.45.0';
 
 /** A host named in the served HTML means the rewrite missed something. */
 const FORBIDDEN_IN_HTML = [
@@ -143,13 +146,15 @@ async function checkRobotsAnd404() {
   console.log('\nrobots + 404');
   const robots = await fetch(`${ORIGIN}/robots.txt`);
   const body = await robots.text();
-  if (robots.status !== 200 || !/^\s*Disallow:\s*\/\s*$/m.test(body)) {
+  // Crawlers must reach the pages to see their noindex; a blanket Disallow
+  // leaves the URLs indexable from the main site's links.
+  if (robots.status !== 200 || /^\s*Disallow:\s*\/\s*$/m.test(body)) {
     fail(
       'robots.txt',
       `status ${robots.status}, body ${JSON.stringify(body.slice(0, 80))}`
     );
   } else {
-    ok('robots.txt disallows everything');
+    ok('robots.txt lets crawlers reach the noindex');
   }
 
   const missing = await fetch(`${ORIGIN}/this-route-does-not-exist`);
@@ -265,28 +270,28 @@ function checkRuntime(list) {
   // The request log is per session and survives navigation, so anything opened
   // before this point, by checkForms or by hand, would be read as the first
   // route's traffic. Start from empty or the first route inherits it.
-  spawnSync('npx', ['--yes', 'agent-browser', 'close', '--all'], { stdio: 'ignore' });
-  spawnSync('npx', ['--yes', 'agent-browser', 'network', 'requests', '--clear'], {
+  spawnSync('npx', ['--yes', AGENT_BROWSER, 'close', '--all'], { stdio: 'ignore' });
+  spawnSync('npx', ['--yes', AGENT_BROWSER, 'network', 'requests', '--clear'], {
     stdio: 'ignore',
   });
   const offenders = new Map();
   const rendered = new Map();
   list.forEach((route, i) => {
-    spawnSync('npx', ['--yes', 'agent-browser', 'open', ORIGIN + route], {
+    spawnSync('npx', ['--yes', AGENT_BROWSER, 'open', ORIGIN + route], {
       stdio: 'ignore',
     });
     // Every detail page ships the same empty shell; its content arrives from a
     // CMS blob after hydration. Reading the rendered text is the only way to
     // tell a working archive from 58 identical blank pages, all of which
     // answer 200.
-    const text = spawnSync('npx', ['--yes', 'agent-browser', 'read'], {
+    const text = spawnSync('npx', ['--yes', AGENT_BROWSER, 'read'], {
       encoding: 'utf8',
       maxBuffer: 32 * 1024 * 1024,
     });
     rendered.set(route, (text.stdout ?? '').trim());
     // `--clear` empties the buffer before printing, so read and clear are two
     // calls, not one (same trap as scripts/legacy-mirror.mjs).
-    const res = spawnSync('npx', ['--yes', 'agent-browser', 'network', 'requests'], {
+    const res = spawnSync('npx', ['--yes', AGENT_BROWSER, 'network', 'requests'], {
       encoding: 'utf8',
       maxBuffer: 32 * 1024 * 1024,
     });
@@ -295,12 +300,12 @@ function checkRuntime(list) {
         offenders.set(route, [...(offenders.get(route) ?? []), host]);
       }
     }
-    spawnSync('npx', ['--yes', 'agent-browser', 'network', 'requests', '--clear'], {
+    spawnSync('npx', ['--yes', AGENT_BROWSER, 'network', 'requests', '--clear'], {
       stdio: 'ignore',
     });
     if ((i + 1) % 10 === 0) console.log(`  ${i + 1}/${list.length}`);
   });
-  spawnSync('npx', ['--yes', 'agent-browser', 'close', '--all'], { stdio: 'ignore' });
+  spawnSync('npx', ['--yes', AGENT_BROWSER, 'close', '--all'], { stdio: 'ignore' });
 
   if (offenders.size === 0) ok('no route requested Framer or an analytics vendor');
   else
@@ -340,12 +345,12 @@ function checkRuntime(list) {
  */
 function checkForms() {
   console.log('\nforms');
-  spawnSync('npx', ['--yes', 'agent-browser', 'open', `${ORIGIN}/`], { stdio: 'ignore' });
+  spawnSync('npx', ['--yes', AGENT_BROWSER, 'open', `${ORIGIN}/`], { stdio: 'ignore' });
   const probe =
     '(async()=>{await new Promise(r=>setTimeout(r,2500));' +
     'var f=[...document.querySelectorAll("form")];' +
     'return JSON.stringify({total:f.length,wired:f.filter(x=>x.dataset.legacyWired).length})})()';
-  const res = spawnSync('npx', ['--yes', 'agent-browser', 'eval', probe], {
+  const res = spawnSync('npx', ['--yes', AGENT_BROWSER, 'eval', probe], {
     encoding: 'utf8',
   });
   // agent-browser prints the eval result as a JSON-encoded string, so the

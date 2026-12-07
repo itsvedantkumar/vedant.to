@@ -38,6 +38,9 @@ const PREFIX = 'fr-mirr/';
 const DRY = process.argv.includes('--dry');
 const FORCE = process.argv.includes('--force');
 const CONCURRENCY = 8;
+// Exact pin: npx --yes would otherwise fetch the newest 4.x and run it with
+// CLOUDFLARE_API_TOKEN in its environment.
+const WRANGLER = 'wrangler@4.169.1';
 
 const bucket = process.env.R2_BUCKET_NAME;
 if (!bucket) {
@@ -113,7 +116,7 @@ async function upload(file) {
 
   const { code, stderr } = await run([
     '--yes',
-    'wrangler@4',
+    WRANGLER,
     'r2',
     'object',
     'put',
