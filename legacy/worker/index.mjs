@@ -49,9 +49,16 @@ const CONTENT_TYPES = {
  * never renders.
  */
 const contentType = (key) =>
-  CONTENT_TYPES[key.replace(/@[\d.]+$/, '').split('.').pop().toLowerCase()] ?? 'application/octet-stream';
+  CONTENT_TYPES[
+    key
+      .replace(/@[\d.]+$/, '')
+      .split('.')
+      .pop()
+      .toLowerCase()
+  ] ?? 'application/octet-stream';
 
-const bad = (message) => new Response(message, { status: 400, headers: { 'content-type': 'text/plain' } });
+const bad = (message) =>
+  new Response(message, { status: 400, headers: { 'content-type': 'text/plain' } });
 
 /**
  * Inclusive `from-to` pairs of a spec already matched against RANGE_SPEC, in
@@ -131,7 +138,10 @@ async function serveMirror(request, env, ctx, url) {
 export default {
   async fetch(request, env, ctx) {
     if (request.method !== 'GET' && request.method !== 'HEAD') {
-      return new Response('method not allowed', { status: 405, headers: { allow: 'GET, HEAD' } });
+      return new Response('method not allowed', {
+        status: 405,
+        headers: { allow: 'GET, HEAD' },
+      });
     }
     const url = new URL(request.url);
     // The API token cannot turn on the zone's "Always Use HTTPS", so the
@@ -140,7 +150,8 @@ export default {
       url.protocol = 'https:';
       return Response.redirect(url.toString(), 301);
     }
-    if (url.pathname.startsWith(MIRROR_PREFIX)) return serveMirror(request, env, ctx, url);
+    if (url.pathname.startsWith(MIRROR_PREFIX))
+      return serveMirror(request, env, ctx, url);
 
     const res = await env.ASSETS.fetch(request);
     // The archive duplicates writing that also lives on the main site; keep it

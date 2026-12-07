@@ -1,5 +1,4 @@
 node_modules
-.claude
 .context
 .next
 out
@@ -9,4 +8,4 @@ content
 public
 *.mdoc
 .audit/
-legacy
+legacy/site

@@ -3,36 +3,42 @@ updates:
   - package-ecosystem: npm
     directory: /
     schedule:
-      interval: weekly
-    # A pulled malicious release usually dies within a week; semgrep wants at least 7 days.
+      interval: monthly
+    # A pulled malicious release usually dies within a week.
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 10
+    ignore:
+      # Tracks the Node major in `engines`.
+      - dependency-name: '@types/node'
+        update-types: ['version-update:semver-major']
+      # eslint-config-next's react, import and jsx-a11y plugins peer eslint ^9.
+      - dependency-name: 'eslint'
+        update-types: ['version-update:semver-major']
+      # eslint-config-next peers typescript <6.1.0.
+      - dependency-name: 'typescript'
+        update-types: ['version-update:semver-major']
     groups:
+      # Every security fix in one PR instead of one per package.
+      security:
+        applies-to: security-updates
+        patterns:
+          - '*'
       # React ecosystem must move together — peer deps break if split across PRs.
       # `next` belongs in this group: Next 16 requires React 19, so a split into
       # two PRs leaves each one red in isolation and neither can be merged.
       react:
+        applies-to: version-updates
         patterns:
           - 'next'
+          - 'eslint-config-next'
           - 'react'
           - 'react-dom'
           - '@types/react'
           - '@types/react-dom'
       # Batch all other low-risk updates into one PR to cut noise.
       minor-and-patch:
+        applies-to: version-updates
         update-types:
           - minor
           - patch
-  - package-ecosystem: github-actions
-    directory: /
-    schedule:
-      interval: weekly
-    # A pulled malicious release usually dies within a week; semgrep wants at least 7 days.
-    cooldown:
-      default-days: 7
-    groups:
-      # One PR for all action bumps instead of one per action.
-      github-actions:
-        patterns:
-          - '*'

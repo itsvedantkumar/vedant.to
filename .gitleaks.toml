@@ -1,11 +1,16 @@
 # Extends the default ruleset. site.config.mjs holds public identity only
 # (name, domain, handles, contact addresses); its `linkedin:` handle trips
 # the linkedin-client-id rule, which matches any short quoted string after
-# the word. Allowlist that one line shape, not the file.
+# the word. Allowlist that one line shape, in that file, for that rule only:
+# every other rule still scans site.config.mjs. `[[allowlists]]` with
+# `targetRules` needs gitleaks >= 8.25.
 [extend]
 useDefault = true
 
-[allowlist]
+[[allowlists]]
+description = "site.config.mjs linkedin handle trips linkedin-client-id"
+condition = "AND"
+targetRules = ["linkedin-client-id"]
 regexTarget = "line"
 regexes = ['''^\s*linkedin: '[A-Za-z0-9._-]+',?\s*$''']
 paths = ['''^site\.config\.mjs$''']
