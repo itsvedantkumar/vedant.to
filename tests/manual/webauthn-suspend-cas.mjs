@@ -38,7 +38,7 @@
  *
  *   brew install redis
  *   redis-server --port 6397 --save '' --appendonly no --daemonize yes
- *   node --experimental-strip-types --import ./tests/alias-loader.mjs tests/manual/webauthn-suspend-cas.mjs
+ *   node --experimental-strip-types --import ./tests/setup.mjs tests/manual/webauthn-suspend-cas.mjs
  *   redis-cli -p 6397 shutdown
  */
 import http from 'node:http';

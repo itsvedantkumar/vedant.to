@@ -10,7 +10,7 @@
  *
  *   brew install redis
  *   redis-server --port 6399 --save '' --appendonly no --daemonize yes
- *   node --experimental-strip-types --import ./tests/alias-loader.mjs tests/manual/redis-cas.mjs
+ *   node --experimental-strip-types --import ./tests/setup.mjs tests/manual/redis-cas.mjs
  *   redis-cli -p 6399 shutdown
  *
  * The last case is the one that matters: it asserts that concurrent assertions
