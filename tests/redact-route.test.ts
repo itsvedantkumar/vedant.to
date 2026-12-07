@@ -2,6 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { register } from 'node:module';
+import { SITE_URL } from '@/lib/constants';
 
 register(
   'data:text/javascript,' +
@@ -14,13 +15,9 @@ register(
   import.meta.url
 );
 
-// Non-production so the localhost origin below is accepted and a missing
-// Redis degrades to "no limiter" instead of 503 (the 503 branch is asserted
-// separately by flipping NODE_ENV).
-Object.assign(process.env, { NODE_ENV: 'test' });
-delete process.env.UPSTASH_REDIS_REST_URL;
-delete process.env.UPSTASH_REDIS_REST_TOKEN;
-
+// The preload sets NODE_ENV=test and strips Redis, so the localhost origin
+// below is accepted and a missing Redis degrades to "no limiter" instead of
+// 503 (the 503 branch is asserted separately by flipping NODE_ENV).
 const { encryptLine } = await import('@/lib/redact');
 const PASSWORD = 'misery loves tests';
 const TEXT = 'secret line';
@@ -115,13 +112,9 @@ test('oversized body is 413', async () => {
 test('production without Redis fails closed with 503', async () => {
   Object.assign(process.env, { NODE_ENV: 'production' });
   try {
-    const res = await POST(
-      post({ id: 'birthday', password: PASSWORD }, 'https://example.com')
-    );
-    // Either the origin check (site origin differs in tests) or the Redis
-    // check must refuse; what matters is that no 200 is possible.
-    assert.ok(res.status === 503 || res.status === 403);
-    assert.notEqual(res.status, 200);
+    const res = await POST(post({ id: 'birthday', password: PASSWORD }, SITE_URL));
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), { error: 'unavailable' });
   } finally {
     Object.assign(process.env, { NODE_ENV: 'test' });
   }

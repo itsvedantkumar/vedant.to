@@ -18,7 +18,7 @@
  *
  *   brew install redis
  *   redis-server --port 6398 --save '' --appendonly no --daemonize yes
- *   node --experimental-strip-types --import ./tests/alias-loader.mjs tests/manual/basic-auth-throttle.mjs
+ *   node --experimental-strip-types --import ./tests/setup.mjs tests/manual/basic-auth-throttle.mjs
  *   redis-cli -p 6398 shutdown
  *
  * The peek-then-spend case is the one that matters: with a budget of N it
