@@ -18,7 +18,7 @@ export default async function QuotesPage() {
     <div>
       <h1 className="font-medium text-2xl mb-10 tracking-tight">Quotes</h1>
       {quotes.length === 0 && (
-        <p className="text-gray-400 dark:text-gray-500">Nothing here yet.</p>
+        <p className="text-gray-500 dark:text-zinc-400">Nothing here yet.</p>
       )}
       <div className="space-y-8">
         {quotes.map(({ slug, entry }) => (

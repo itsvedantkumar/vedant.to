@@ -14,3 +14,9 @@
  */
 export const FOCUS_RING =
   'focus:outline-hidden focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-400 focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-zinc-950 rounded-xs';
+
+// Every in-text link (post bodies, home, sidequests). Blue-600 and gray-400
+// clear AA 4.5:1 on the white and zinc-950 pages; the underline is what tells
+// a link from body text (WCAG 1.4.1), so it is drawn in both themes.
+export const TEXT_LINK =
+  'text-blue-600 underline underline-offset-2 hover:text-blue-700 dark:text-gray-400 dark:hover:text-gray-300 dark:decoration-zinc-500';
