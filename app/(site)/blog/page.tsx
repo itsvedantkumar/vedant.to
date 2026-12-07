@@ -6,8 +6,8 @@ import { FOCUS_RING } from '@/lib/styles';
 
 export const metadata = createMetadata({
   title: 'Blog',
-  description:
-    'Writing on building products, software engineering, and ideas worth sharing.',
+  // The section's name on the old site; the posts are essays, not tech writing.
+  description: 'Ramblings & essays.',
   path: '/blog',
 });
 

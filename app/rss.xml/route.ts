@@ -1,5 +1,5 @@
 import { FEED_CACHE_CONTROL, escapeXml, getSortedFeedItems } from '@/lib/feed-utils';
-import { SITE_URL, SITE_NAME } from '@/lib/constants';
+import { SITE_URL, SITE_NAME, SITE_DESCRIPTION } from '@/lib/constants';
 
 // Next 15 and later no longer statically cache GET route handlers by default; the feed
 // is build-time content, so opt back into static generation.
@@ -15,7 +15,7 @@ export async function GET() {
   <channel>
     <title>${SITE_NAME}</title>
     <link>${SITE_URL}</link>
-    <description>My portfolio, blog, and personal website.</description>
+    <description>${escapeXml(SITE_DESCRIPTION)}</description>
     <language>en-us</language>
     <lastBuildDate>${lastBuildDate}</lastBuildDate>
     <atom:link href="${SITE_URL}/rss.xml" rel="self" type="application/rss+xml" />

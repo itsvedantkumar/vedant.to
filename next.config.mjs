@@ -1,6 +1,9 @@
+import { readdirSync } from 'node:fs';
+
 import { withPostHogConfig } from '@posthog/nextjs-config';
 
-import { assetsHost, siteHost } from './site.config.mjs';
+import { escapeRegExp } from './scripts/regex.mjs';
+import { assetsHost, site, siteHost } from './site.config.mjs';
 
 const isProd = process.env.NODE_ENV === 'production';
 
@@ -28,6 +31,59 @@ const PUBLIC_CSP = [
   "object-src 'none'",
 ].join('; ');
 
+// Framer slug -> the slug its post was migrated under.
+const LEGACY_RENAMES = {
+  'indian-food-chai-soft-power': 'indian-food-chai-and-soft-power',
+  'religion-socially-accepted-cult-with-prolonged-brainwashing-imposition':
+    'religion-socially-accepted-cult-with-prolonged-brainwashing-and-imposition',
+};
+
+const slugsIn = (dir, ext) =>
+  readdirSync(new URL(dir, import.meta.url))
+    .filter((f) => f.endsWith(ext))
+    .map((f) => f.slice(0, -ext.length));
+
+// path-to-regexp syntax, which a `source` must carry as literal text.
+const literal = (path) => path.replace(/[()*+?:{}\\]/g, '\\$&');
+// encodeURIComponent keeps ( ), which a destination would compile as a group.
+const encodeSegment = (s) =>
+  encodeURIComponent(s).replace(
+    /[!'()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+
+// Old Framer blog URLs. A post migrated under its old slug serves itself; a
+// renamed one 308s to its new slug; every other one 307s to the archive, so
+// the next build that finds it migrated drops the redirect.
+function legacyRedirects() {
+  const live = new Set(slugsIn('./content/posts/', '.mdoc'));
+  const archived = slugsIn('./legacy/site/blog/', '.html').filter(
+    (s) => !live.has(s) && !(s in LEGACY_RENAMES)
+  );
+  return [
+    ...Object.entries(LEGACY_RENAMES).map(([from, to]) => ({
+      source: `/blog/${from}`,
+      destination: `/blog/${to}`,
+      permanent: true,
+    })),
+    // Browsers send a non-ASCII slug percent-encoded; the decoded form covers
+    // a router that matches after decoding. ASCII slugs have one form.
+    ...archived.flatMap((s) =>
+      [...new Set([encodeURIComponent(s), s])].map((form) => ({
+        source: `/blog/${literal(form)}`,
+        destination: `${site.legacyUrl}/blog/${encodeSegment(s)}`,
+        permanent: false,
+      }))
+    ),
+    { source: '/poetry', destination: `${site.legacyUrl}/poetry`, permanent: false },
+    {
+      source: '/poetry/:slug',
+      destination: `${site.legacyUrl}/poetry/:slug`,
+      permanent: false,
+    },
+  ];
+}
+
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   // ZAP baseline flagged `x-powered-by: Next.js` on 404 responses. Nothing needs it.
@@ -44,19 +100,22 @@ const nextConfig = {
   },
   async redirects() {
     return [
+      // Production answers on the site host only; the *.vercel.app aliases of
+      // a production deployment would otherwise serve a duplicate site.
+      // Previews keep their own hosts.
+      ...(process.env.VERCEL_ENV === 'production'
+        ? [
+            {
+              source: '/:path*',
+              missing: [{ type: 'host', value: escapeRegExp(siteHost) }],
+              destination: `${site.url}/:path*`,
+              permanent: true,
+            },
+          ]
+        : []),
       {
         source: '/cal',
         destination: 'https://calendar.app.google/nB6tr8kyTD2mwkCa8',
-        permanent: false,
-      },
-      {
-        source: '/admin',
-        destination: '/keystatic',
-        permanent: false,
-      },
-      {
-        source: '/admin/:path*',
-        destination: '/keystatic/:path*',
         permanent: false,
       },
       {
@@ -64,6 +123,7 @@ const nextConfig = {
         destination: '/daily/7-august-2026',
         permanent: true,
       },
+      ...legacyRedirects(),
     ];
   },
   // PostHog reverse proxy. instrumentation-client.ts sends to /ingest, which
@@ -99,21 +159,6 @@ const nextConfig = {
         headers: [{ key: 'Content-Security-Policy', value: PUBLIC_CSP }],
       },
       {
-        source: '/api/keystatic(.*)',
-        headers: [
-          { key: 'X-Content-Type-Options', value: 'nosniff' },
-          { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
-          ...(isProd
-            ? [
-                {
-                  key: 'Strict-Transport-Security',
-                  value: 'max-age=63072000; includeSubDomains; preload',
-                },
-              ]
-            : []),
-        ],
-      },
-      {
         source: '/keystatic(.*)',
         headers: [
           { key: 'X-Content-Type-Options', value: 'nosniff' },
@@ -128,10 +173,6 @@ const nextConfig = {
               ]
             : []),
         ],
-      },
-      {
-        source: '/admin(.*)',
-        headers: [{ key: 'X-Content-Type-Options', value: 'nosniff' }],
       },
       {
         source: '/((?!keystatic).*)',

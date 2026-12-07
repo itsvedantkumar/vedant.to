@@ -30,10 +30,28 @@ test('post metadata and JSON-LD default to the static card', () => {
   const schema = articleSchema({
     title: 'X',
     description: 'd',
-    slug: 'x',
+    path: '/blog/x',
     publishedAt: '2025-01-01',
   });
   assert.equal(schema.image, card);
+});
+
+test('a daily entry JSON-LD names its own URL and card', () => {
+  const schema = articleSchema({
+    title: 'D',
+    description: 'd',
+    path: '/daily/7-june-2026',
+    publishedAt: '2026-06-07',
+  });
+  assert.equal(schema.mainEntityOfPage, `${SITE_URL}/daily/7-june-2026`);
+  assert.equal(schema.image, `${SITE_URL}/og/daily/7-june-2026`);
+});
+
+test('a cover image does not claim the generated card dimensions', () => {
+  const cover = 'https://cdn.example.com/c.webp';
+  const meta = createMetadata({ title: 'T', description: 'd', path: '/p', image: cover });
+  assert.deepEqual(meta.openGraph?.images, [{ url: cover, alt: 'T' }]);
+  assert.deepEqual(meta.twitter?.images, [cover]);
 });
 
 test('absolute https:// URL passes through unchanged', () => {

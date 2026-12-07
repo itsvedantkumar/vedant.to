@@ -22,7 +22,8 @@ export const person = {
 interface ArticleSchemaInput {
   title: string;
   description: string;
-  slug: string;
+  /** Canonical path, e.g. "/blog/<slug>" or "/daily/<slug>". */
+  path: string;
   publishedAt: string;
   updatedAt?: string | null;
   image?: string;
@@ -33,14 +34,13 @@ interface ArticleSchemaInput {
 export function articleSchema({
   title,
   description,
-  slug,
+  path,
   publishedAt,
   updatedAt,
   image,
   wordCount,
   minutes,
 }: ArticleSchemaInput) {
-  const path = `/blog/${slug}`;
   const url = `${SITE_URL}${path}`;
   const safeIso = (s: string | null | undefined) => {
     const d = new Date(s ?? '');

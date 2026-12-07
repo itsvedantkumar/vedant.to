@@ -1,11 +1,12 @@
 // Covers the site's critical invariant: a post with draft: true (or no
 // publishedAt) must never appear on the live site or in any feed. Two layers:
 //
-// 1. The filter/sort behavior of getPublishedPosts (lib/posts.ts) and
-//    getPublishedDailyEntries (lib/daily.ts), exercised against in-memory
-//    fixtures. The Keystatic reader is the filesystem boundary, so it is
-//    stubbed via a module hook (same idiom as tests/guard.test.ts) — the
-//    filter and sort under test run unmodified.
+// 1. The filter/sort behavior of getPublishedPosts / getPublishedPost
+//    (lib/posts.ts) and getPublishedDailyEntries / getPublishedDailyEntry
+//    (lib/daily.ts), exercised against in-memory fixtures. The Keystatic
+//    reader is the filesystem boundary, so it is stubbed via a module hook
+//    (same idiom as tests/guard.test.ts) — the filters under test run
+//    unmodified.
 // 2. A static source sweep asserting every file in app/ and lib/ that lists
 //    the posts or daily collections goes through those two functions. This is
 //    what catches a new feed/listing route that calls the reader directly and
@@ -29,10 +30,12 @@ const readerStub =
   'data:text/javascript,' +
   encodeURIComponent(
     `const get = (key) => globalThis[key] ?? [];
+     const one = (key) => async (slug) =>
+       get(key).find((r) => r.slug === slug)?.entry ?? null;
      export const reader = {
        collections: {
-         posts: { all: async () => get('__draftInvariantPosts') },
-         daily: { all: async () => get('__draftInvariantDaily') },
+         posts: { all: async () => get('__draftInvariantPosts'), read: one('__draftInvariantPosts') },
+         daily: { all: async () => get('__draftInvariantDaily'), read: one('__draftInvariantDaily') },
        },
      };`
   );
@@ -53,8 +56,8 @@ register(
   import.meta.url
 );
 
-const { getPublishedPosts } = await import('@/lib/posts');
-const { getPublishedDailyEntries } = await import('@/lib/daily');
+const { getPublishedPost, getPublishedPosts } = await import('@/lib/posts');
+const { getPublishedDailyEntry, getPublishedDailyEntries } = await import('@/lib/daily');
 
 // publishedAt/date are typed `string` (isRequired in keystatic.config.ts), so
 // "missing" is representable only as the empty string — which is exactly the
@@ -129,6 +132,18 @@ test('posts: sorted newest-first by publishedAt', async () => {
   assert.deepEqual(slugs, ['newest', 'middle', 'oldest']);
 });
 
+test('posts: one post by slug is null when draft, undated or missing', async () => {
+  setPosts([
+    post('live', '2025-01-01', false),
+    post('secret', '2025-02-01', true),
+    post('undated', '', false),
+  ]);
+  assert.equal((await getPublishedPost('live'))?.title, 'Title for live');
+  assert.equal(await getPublishedPost('secret'), null);
+  assert.equal(await getPublishedPost('undated'), null);
+  assert.equal(await getPublishedPost('nope'), null);
+});
+
 // --- getPublishedDailyEntries ------------------------------------------------
 
 test('daily: draft: true is excluded even with date set', async () => {
@@ -150,6 +165,18 @@ test('daily: sorted newest-first by date', async () => {
   setDaily([daily('old', '2024-03-03', false), daily('new', '2025-08-08', false)]);
   const slugs = (await getPublishedDailyEntries()).map((e) => e.slug);
   assert.deepEqual(slugs, ['new', 'old']);
+});
+
+test('daily: one entry by slug is null when draft, undated or missing', async () => {
+  setDaily([
+    daily('live', '2025-01-01', false),
+    daily('secret', '2025-01-02', true),
+    daily('undated', '', false),
+  ]);
+  assert.equal((await getPublishedDailyEntry('live'))?.date, '2025-01-01');
+  assert.equal(await getPublishedDailyEntry('secret'), null);
+  assert.equal(await getPublishedDailyEntry('undated'), null);
+  assert.equal(await getPublishedDailyEntry('nope'), null);
 });
 
 // --- consumer sweep ----------------------------------------------------------

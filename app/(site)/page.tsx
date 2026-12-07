@@ -5,7 +5,7 @@ import { getPublishedPosts } from '@/lib/posts';
 import { getRecentDailyEntries } from '@/lib/daily';
 import { createMetadata } from '@/lib/metadata';
 import { formatDate } from '@/lib/date';
-import { FOCUS_RING } from '@/lib/styles';
+import { FOCUS_RING, TEXT_LINK } from '@/lib/styles';
 
 export const metadata: Metadata = {
   ...createMetadata({
@@ -31,10 +31,7 @@ export default async function Home() {
         <h1 className="font-medium text-2xl tracking-tight mb-2">{SITE_NAME}</h1>
         <p className="text-gray-600 dark:text-zinc-400">{SITE_DESCRIPTION}</p>
         <p className="mt-2">
-          <Link
-            href="/sidequests"
-            className="text-blue-500 hover:text-blue-700 dark:text-gray-400 dark:hover:text-gray-300 dark:underline dark:underline-offset-2 dark:decoration-gray-800"
-          >
+          <Link href="/sidequests" className={TEXT_LINK}>
             Crazy things I&apos;ve done
           </Link>
         </p>
