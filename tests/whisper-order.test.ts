@@ -23,7 +23,7 @@ import { afterTasks } from '@/tests/fakes/next-server';
 import { setR2 } from '@/tests/fakes/r2';
 import { limiter, resetLimiter } from '@/tests/fakes/ratelimit';
 import { setRedis } from '@/tests/fakes/redis';
-import { mails } from '@/tests/fakes/resend';
+import { mails, setSendResult } from '@/tests/fakes/resend';
 
 type SetOpts = { nx?: boolean; ex?: number };
 
@@ -114,6 +114,7 @@ beforeEach(() => {
   fake.reset();
   puts.length = 0;
   mails.length = 0;
+  setSendResult();
   afterTasks.length = 0;
   proxyCalls = 0;
   proxyAnswer = () => Response.json({ status: 'ok' });
@@ -270,6 +271,28 @@ test('the mail goes out after the response', async () => {
   assert.equal(afterTasks.length, 1);
   await Promise.all(afterTasks.map((task) => task()));
   assert.equal(mails.length, 1);
+});
+
+test('a mail Resend refuses is logged, and the stored message still answers ok', async () => {
+  setSendResult({ data: null, error: { name: 'rate_limit_exceeded', message: 'x' } });
+  const res = await POST(post({ body: submission(await token()), ip: '203.0.113.8' }));
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true });
+  const logged: unknown[][] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => void logged.push(args);
+  try {
+    await Promise.all(afterTasks.map((task) => task()));
+  } finally {
+    console.error = original;
+  }
+  assert.equal(mails.length, 1);
+  assert.deepEqual(logged, [
+    [
+      '[whisper] email send failed:',
+      { name: 'rate_limit_exceeded', statusCode: undefined },
+    ],
+  ]);
 });
 
 test('a valid token is single-use', async () => {
