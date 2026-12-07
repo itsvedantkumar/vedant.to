@@ -1,11 +1,11 @@
 // The one file to edit when you fork this site. Everything that names the
 // owner, the domain, or an account derives from here: lib/constants.ts for
-// TypeScript, next.config.mjs and scripts/*.mjs directly, and workflows via
-// `node scripts/site.mjs <key>`. `npm run check` fails if any of these values
-// is hardcoded anywhere else (scripts/check-identity.mjs).
+// TypeScript, next.config.mjs and scripts/*.mjs directly. `npm run check`
+// fails if any of these values is hardcoded anywhere else
+// (scripts/check-identity.mjs).
 //
-// Plain ESM on purpose: a .mjs config, a shell script and a YAML workflow
-// cannot import a TypeScript module.
+// Plain ESM on purpose: next.config.mjs and the Node scripts cannot import a
+// TypeScript module.
 
 export const site = {
   /** Short name shown in the title bar, nav, feeds and PWA. */

@@ -8,11 +8,12 @@
  * Two deliberate choices:
  *
  * 1. **Lazy, per access group, never memoised.** A single eager `parse()` at
- *    import time would run during `next build`, where the real secrets do not
- *    exist (CI and .claude/verify.sh build with three Keystatic placeholders and
- *    nothing else) — a build failure that says nothing about the code. Reading
- *    per call also keeps the live-read semantics the tests depend on: several
- *    swap env vars around a call and expect the next call to see the change.
+ *    import time would run during `next build`, where the real secrets may not
+ *    exist (a build needs only the three Keystatic variables, and previews get
+ *    placeholders for those) — a build failure that says nothing about the
+ *    code. Reading per call also keeps the live-read semantics the tests
+ *    depend on: several swap env vars around a call and expect the next call
+ *    to see the change.
  *    This module never caches; callers that snapshot an accessor's result in a
  *    module-level const (lib/redis.ts, lib/r2.ts, lib/webauthn/config.ts) keep
  *    the load-time behaviour they had before this module existed.
@@ -95,9 +96,9 @@ const redisSchema = z.object({
 export type RedisEnv = { url: string; token: string };
 
 /**
- * Null unless BOTH halves are present, matching lib/redis.ts's contract: seven
- * modules import that client, including proxy.ts, and a throw here would 500
- * the auth gate rather than degrade it.
+ * Null unless BOTH halves are present, matching lib/redis.ts's contract: the
+ * routes and limiters that import that client degrade on null, and a throw
+ * here would 500 them instead.
  */
 export function redisEnv(): RedisEnv | null {
   const env = parseGroup('redis', redisSchema);

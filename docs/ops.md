@@ -1,19 +1,20 @@
-# Ops Worker
+# Ops
 
-Backups and health checks run on a Cloudflare Worker, `ops/worker/index.mjs`, instead of
-GitHub Actions. Actions has been billing-locked since 2026-09-03 and the lock is permanent,
-so these jobs moved somewhere that does not depend on it. `security.yml` is still in the
-repo but never runs for the same reason; `.githooks/pre-push` already runs `gitleaks`,
-`osv-scanner` and `zizmor` locally on every push.
+Scheduled jobs run on a Cloudflare Worker, `ops/worker/index.mjs`. GitHub Actions is not
+used.
 
 ## What runs where
 
-| Job        | Where                                   | Schedule                       | Does                                                                                                                                                                                                                                                                                                                                                                     |
-| ---------- | --------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Backup     | `ops/worker/index.mjs`, `runBackup`     | daily 03:17 UTC                | Fetches the tarball of `main` from `codeload.github.com`, writes it to the private backup bucket as `backups/repo-YYYY-MM-DD.tar.gz`, prunes copies older than 30 days (only after today's copy is stored, and never below the newest 7), and mirrors the public asset bucket into `r2-assets/` in the same bucket.                                                      |
-| Health     | `ops/worker/index.mjs`, `runHealth`     | 00:20, 06:20, 12:20, 18:20 UTC | Probes `/`, `/blog`, `/rss.xml`, `/feed.json`, `/sitemap.xml`, `/robots.txt`, checks the homepage response contains the site name, and reads the newest status of the latest `Production` deployment from the GitHub Deployments API. Emails once through Resend when it starts failing, once when it recovers. State lives at `health/state.json` in the backup bucket. |
-| IndexNow   | `scripts/indexnow.mjs`, npm `postbuild` | every production build         | Pings IndexNow with every public URL. Runs only when `VERCEL_ENV=production` (or `INDEXNOW_FORCE=1`), so local, preview and CI builds skip it. The key is whichever `public/<32 hex>.txt` file exists.                                                                                                                                                                   |
-| Link check | `npm run links`                         | manual, no schedule            | Runs `lychee` over `content/**/*.mdoc` and README.md. Run it yourself before a release.                                                                                                                                                                                                                                                                                  |
+| Job        | Where                                         | Schedule                       | Does                                                                                                                                                                                                                                                                                                                                                                     |
+| ---------- | --------------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Backup     | `ops/worker/index.mjs`, `runBackup`           | daily 03:17 UTC                | Fetches the tarball of `main` from `codeload.github.com`, writes it to the private backup bucket as `backups/repo-YYYY-MM-DD.tar.gz`, prunes copies older than 30 days (only after today's copy is stored, and never below the newest 7), and mirrors the public asset bucket into `r2-assets/` in the same bucket.                                                      |
+| Health     | `ops/worker/index.mjs`, `runHealth`           | 00:20, 06:20, 12:20, 18:20 UTC | Probes `/`, `/blog`, `/rss.xml`, `/feed.json`, `/sitemap.xml`, `/robots.txt`, checks the homepage response contains the site name, and reads the newest status of the latest `Production` deployment from the GitHub Deployments API. Emails once through Resend when it starts failing, once when it recovers. State lives at `health/state.json` in the backup bucket. |
+| Image sync | `scripts/sync-images-to-r2.mjs`, Vercel build | every production build         | Converts `public/images/{posts,daily}/` to WebP and uploads what R2 lacks under `i/`. Skips on preview builds; fails the build when production has images but no `R2_*` credentials.                                                                                                                                                                                     |
+| IndexNow   | `scripts/indexnow.mjs`, npm `postbuild`       | every production build         | Pings IndexNow with every public URL. Runs only when `VERCEL_ENV=production` (or `INDEXNOW_FORCE=1`), so local and preview builds skip it. The key is whichever `public/<32 hex>.txt` file exists.                                                                                                                                                                       |
+| Link check | `npm run links`                               | manual                         | Runs `lychee` (`brew install lychee`) over `content/**/*.mdoc` and README.md.                                                                                                                                                                                                                                                                                            |
+
+What the backup does not cover: the whisper bucket (`WHISPER_BUCKET_NAME`). Reader messages
+exist only there and in the notification mail.
 
 ## Limits
 
@@ -24,8 +25,7 @@ cursor 1,000 keys a page; the asset mirror then copies changed objects (a get an
 until the budget is spent, and logs how many are left as `mirrorPending`. A large batch of
 changed assets converges over a few days instead of failing in one run. A listing that cannot
 finish inside the budget stops, and the run reports it as a failure and emails. The tarball
-fetch is capped at 100 MB (`MAX_TARBALL_BYTES`); a repo bigger than that needs a different
-approach.
+fetch is capped at 100 MB (`MAX_TARBALL_BYTES`).
 
 ## Alerts
 
@@ -38,10 +38,9 @@ The health run reads
 `GET api.github.com/repos/<repo>/deployments?environment=Production&per_page=1` and then that
 deployment's `/statuses?per_page=1`, unauthenticated. A newest status of `failure` or `error`
 is a failing line (`deploy: latest Production deployment failure (<sha>)`): a failed build
-leaves the previous deploy serving, so the route probes alone stay green. This is the check
-whose absence let production deploys fail for three months unnoticed. Any other answer from
-GitHub (rate limit, outage) skips the check rather than failing it. A new deploy that is still
-building counts as recovered.
+leaves the previous deploy serving, so the route probes alone stay green. Any other answer
+from GitHub (rate limit, outage) skips the check rather than failing it. A new deploy that is
+still building counts as recovered.
 
 Pruning never runs on a day the snapshot failed, so a fetch that keeps failing cannot age every
 copy out; the backup-failed email fires instead.
@@ -68,9 +67,6 @@ npx --yes wrangler@4.169.1 secret put RESEND_API_KEY --config ops/worker/wrangle
 `ALERT_TO` is not a secret. It comes from `site.email.securityContact` in `site.config.mjs`
 and is baked into the generated config on every deploy, alongside `ALERT_FROM`.
 
-First forced run, 2026-09-03: `backups/repo-2026-09-03.tar.gz`, 760773 bytes, both the
-backup and health crons finished green.
-
 ## Run it by hand
 
 ```sh
@@ -96,22 +92,22 @@ Each run logs one JSON line, `{"job": "backup", ...}` or `{"job": "health", ...}
 enough in it to see what happened without re-running the job: bytes written, objects pruned,
 mirrored and still pending, or which checks failed.
 
-## What was dropped, and why
+## Secrets
 
-Four scheduled workflows were deleted: `backup.yml`, `health.yml`, `indexnow.yml`,
-`links.yml`. All four needed GitHub Actions, which is permanently billing-locked. What they
-did, and where it lives now:
+App secrets live in Vercel env, set for Production only. Preview has only build
+placeholders for `KEYSTATIC_GITHUB_CLIENT_ID`, `KEYSTATIC_GITHUB_CLIENT_SECRET` and
+`KEYSTATIC_SECRET`. Rotate one from the repo root, linked once with
+`npx --yes vercel@59.11.0 link --yes --project <project>` (writes the gitignored `.vercel/`):
 
-- Health's "prod lags main" check is gone. It needed a Vercel token to compare the deployed
-  commit against `main`. The health run's deployment-status check covers the failure that
-  matters (a production build that failed) without any token.
-- Backup's git tags (`backup/YYYY-MM-DD`) and workflow artifacts are gone. Git history
-  already covers the same ground: the tag pointed at a commit already reachable from `main`,
-  and the artifact held the same content the repo already tracks.
-- Link checking is unscheduled. Run `npm run links` yourself before a release; it needs
-  `lychee` (`brew install lychee`).
-- IndexNow moved from a push-triggered workflow to a `postbuild` script, so it fires on the
-  build that actually goes live rather than on every push to `main`.
+```sh
+npx --yes vercel@59.11.0 env rm NAME production -y
+openssl rand -hex 32 | tr -d '\n' | npx --yes vercel@59.11.0 env add NAME production --sensitive
+npx --yes vercel@59.11.0 redeploy <production deployment url>
+```
+
+A sensitive value cannot be read back from Vercel; keep any value you will need again (the
+whisper quiz, the redacted-lines map) in a password manager. The ops Worker's only secret is
+`RESEND_API_KEY` (see [Deploy](#deploy)).
 
 ## Redacted lines (/sidequests)
 
@@ -119,19 +115,26 @@ Password-gated bullets are served by `POST /api/redact`. The ciphertext lives
 only in the `REDACTED_LINES` env var (Vercel, production, sensitive), never in
 the repo or the page, so there is nothing to brute force offline. scrypt
 (128 MiB per guess) plus Upstash rate limits (5 attempts per IP per hour,
-60 site-wide, spent atomically before the key derivation) bound online guessing; without Redis the route answers 503.
+60 site-wide, spent atomically before the key derivation) bound online guessing; without
+Redis the route answers 503 in production.
 
-Add or rotate a line:
+Add or rotate a line, from the linked repo root. `read -s` keeps the password and the
+current map out of shell history; `read` keeps the plaintext out of it too.
 
 ```sh
-REDACT_PASSWORD='<password>' node scripts/redact.mjs <id> "<text>" > /tmp/lines.json
-# merge into the existing map first if other ids exist: REDACTED_LINES='<current json>'
-# (a sensitive var cannot be read back from Vercel: keep the map in a password manager;
-# the script refuses a malformed existing map)
-cd /tmp/vlink && npx --yes vercel@59.1.4 env rm REDACTED_LINES production -y
-printf '%s' "$(cat /tmp/lines.json)" | npx --yes vercel@59.1.4 env add REDACTED_LINES production --sensitive
-npx --yes vercel@59.1.4 redeploy <prod url>
+read -rs REDACT_PASSWORD && export REDACT_PASSWORD # the gate password
+read -rs REDACTED_LINES && export REDACTED_LINES   # current map from the password manager; empty for the first line
+read -r TEXT                                       # the line's plaintext
+lines=$(node scripts/redact.mjs <id> "$TEXT")
+npx --yes vercel@59.11.0 env rm REDACTED_LINES production -y
+printf '%s' "$lines" | npx --yes vercel@59.11.0 env add REDACTED_LINES production --sensitive
+npx --yes vercel@59.11.0 redeploy <production deployment url>
+printf '%s\n' "$lines"                             # store this map in the password manager
+unset REDACT_PASSWORD REDACTED_LINES TEXT lines
 ```
+
+`<id>` matches `[a-z0-9-]{1,64}`. The script merges into the existing map and refuses a
+malformed one rather than drop its lines.
 
 The page references a line by id: `<Redacted id="birthday" />`. One password
 covers every line: a correct guess returns all of them, so the password is only
@@ -145,7 +148,8 @@ used to amplify load.
 The site that preceded this one was built in Framer. It is preserved verbatim at
 `site.legacyUrl` by a second Cloudflare Worker, `legacy/worker/index.mjs`, deployed as
 `<site-host>-legacy`. It shares nothing with the Next.js app. It has its own Worker, its own
-domain, and its own copy of every asset, and Framer is not in the serving path at all.
+domain, and its own copy of every asset, and Framer is not in the serving path at all. The
+Worker redirects `http:` to `https:` and sends `x-robots-tag: noindex, nofollow`.
 
 | Piece          | Where                      | Notes                                                                         |
 | -------------- | -------------------------- | ----------------------------------------------------------------------------- |
@@ -162,6 +166,9 @@ R2_BUCKET_NAME=<assets bucket> npm run legacy:deploy
 npm run legacy:verify -- --runtime          # against the deployed origin
 ```
 
+`legacy:deploy` binds the archive's hostname to the Worker when `CLOUDFLARE_API_TOKEN` is set;
+otherwise bind it by hand under Workers > Settings > Domains & Routes.
+
 `legacy:verify` is the acceptance test, and it runs against the live origin rather than
 `legacy/` on disk, because the failures worth catching are the ones the Worker introduces: a
 mirror key that never got uploaded, a `?range=` answer of the wrong length, a page that still
@@ -171,16 +178,15 @@ including the malformed-range 400s. `--runtime` adds the slow headless-browser p
 the only one that can see a request made after hydration.
 
 `legacy:upload` goes through `wrangler r2 object put`, not the S3 client
-`scripts/sync-images-to-r2.mjs` uses, because wrangler authenticates with the Cloudflare API
-token this machine already has and the S3-compatible R2 credentials are empty here. It skips
-a file whose hash is unchanged in `legacy/assets-manifest.json`; pass `--force` if the bucket
+`scripts/sync-images-to-r2.mjs` uses, so it needs only the Cloudflare API token. It skips a
+file whose hash is unchanged in `legacy/assets-manifest.json`; pass `--force` if the bucket
 and the manifest ever disagree. That manifest is gitignored, like `legacy/assets/` itself, so
 a fresh clone starts with neither and `legacy:mirror` rebuilds both.
 
 `legacy:mirror` drives a headless browser (`npx agent-browser`) over every route to discover
-assets, because Framer builds some URLs at runtime that appear in no file you can fetch. The
-icon components are the ones that bit me. It caches that list in `legacy/runtime-assets.txt`, so
-`npm run legacy:mirror -- --no-runtime` reuses it and skips the slow pass.
+assets, because Framer builds some URLs at runtime that appear in no file you can fetch. It
+caches that list in `legacy/runtime-assets.txt`, so `npm run legacy:mirror -- --no-runtime`
+reuses it and skips the slow pass.
 
 ### The things that will bite you
 
@@ -205,27 +211,21 @@ The replacement is `<legacyUrl>/fr-mirr/`, which is 30 bytes, the same as the or
 `scripts/legacy-mirror.mjs` asserts this and refuses to run otherwise. Changing `legacyUrl`
 in `site.config.mjs` means changing the `fr-mirr` segment to compensate.
 
-**The archive still had a way to reach Framer that no string search could find.** The
-rewrite replaces literal URLs, and every `framerusercontent.com` string in `legacy/**` is
-gone, verified. But `script_main.*.mjs` did
-`await import('https://framer.com/edit/init.mjs')`, Framer's on-page editor bar. That module
-loads `framer.com/m/phosphor-icons/<Icon>.js`, and those fetch the real icon components
-straight from `framerusercontent.com`. So every route reached Framer through code that
-exists in no file you can rewrite. `scripts/legacy-mirror.mjs` now swaps that import for a
-`data:` URL exporting a no-op `createEditorBar`, and swaps the `api.framer.com/forms/v1/`
-form action for a dead path on our own origin. Only the network view catches this class of
-leak, which is why `npm run legacy:verify -- --runtime` exists and why its request blocklist
-is wider than its HTML one. `framer.com` has to stay legal in the markup (the hidden badge
-links to it) while staying illegal on the wire.
+**Some Framer requests exist in no file.** `script_main.*.mjs` imports Framer's on-page
+editor bar (`framer.com/edit/init.mjs`), which loads icon components straight from
+`framerusercontent.com`. `scripts/legacy-mirror.mjs` swaps that import for a `data:` URL
+exporting a no-op `createEditorBar`, and swaps the `api.framer.com/forms/v1/` form action for
+a dead path on our own origin. Only the network view catches this class of leak, which is
+why `npm run legacy:verify -- --runtime` exists and why its request blocklist is wider than
+its HTML one. `framer.com` has to stay legal in the markup (the hidden badge links to it)
+while staying illegal on the wire.
 
 **Re-mirroring is not enough on its own; the edge has to be told.** Framer hash-names each
 file after its own content, the mirror rewrites that content under the same name, and the
 Worker serves it with `max-age=31536000, immutable`. A fix therefore sits in R2 while the
-edge keeps serving the pre-fix bytes. This is not hypothetical: the editor-bar fix above
-uploaded cleanly and `curl` still returned the old chunk. `scripts/legacy-deploy.mjs` sets
-`MIRROR_VERSION` to a digest of `legacy/assets-manifest.json`, and the Worker folds it into
-its `caches.default` key, so a deploy after a re-mirror invalidates exactly what changed.
-This account's API token cannot purge cache, so do not go looking for that button.
+edge keeps serving the pre-fix bytes. `scripts/legacy-deploy.mjs` sets `MIRROR_VERSION` to a
+digest of `legacy/assets-manifest.json`, and the Worker folds it into its `caches.default`
+key, so a deploy after a re-mirror invalidates exactly what changed.
 
 ### The archive's forms, and what that costs
 
@@ -243,11 +243,11 @@ the origin claim trustworthy. The quiz is this endpoint's real bot gate and this
 not have one.
 
 What bounds abuse on that path instead: the `whisper-legacy` limiter (2 per trusted IP per
-24h) charged _on top of_ the normal `whisper` limiter (3/24h), the VPN/datacenter block, the
-single-use token burn, the 3-second minimum token age, the honeypot, and the message dedup.
-An unverifiable `trustedIp` is refused outright in production on this path, unlike the gated
-one, because nothing else would stand in its way. Ceiling: two whispers per real egress IP
-per day.
+24h) charged _on top of_ the normal `whisper` limiter (3/24h), the site-wide cap of 50
+accepted messages a day, the VPN/datacenter block, the single-use token burn, the 3-second
+minimum token age, the honeypot, and the message dedup. An unverifiable `trustedIp` is
+refused outright in production on this path, unlike the gated one, because nothing else
+would stand in its way. Ceiling: two whispers per real egress IP per day.
 
 This is the tradeoff the owner accepted to keep the archive pixel-identical. If it stops
 being enough, add a quiz field to the two forms in `scripts/legacy-mirror.mjs` and accept a

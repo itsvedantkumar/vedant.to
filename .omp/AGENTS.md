@@ -1,0 +1,42 @@
+# Agent notes
+
+Personal site and blog. Next.js 16 App Router, React 19, TypeScript strict, Tailwind 4,
+Keystatic CMS. Node 24 (`.nvmrc`, `engines`), `"type": "module"`. Next 16 differs from
+older training data: read `node_modules/next/dist/docs/` before using a Next API.
+
+## Commands
+
+- `npm ci` once per checkout; it also sets `core.hooksPath` to `.githooks/`.
+- `npm run dev`: dev server. Keystatic runs in local mode and writes to `content/`.
+- `npm run build`: needs `KEYSTATIC_GITHUB_CLIENT_ID`, `KEYSTATIC_GITHUB_CLIENT_SECRET` and
+  `KEYSTATIC_SECRET` non-empty (placeholders work; the secret needs 32+ characters).
+- `npm run test:file -- tests/<name>.test.ts`: one test file. `npm test`: all unit tests.
+- `npm run test:integration`: Redis tests; needs `redis-server` on `PATH`.
+- `npm run lint` · `npm run typecheck` · `npm run format`.
+- `npm run check`: content audit + identity check + `eslint . --quiet` + unit tests. Vercel
+  runs `npm run check && npm run images:sync && npm run build`; a red step blocks the deploy.
+- `npm run verify`: `tsc --noEmit` + `check` + `prettier --check .`. The pre-push hook runs
+  it, then `gitleaks` and `osv-scanner` when installed. There is no other CI.
+
+## Rules
+
+- Identity: `site.config.mjs` is the only file that may contain the owner's name, domains,
+  handles or emails. Code imports them from there or from `lib/constants.ts`.
+  `scripts/check-identity.mjs` fails `npm run check` on a literal anywhere else, comments
+  and this file included.
+- Server env is read only through `lib/env.ts` accessors; `NEXT_PUBLIC_*` stay literal
+  `process.env.X`. A new variable goes in `.env.example` too (`tests/env-example.test.ts`).
+- Route input is parsed with the schemas in `lib/validation.ts`.
+- Drafts: use `getPublishedPost(s)` / `getPublishedDailyEntr(y|ies)`; never re-filter `draft`.
+- Test first: write the test, see it fail for the stated reason, then fix. Tests never reach
+  live services (`tests/setup.mjs` clears their variables).
+- Work in a git worktree per branch, cut from fresh `origin/main`; never in the main checkout.
+- Production failures are fixed forward. No force-push.
+
+## Docs
+
+- `README.md`: setup, gates, publishing, recovery.
+- `docs/auth.md`: `/keystatic` passkey gate and recovery runbook.
+- `docs/ops.md`: Workers, backups, health checks, secrets, redacted lines, legacy archive.
+- `docs/security.md`: scanners and allowlists.
+- `.env.example`: every environment variable.

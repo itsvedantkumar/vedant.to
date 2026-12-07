@@ -4,7 +4,7 @@
  * One rule: data crossing in from a client is `unknown` until a schema has
  * parsed it, and nothing past this module re-checks it. Handlers get a typed
  * value or a ready-made `NextResponse`; they never see a ZodError and never
- * have to `try`. See `.claude/` notes and lib/env.ts for the env-var half.
+ * have to `try`. See lib/env.ts for the env-var half.
  *
  * The 400 body is `{ error, issues }` where `issues` names the failing path and
  * the zod issue code only. Input values are NEVER echoed back — an error
@@ -174,7 +174,7 @@ export const authenticationResponseSchema = z.object({
   type: z.literal('public-key'),
 });
 
-export const registrationResponseSchema = z.object({
+const registrationResponseSchema = z.object({
   id: b64u,
   rawId: b64u,
   response: z.object({
