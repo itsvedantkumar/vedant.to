@@ -5,20 +5,21 @@
   "description": "Personal site and blog",
   "license": "MIT",
   "author": "Vedant Kumar",
+  "type": "module",
   "engines": {
-    "node": "22.x"
+    "node": "24.x"
   },
   "scripts": {
-    "dev": "next dev --turbo",
+    "dev": "next dev",
     "build": "next build",
     "start": "next start",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
-    "check": "tsc --noEmit && node scripts/audit-content.mjs && node scripts/check-identity.mjs && npm test",
-    "check:identity": "node scripts/check-identity.mjs",
-    "test": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --experimental-strip-types --import ./tests/setup.mjs --test --test-timeout=60000 tests/*.test.ts",
-    "test:file": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --experimental-strip-types --import ./tests/setup.mjs --test --test-timeout=60000",
-    "test:integration": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --experimental-strip-types --import ./tests/setup.mjs --test --test-timeout=60000 tests/integration/*.test.ts",
+    "check": "node scripts/audit-content.mjs && node scripts/check-identity.mjs && eslint . --quiet && npm test",
+    "verify": "tsc --noEmit && npm run check && prettier --check .",
+    "test": "node --experimental-strip-types --import ./tests/setup.mjs --test --test-timeout=60000 tests/*.test.ts",
+    "test:file": "node --experimental-strip-types --import ./tests/setup.mjs --test --test-timeout=60000",
+    "test:integration": "node --experimental-strip-types --import ./tests/setup.mjs --test --test-timeout=60000 tests/integration/*.test.ts",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "images:sync": "node scripts/sync-images-to-r2.mjs",
@@ -52,27 +53,20 @@
   "devDependencies": {
     "@posthog/nextjs-config": "1.11.0",
     "@tailwindcss/postcss": "^4.3.3",
-    "@types/node": "^22.0.0",
+    "@types/node": "^24.19.4",
     "@types/react": "^19.2.18",
     "@types/react-dom": "^19.2.5",
     "eslint": "^9.39.5",
     "eslint-config-next": "^16.4.6",
     "eslint-plugin-security": "^4.0.1",
     "postcss": "^8.5.26",
-    "postcss-load-config": "^6.0.1",
     "prettier": "^3.9.6",
     "sharp": "^0.35.6",
     "tailwindcss": "^4.3.3",
     "typescript": "^5.9.3"
   },
   "overrides": {
-    "postcss": {
-      ".": "^8.5.26",
-      "nanoid": "^3.3.18"
-    },
-    "@toeverything/y-indexeddb": {
-      "nanoid": "^5.1.16"
-    },
+    "postcss": "^8.5.26",
     "slate": "0.91.4"
   }
 }
