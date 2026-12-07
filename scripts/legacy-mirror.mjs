@@ -42,6 +42,10 @@ const OUT_SITE = join(ROOT, 'legacy/site');
 const OUT_ASSETS = join(ROOT, 'legacy/assets');
 const RUNTIME_CACHE = join(ROOT, 'legacy/runtime-assets.txt');
 
+// Exact pin: a 0.x CLI changes flags between minors, and npx --yes would
+// otherwise run whatever release is newest.
+const AGENT_BROWSER = 'agent-browser@0.45.0';
+
 const DRY = process.argv.includes('--dry');
 const NO_RUNTIME = process.argv.includes('--no-runtime');
 const SOURCE = (
@@ -150,12 +154,12 @@ function runtimeAssets(routes) {
   const found = new Set();
   routes.forEach((route, i) => {
     const url = SOURCE + route;
-    spawnSync('npx', ['--yes', 'agent-browser', 'open', url], { stdio: 'ignore' });
+    spawnSync('npx', ['--yes', AGENT_BROWSER, 'open', url], { stdio: 'ignore' });
     // `--clear` empties the buffer *before* printing, so read and clear are two
     // calls, not one.
     const res = spawnSync(
       'npx',
-      ['--yes', 'agent-browser', 'network', 'requests', '--filter', 'framerusercontent'],
+      ['--yes', AGENT_BROWSER, 'network', 'requests', '--filter', 'framerusercontent'],
       { encoding: 'utf8' }
     );
     for (const m of (res.stdout ?? '').matchAll(
@@ -163,13 +167,13 @@ function runtimeAssets(routes) {
     )) {
       found.add(m[0]);
     }
-    spawnSync('npx', ['--yes', 'agent-browser', 'network', 'requests', '--clear'], {
+    spawnSync('npx', ['--yes', AGENT_BROWSER, 'network', 'requests', '--clear'], {
       stdio: 'ignore',
     });
     if ((i + 1) % 10 === 0)
       log(`runtime pass ${i + 1}/${routes.length} routes, ${found.size} urls`);
   });
-  spawnSync('npx', ['--yes', 'agent-browser', 'close', '--all'], { stdio: 'ignore' });
+  spawnSync('npx', ['--yes', AGENT_BROWSER, 'close', '--all'], { stdio: 'ignore' });
   const list = [...found].sort();
   if (!DRY) writeFileSync(RUNTIME_CACHE, list.join('\n') + '\n');
   return list;
@@ -311,7 +315,8 @@ async function main() {
   log(`${pages.size} pages written to legacy/site`);
 
   if (!DRY) {
-    writeFileSync(join(OUT_SITE, 'robots.txt'), 'User-agent: *\nDisallow: /\n');
+    // Allow, not Disallow: a crawler has to fetch a page to see its noindex.
+    writeFileSync(join(OUT_SITE, 'robots.txt'), 'User-agent: *\nAllow: /\n');
   }
   log(DRY ? 'dry run, nothing written' : 'done');
 }

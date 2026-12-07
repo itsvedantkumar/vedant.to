@@ -18,6 +18,10 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { site, siteHost, legacyHost } from '../site.config.mjs';
 
+// Exact pin: npx --yes would otherwise fetch the newest 4.x and run it with
+// CLOUDFLARE_API_TOKEN in its environment.
+const WRANGLER = 'wrangler@4.169.1';
+
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const assets = process.env.R2_BUCKET_NAME;
 if (!assets) {
@@ -72,7 +76,9 @@ const config = {
     // /fr-mirr/ request with the archive's 404 page instead of running the
     // ?range= slicing. Everything goes through the Worker instead, which then
     // calls env.ASSETS.fetch() itself: a per-prefix list would leave the page
-    // requests bypassing the Worker, and with them the noindex header it adds.
+    // requests bypassing the Worker, and with them the noindex header it adds
+    // and the http: to https: redirect (the zone's "Always Use HTTPS" is off
+    // and the API token cannot turn it on).
     run_worker_first: true,
   },
   r2_buckets: [{ binding: 'MIRROR', bucket_name: assets }],
@@ -88,7 +94,7 @@ const config = {
 const out = resolve(root, 'legacy/worker/wrangler.generated.jsonc');
 writeFileSync(out, JSON.stringify(config, null, 2) + '\n');
 
-const args = ['--yes', 'wrangler@4', 'deploy', '--config', out, ...process.argv.slice(2)];
+const args = ['--yes', WRANGLER, 'deploy', '--config', out, ...process.argv.slice(2)];
 const res = spawnSync('npx', args, { stdio: 'inherit', cwd: root });
 if (res.status !== 0) process.exit(res.status ?? 1);
 

@@ -37,7 +37,7 @@ case "$ARCHIVE" in
       exit 1
     fi
 
-    # GitHub tarballs nest everything under <owner>-<repo>-<sha>/. Extract, then
+    # Codeload tarballs nest everything under one top directory (<repo>-main/). Extract, then
     # lift only the two trees we restore; the rest of the repo is ignored.
     mkdir "$TMPDIR/extract"
     tar xzf "$ARCHIVE" -C "$TMPDIR/extract"
