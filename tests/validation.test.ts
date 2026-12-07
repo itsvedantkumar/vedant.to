@@ -18,15 +18,8 @@ register(
 );
 
 const { z } = await import('zod');
-const {
-  parseInput,
-  parseJson,
-  parseSearchParams,
-  credentialIdSchema,
-  ogQuerySchema,
-  whisperBodySchema,
-  OG_DEFAULT_TITLE,
-} = await import('@/lib/validation');
+const { parseInput, parseJson, credentialIdSchema, whisperBodySchema } =
+  await import('@/lib/validation');
 
 const schema = z.object({ n: z.number() });
 
@@ -90,19 +83,6 @@ test('credentialIdSchema: rejects anything outside the base64url alphabet', () =
   assert.equal(parseInput({ id: '../../etc/passwd' }, credentialIdSchema).ok, false);
   assert.equal(parseInput({ id: '' }, credentialIdSchema).ok, false);
   assert.equal(parseInput({}, credentialIdSchema).ok, false);
-});
-
-test('ogQuerySchema: truncates instead of rejecting, and defaults when absent', () => {
-  const long = parseSearchParams(
-    new URLSearchParams({ title: 'x'.repeat(500) }),
-    ogQuerySchema
-  );
-  assert.equal(long.ok, true);
-  if (long.ok) assert.equal(long.data.title.length, 100);
-
-  const none = parseSearchParams(new URLSearchParams(), ogQuerySchema);
-  assert.equal(none.ok, true);
-  if (none.ok) assert.equal(none.data.title, OG_DEFAULT_TITLE);
 });
 
 test('whisperBodySchema: every optional field is type-checked, not just present', () => {

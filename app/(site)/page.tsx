@@ -3,7 +3,7 @@ import Link from 'next/link';
 import { SITE_NAME, SITE_DESCRIPTION } from '@/lib/constants';
 import { getPublishedPosts } from '@/lib/posts';
 import { getRecentDailyEntries } from '@/lib/daily';
-import { createMetadata, ogImageUrl } from '@/lib/metadata';
+import { createMetadata } from '@/lib/metadata';
 import { formatDate } from '@/lib/date';
 import { FOCUS_RING } from '@/lib/styles';
 
@@ -12,7 +12,6 @@ export const metadata: Metadata = {
     title: SITE_NAME,
     description: SITE_DESCRIPTION,
     path: '/',
-    image: ogImageUrl(SITE_NAME),
   }),
   // absolute bypasses the '%s — <site name>' template so the homepage title is not doubled
   title: { absolute: SITE_NAME },

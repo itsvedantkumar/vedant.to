@@ -1,8 +1,6 @@
 import './globals.css';
 import type { Metadata, Viewport } from 'next';
 import { Inter } from 'next/font/google';
-import { Analytics } from '@vercel/analytics/react';
-import { SpeedInsights } from '@vercel/speed-insights/next';
 import { siteSchema, person } from '@/lib/json-ld';
 import { ogImageUrl, FEED_TYPES } from '@/lib/metadata';
 import { EasterEgg } from '@/components/easter-egg';
@@ -36,12 +34,12 @@ export const metadata: Metadata = {
     siteName: SITE_NAME,
     locale: 'en_US',
     type: 'website',
-    images: [{ url: ogImageUrl(SITE_NAME), width: 1200, height: 630 }],
+    images: [{ url: ogImageUrl('/'), width: 1200, height: 630 }],
   },
   twitter: {
     card: 'summary_large_image',
     creator: TWITTER_HANDLE,
-    images: [ogImageUrl(SITE_NAME)],
+    images: [ogImageUrl('/')],
   },
   robots: { index: true, follow: true },
 };
@@ -63,8 +61,6 @@ export default function RootLayout({
         />
         {children}
         <EasterEgg />
-        <Analytics />
-        <SpeedInsights />
       </body>
     </html>
   );

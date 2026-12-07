@@ -1,7 +1,7 @@
 // schema.org JSON-LD, built automatically from existing data — no per-post
 // hand-mapping. Drop each into a <script type="application/ld+json"> tag.
 
-import { ogImageUrl } from './metadata';
+import { ogImageUrl } from '@/lib/metadata';
 import {
   SITE_URL,
   AUTHOR,
@@ -40,7 +40,8 @@ export function articleSchema({
   wordCount,
   minutes,
 }: ArticleSchemaInput) {
-  const url = `${SITE_URL}/blog/${slug}`;
+  const path = `/blog/${slug}`;
+  const url = `${SITE_URL}${path}`;
   const safeIso = (s: string | null | undefined) => {
     const d = new Date(s ?? '');
     return isNaN(d.getTime()) ? undefined : d.toISOString();
@@ -57,7 +58,7 @@ export function articleSchema({
     dateModified: modified,
     url,
     mainEntityOfPage: url,
-    image: image ?? ogImageUrl(title),
+    image: image ?? ogImageUrl(path),
     author: person,
     publisher: person,
     ...(wordCount ? { wordCount } : {}),

@@ -208,3 +208,12 @@ test('a real question can never take the reserved !legacy id', async () => {
   ]);
   assert.equal(parsed.success, false);
 });
+
+// The id travels inside the dot-separated token, so a `.` in it splits the
+// token wrong and that question can never be answered.
+test('quiz ids are restricted to the token-safe alphabet', async () => {
+  const parsed = quizBankSchema.safeParse([
+    { id: 'a.b', question: 'q?', answers: ['x'] },
+  ]);
+  assert.equal(parsed.success, false);
+});

@@ -3,9 +3,9 @@
 // stays same-origin and ad blockers do not see a third-party host.
 //
 // Credit discipline: production deploys only (previews stay silent), admin
-// routes dropped before send, surveys off, network timing off, replay inputs
-// masked. Sampling and the minimum replay duration live in the PostHog
-// project settings.
+// routes dropped before send, surveys off, network timing off, Do Not Track
+// honoured, replay inputs masked. Sampling and the minimum replay duration live
+// in the PostHog project settings.
 import posthog from 'posthog-js';
 import { isTrackedPath, pathnameOf, syncSessionRecording } from '@/lib/analytics';
 
@@ -22,6 +22,7 @@ if (key && enabled) {
     ui_host: 'https://us.posthog.com',
     defaults: '2026-05-30',
     person_profiles: 'identified_only',
+    respect_dnt: true,
     capture_pageleave: true,
     capture_exceptions: true,
     capture_performance: { web_vitals: true, network_timing: false },
@@ -29,7 +30,6 @@ if (key && enabled) {
     autocapture: { dom_event_allowlist: ['click', 'submit'] },
     session_recording: {
       maskAllInputs: true,
-      maskTextSelector: '[data-ph-mask]',
       recordCrossOriginIframes: false,
     },
     before_send: (event) => {

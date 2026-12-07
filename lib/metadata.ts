@@ -6,7 +6,7 @@ interface PageMetadataOptions {
   description: string;
   /** Canonical path, e.g. "/blog" */
   path: string;
-  /** Override OG image URL. Defaults to auto-generated from title. */
+  /** Override OG image URL. Defaults to the page's static card. */
   image?: string;
   /** For blog posts only */
   publishedAt?: string;
@@ -29,8 +29,9 @@ export const FEED_TYPES = {
   'application/feed+json': '/feed.json',
 } as const;
 
-export function ogImageUrl(title: string): string {
-  return `${SITE_URL}/api/og?title=${encodeURIComponent(title)}`;
+/** The page's static OG card, prerendered by app/og/[[...path]]/route.tsx. */
+export function ogImageUrl(path: string): string {
+  return `${SITE_URL}/og${path === '/' ? '' : path}`;
 }
 
 /**
@@ -55,7 +56,7 @@ export function createMetadata({
   updatedAt,
 }: PageMetadataOptions): Metadata {
   const url = `${SITE_URL}${path}`;
-  const ogImage = image ?? ogImageUrl(title);
+  const ogImage = image ?? ogImageUrl(path);
 
   return {
     title,
