@@ -35,6 +35,14 @@ function parseTexts(body: unknown): Record<string, string> | null {
 }
 
 /**
+ * The opened line. `ph-no-capture` is PostHog's replay blockClass and
+ * autocapture opt-out: the plaintext must never reach a recording.
+ */
+export function Reveal({ text }: { text: string }) {
+  return <span className="redacted-reveal ph-no-capture">{text}</span>;
+}
+
+/**
  * A line that only the server can reveal. The ciphertext is not in the page;
  * the password goes to /api/redact, which answers with every line that
  * password opens, or a 401.
@@ -91,9 +99,7 @@ export function Redacted({ id }: { id: string }) {
     setPhase('asking');
   }
 
-  if (text !== null) {
-    return <span className="redacted-reveal">{text}</span>;
-  }
+  if (text !== null) return <Reveal text={text} />;
 
   // A sibling's unlock pays for this line mid-typing, so this comes before the
   // phase checks: the form collapses back to a strip and the password the

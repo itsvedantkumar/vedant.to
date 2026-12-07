@@ -101,6 +101,8 @@ Add or rotate a line:
 ```sh
 REDACT_PASSWORD='<password>' node scripts/redact.mjs <id> "<text>" > /tmp/lines.json
 # merge into the existing map first if other ids exist: REDACTED_LINES='<current json>'
+# (a sensitive var cannot be read back from Vercel: keep the map in a password manager;
+# the script refuses a malformed existing map)
 cd /tmp/vlink && npx --yes vercel@59.1.4 env rm REDACTED_LINES production -y
 printf '%s' "$(cat /tmp/lines.json)" | npx --yes vercel@59.1.4 env add REDACTED_LINES production --sensitive
 npx --yes vercel@59.1.4 redeploy <prod url>

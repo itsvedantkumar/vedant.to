@@ -17,11 +17,11 @@ const DEV_EVAL = isProd ? '' : " 'unsafe-eval'";
 // intersected by the browser and break the CMS.
 const PUBLIC_CSP = [
   "default-src 'self'",
-  `script-src 'self' 'unsafe-inline' https://va.vercel-scripts.com${DEV_EVAL}`,
+  `script-src 'self' 'unsafe-inline'${DEV_EVAL}`,
   "style-src 'self' 'unsafe-inline'",
   `img-src 'self' blob: data: https://${assetsHost}`,
   "font-src 'self' data:",
-  "connect-src 'self' https://va.vercel-scripts.com",
+  "connect-src 'self'",
   "frame-ancestors 'none'",
   "base-uri 'self'",
   "form-action 'self'",

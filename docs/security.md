@@ -76,6 +76,3 @@ reports `kept .github/workflows/security.yml (differs from template)` instead of
 - SonarQube: needs a hosted server; semgrep covers static analysis without one.
 - husky / lefthook: git hooks. This repo gates locally through the Claude Stop hook
   (`.claude/verify.sh`), not git hooks.
-
-Follow-up: none of the 12 route handlers under `app/api/**` validate input with a schema
-(zod or similar) today; hand-validated. Worth closing separately from tooling.

@@ -1,14 +1,14 @@
 // Malformed-input coverage for every route handler that accepts external input.
 //
-// Each case below sends a body, query string or form field that is well-formed
+// Each case below sends a body or query string that is well-formed
 // JSON but wrong-typed, and asserts the handler answers 4xx from its schema
 // instead of carrying the value deeper. Before lib/validation.ts existed these
 // requests either got a status that described the wrong thing (401
 // "authentication failed" for a body that was never compared) or reached Redis
 // and came back 503 — i.e. the input was travelling past the boundary.
 //
-// Deliberately no Redis and no R2 here: the point is that validation rejects
-// before any I/O, so a handler that answers 400 has proven it never got there.
+// Deliberately no Redis here: the point is that validation rejects before any
+// I/O, so a handler that answers 400 has proven it never got there.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { register } from 'node:module';
@@ -36,11 +36,9 @@ register(
 // declares NODE_ENV readonly and a direct assignment fails tsc.)
 Object.assign(process.env, { NODE_ENV: 'test' });
 
-// Read at module scope by the routes and by lib/auth/guard.ts, so they have to
-// be set before the first import below.
+// Read at module scope by the routes and by lib/auth/guard.ts, so it has to be
+// set before the first import below.
 process.env.KEYSTATIC_SESSION_SECRET = 'test-session-secret-at-least-32-chars!!';
-process.env.UPLOAD_SECRET = 'test-upload-secret';
-process.env.R2_BUCKET_NAME = 'test-bucket';
 
 const { NextRequest } = await import('next/server');
 const { CHALLENGE_COOKIE, SESSION_COOKIE, signSession } =
@@ -51,7 +49,6 @@ const { POST: authVerifyPOST } =
   await import('@/app/api/auth/webauthn/authenticate/verify/route');
 const { DELETE: credentialsDELETE } =
   await import('@/app/api/auth/webauthn/credentials/route');
-const { POST: uploadPOST } = await import('@/app/api/upload/route');
 
 type Req = InstanceType<typeof NextRequest>;
 
@@ -154,53 +151,4 @@ test('credentials DELETE: missing id is still a 400', async () => {
     headers: { origin: ORIGIN, cookie: SESSION },
   });
   assert.equal((await credentialsDELETE(req)).status, 400);
-});
-
-// --- /api/upload -------------------------------------------------------------
-
-function uploadReq(form: FormData, headers: HeadersInit = {}): Req {
-  return new NextRequest('http://localhost:3000/api/upload', {
-    method: 'POST',
-    headers: {
-      'x-upload-secret': process.env.UPLOAD_SECRET ?? '',
-      ...Object.fromEntries(new Headers(headers)),
-    },
-    body: form,
-  });
-}
-
-test('upload: a text field where a file belongs is rejected', async () => {
-  const form = new FormData();
-  form.set('file', 'not-a-file');
-  const res = await uploadPOST(uploadReq(form));
-  assert.equal(res.status, 400);
-});
-
-test('upload: a disallowed mime type is rejected before any R2 call', async () => {
-  const form = new FormData();
-  form.set('file', new File(['<svg/>'], 'x.svg', { type: 'image/svg+xml' }));
-  assert.equal((await uploadPOST(uploadReq(form))).status, 415);
-});
-
-test('upload: an allowed mime type with the wrong magic bytes is rejected', async () => {
-  const form = new FormData();
-  form.set('file', new File(['definitely not a png'], 'x.png', { type: 'image/png' }));
-  assert.equal((await uploadPOST(uploadReq(form))).status, 415);
-});
-
-test('upload: a non-numeric content-length is rejected', async () => {
-  const form = new FormData();
-  form.set('file', new File(['x'], 'x.png', { type: 'image/png' }));
-  const res = await uploadPOST(uploadReq(form, { 'content-length': 'not-a-number' }));
-  assert.equal(res.status, 413);
-});
-
-test('upload: a missing upload secret is unauthorized before anything is parsed', async () => {
-  const form = new FormData();
-  form.set('file', new File(['x'], 'x.png', { type: 'image/png' }));
-  const req = new NextRequest('http://localhost:3000/api/upload', {
-    method: 'POST',
-    body: form,
-  });
-  assert.equal((await uploadPOST(req)).status, 401);
 });

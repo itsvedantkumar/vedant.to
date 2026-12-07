@@ -6,7 +6,7 @@ export default function robots(): MetadataRoute.Robots {
     rules: [
       {
         userAgent: '*',
-        allow: ['/', '/api/og'],
+        allow: '/',
         disallow: ['/keystatic', '/whisper', '/admin', '/api/'],
       },
     ],

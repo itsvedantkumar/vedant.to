@@ -2,7 +2,7 @@ import { after, NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getIP } from '@/lib/request';
 import { redis } from '@/lib/redis';
-import { makeRatelimit } from '@/lib/ratelimit';
+import { limitStrict, makeRatelimit } from '@/lib/ratelimit';
 import { isProduction, rawRedactedLines } from '@/lib/env';
 import { parseJson } from '@/lib/validation';
 import { SITE_ORIGIN_RE } from '@/lib/constants';
@@ -85,14 +85,23 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   const { id, password } = parsed.data;
 
   // Spend both budgets atomically BEFORE the scrypt call, so a blocked or
-  // flooding client can neither guess nor burn 128 MiB per request.
+  // flooding client can neither guess nor burn 128 MiB per request. A limiter
+  // that errored or timed out spent nothing, so production refuses then, for
+  // the same reason as the missing-Redis check above.
   const ip = getIP(req);
-  if (ipRatelimit && !(await ipRatelimit.limit(ip)).success) {
-    return json({ error: 'slow down' }, 429);
+  let allowed: boolean;
+  try {
+    allowed =
+      (!ipRatelimit || (await limitStrict(ipRatelimit, ip))) &&
+      (!globalRatelimit || (await limitStrict(globalRatelimit, 'all')));
+  } catch (err) {
+    if (isProduction()) {
+      console.error('[redact] rate limiter unavailable:', err);
+      return json({ error: 'unavailable' }, 503);
+    }
+    allowed = true;
   }
-  if (globalRatelimit && !(await globalRatelimit.limit('all')).success) {
-    return json({ error: 'slow down' }, 429);
-  }
+  if (!allowed) return json({ error: 'slow down' }, 429);
 
   const lines = parseRedactedLines(rawRedactedLines());
   const payload = lines[id];

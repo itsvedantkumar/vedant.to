@@ -25,12 +25,13 @@ is supported. There are no released versions to back-port fixes to.
   is a temporary, metered `KEYSTATIC_ENROLL_TOKEN` set on Vercel. Sessions are
   signed, 12h, and revoked en masse by rotating the signing secret. See
   [docs/auth.md](docs/auth.md).
-- **Rate limiting** (Upstash Redis) on every abusable endpoint: enroll-token checks,
-  passkey enrollment, image upload, OG rendering, `/api/whisper`, and `/api/redact`
+- **Rate limiting** (Upstash Redis, fail-closed in production) on every abusable
+  endpoint: enroll-token checks, passkey enrollment, `/api/whisper`, and `/api/redact`
   (5 attempts per IP per hour, 60 site-wide, spent atomically before key derivation).
+  OG cards are static files built at deploy time; there is no runtime image endpoint.
 - **Whisper anti-abuse:** submissions need an HMAC proof-of-page-load token
-  (30min TTL, 3s minimum age, burned on use), are capped at 3 per IP per 24h,
-  and are screened for proxy/VPN origin via proxycheck.io.
+  (30min TTL, 3s minimum age, burned on use), are capped at 3 per IP per 24h and
+  50 per day site-wide, and are screened for proxy/VPN origin via proxycheck.io.
 - **Secrets** live only in Vercel env + GitHub Actions secrets, never committed.
   `NEXT_PUBLIC_*` values are public by design.
 - **Dependency scanning:** Dependabot alerts + weekly `npm audit` CI

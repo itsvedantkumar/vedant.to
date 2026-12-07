@@ -1,10 +1,11 @@
 import { PutObjectCommand } from '@aws-sdk/client-s3';
-import { NextRequest, NextResponse } from 'next/server';
+import type { Ratelimit } from '@upstash/ratelimit';
+import { after, NextRequest, NextResponse } from 'next/server';
 import { Resend } from 'resend';
 import { getIP, getTrustedIP } from '@/lib/request';
 import { r2 } from '@/lib/r2';
 import { redis } from '@/lib/redis';
-import { makeRatelimit } from '@/lib/ratelimit';
+import { limitStrict, makeRatelimit } from '@/lib/ratelimit';
 import { timingSafeEqual } from '@/lib/timing';
 import { r2Env, isProduction, whisperEnv } from '@/lib/env';
 import { parseInput, whisperBodySchema } from '@/lib/validation';
@@ -65,14 +66,73 @@ const getRatelimit = makeRatelimit('whisper-get', 20, '10 m');
 // archive's forms pixel-identical.
 //
 // What actually bounds abuse here, then: the trustedIp-keyed quotas below
-// (2/24h on this path, charged on top of the normal 3/24h), the VPN/datacenter
-// block, the single-use token burn, the 3-second minimum token age, the
-// honeypot, and the message dedup. Ceiling is two whispers per real egress IP
-// per day. If that stops being enough, the fix is a quiz field in the two forms
-// and a visibly different archive — see docs/ops.md.
-// Reserved in lib/env.ts (RESERVED_QUIZ_ID); the two must change together.
+// (2/24h on this path, charged on top of the normal 3/24h), the site-wide
+// daily cap, the VPN/datacenter block, the single-use token burn, the
+// 3-second minimum token age, the honeypot, and the message dedup. Ceiling is
+// two whispers per real egress IP per day. If that stops being enough, the fix
+// is a quiz field in the two forms and a visibly different archive — see
+// docs/ops.md.
+// lib/env.ts restricts real quiz ids to [A-Za-z0-9_-], which this can't match.
 const LEGACY_QUIZ_ID = '!legacy';
 const legacyRatelimit = makeRatelimit('whisper-legacy', 2, '24 h');
+
+// Site-wide ceiling on stored messages, whoever sends them. The per-IP quotas
+// are what a pool of residential IPs defeats, and every stored message is an
+// email on the Resend free plan (100 a day) that the passkey security alerts
+// share: a flood must close this form for the day before it can silence those.
+// Counted on accept and checked before anything is spent, so a burst of
+// concurrent requests can overshoot by its own size; the quota has the room.
+const DAILY_CAP = 50;
+
+function dailyKey(): string {
+  return `whisper:accepted:${new Date().toISOString().slice(0, 10)}`;
+}
+
+const slowDown = () => NextResponse.json({ error: 'slow down' }, { status: 429 });
+const unavailable = () => NextResponse.json({ error: 'unavailable' }, { status: 503 });
+
+/**
+ * One limiter check: denied → 429. In production a missing store, an error or
+ * an Upstash timeout (limitStrict turns that into a throw) → 503, because an
+ * unmetered gate is no gate. Outside production those pass. `failOpen` is for
+ * GET only: nothing it hands out can be cashed in without a metered POST.
+ */
+async function limited(
+  limiter: Ratelimit | null,
+  id: string,
+  label: string,
+  failOpen = false
+): Promise<NextResponse | null> {
+  if (!limiter) return !failOpen && isProduction() ? unavailable() : null;
+  try {
+    return (await limitStrict(limiter, id)) ? null : slowDown();
+  } catch (err) {
+    console.error(`[whisper] ${label} rate limit failed:`, err);
+    return !failOpen && isProduction() ? unavailable() : null;
+  }
+}
+
+/** The daily cap as a limiter check: full → 429, unreadable in production → 503. */
+async function overDailyCap(): Promise<NextResponse | null> {
+  if (!redis) return isProduction() ? unavailable() : null;
+  try {
+    return Number((await redis.get(dailyKey())) ?? 0) >= DAILY_CAP ? slowDown() : null;
+  } catch (err) {
+    console.error('[whisper] daily cap check failed:', err);
+    return isProduction() ? unavailable() : null;
+  }
+}
+
+/** Counts a stored message against the cap. The message is already stored, so a failure only logs. */
+async function countAccepted(): Promise<void> {
+  if (!redis) return;
+  const key = dailyKey();
+  try {
+    if ((await redis.incr(key)) === 1) await redis.expire(key, 2 * 86_400);
+  } catch (err) {
+    console.error('[whisper] daily count failed:', err);
+  }
+}
 
 type OriginKind = 'site' | 'legacy' | null;
 
@@ -111,6 +171,29 @@ const TOKEN_TTL_MS = 30 * 60 * 1000;
 
 // A whisper is 1000 chars max, so 4 KB of JSON is already generous.
 const MAX_BODY_BYTES = 4096;
+
+/**
+ * The body as text, or null as soon as it passes `max` bytes. Content-Length
+ * is the client's claim and may be absent, so the cap is applied to the bytes
+ * as they arrive, and reading stops there instead of buffering the rest.
+ */
+async function readCapped(req: NextRequest, max: number): Promise<string | null> {
+  if (!req.body) return '';
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
 
 // No fallback to R2_BUCKET_NAME: that bucket is served publicly at
 // the public assets host, so a missing var would publish anonymous private messages.
@@ -178,9 +261,8 @@ async function verifyTokenSignature(token: string): Promise<TokenCheck> {
 }
 
 /**
- * Stateful half: single-use burn, called only once a request is actually going
- * to be stored. Kept after the quiz check and the rate limiter so a typo or a
- * 429 never costs the user their token.
+ * Stateful half: single-use burn, called only once every limit and the VPN
+ * check have passed, so a typo, a 429 or a 503 never costs the user their token.
  */
 function burnKey(token: string): string | null {
   const sig = token.split('.')[2];
@@ -214,8 +296,9 @@ async function burnToken(token: string): Promise<boolean> {
 }
 
 // Check if IP is a known VPN, proxy, or datacenter via proxycheck.io (HTTPS, free tier).
-// 'unknown' = the lookup didn't answer (timeout, non-2xx, quota exhausted); kept
-// distinct from 'no' so a failed lookup is never cached as a clean verdict.
+// 'unknown' = no verdict: timeout, non-2xx, or a status other than ok/warning
+// (v2 answers an exhausted quota with HTTP 200, `status: "denied"` and no entry
+// for the IP). Kept distinct from 'no' so it is never cached as a clean verdict.
 type ProxyVerdict = 'yes' | 'no' | 'unknown';
 
 async function proxyVerdict(ip: string): Promise<ProxyVerdict> {
@@ -231,24 +314,29 @@ async function proxyVerdict(ip: string): Promise<ProxyVerdict> {
       signal: AbortSignal.timeout(2000),
     });
     if (!res.ok) return 'unknown';
-    const data = (await res.json()) as Record<string, { proxy?: string }>;
-    return data[ip]?.proxy === 'yes' ? 'yes' : 'no';
+    const data: unknown = await res.json();
+    if (!data || typeof data !== 'object') return 'unknown';
+    if (!('status' in data) || (data.status !== 'ok' && data.status !== 'warning')) {
+      return 'unknown';
+    }
+    const entry: unknown = Reflect.get(data, ip);
+    if (!entry || typeof entry !== 'object' || !('proxy' in entry)) return 'unknown';
+    return entry.proxy === 'yes' ? 'yes' : 'no';
   } catch {
     return 'unknown'; // fail-open below — never block legitimate users on a timeout
   }
-}
-
-async function isVpnOrProxy(ip: string): Promise<boolean> {
-  return (await proxyVerdict(ip)) === 'yes'; // 'unknown' → fail-open, unchanged
 }
 
 // Consult proxycheck.io only once a client has already produced this many wrong
 // guesses. Keeps the paid/quota'd lookup off the happy path entirely — a visitor
 // who answers correctly never triggers one.
 const PROXY_CHECK_AFTER_WRONG_GUESSES = 3;
-const PROXY_VERDICT_TTL_S = 86_400;
-// A failed lookup is re-tried soon instead of being trusted for a day: caching
-// it long would let one proxycheck outage whitelist every attacking IP.
+// proxycheck's own caching guidance: at most 1 h for a clean IP and 15 min for
+// an anonymous one (mobile and CG-NAT addresses change hands).
+const PROXY_CLEAN_TTL_S = 3_600;
+const PROXY_POSITIVE_TTL_S = 900;
+// A failed lookup is re-tried soon instead of being trusted: caching it long
+// would let one proxycheck outage whitelist every attacking IP.
 const PROXY_UNKNOWN_TTL_S = 60;
 const WRONG_GUESS_WINDOW_S = 600;
 
@@ -270,12 +358,12 @@ async function countWrongGuess(ip: string): Promise<number> {
 
 /**
  * proxyVerdict behind a Redis cache: a sustained attack from one IP costs one
- * external lookup per day, not one per guess. Cache is guess-path only — the
+ * external lookup per TTL, not one per guess. Cache is guess-path only — the
  * submission path stays uncached so a stale false positive can't lock a real
- * sender out for a day.
+ * sender out.
  */
 async function isVpnOrProxyCached(ip: string): Promise<boolean> {
-  if (!redis) return isVpnOrProxy(ip);
+  if (!redis) return (await proxyVerdict(ip)) === 'yes';
   const key = `whisper:proxy:${ip}`;
   try {
     // 'yes'/'no', not '1'/'0': Upstash JSON-parses values on read, so numeric
@@ -286,15 +374,18 @@ async function isVpnOrProxyCached(ip: string): Promise<boolean> {
     if (cached === 'yes' || cached === 'no' || cached === 'unknown')
       return cached === 'yes';
     const verdict = await proxyVerdict(ip);
-    await redis.set(key, verdict, {
-      ex: verdict === 'unknown' ? PROXY_UNKNOWN_TTL_S : PROXY_VERDICT_TTL_S,
-    });
+    const ttl = {
+      yes: PROXY_POSITIVE_TTL_S,
+      no: PROXY_CLEAN_TTL_S,
+      unknown: PROXY_UNKNOWN_TTL_S,
+    };
+    await redis.set(key, verdict, { ex: ttl[verdict] });
     return verdict === 'yes'; // 'unknown' → fail-open
   } catch (err) {
     // Cache unavailable → fall back to the uncached lookup, which fails open on
     // its own errors. Never a 500.
     console.error('[whisper] proxy cache failed:', err);
-    return isVpnOrProxy(ip);
+    return (await proxyVerdict(ip)) === 'yes';
   }
 }
 
@@ -348,15 +439,9 @@ async function handleGet(req: NextRequest) {
   // Fails OPEN when redis is null or errors — a limiter outage must not take the
   // page down, and POST already fails closed in prod without redis, so nothing
   // that this endpoint hands out can be cashed in anyway.
-  if (getRatelimit && ip !== 'unknown') {
-    try {
-      const { success } = await getRatelimit.limit(ip);
-      if (!success) {
-        return NextResponse.json({ error: 'slow down' }, { status: 429 });
-      }
-    } catch (err) {
-      console.error('[whisper] GET rate limit failed:', err);
-    }
+  if (ip !== 'unknown') {
+    const refused = await limited(getRatelimit, ip, 'GET', true);
+    if (refused) return refused;
   }
 
   // The archive's forms cannot render a quiz, so they get a token that attests
@@ -404,14 +489,6 @@ async function handlePost(req: NextRequest) {
     return NextResponse.json({ error: 'storage not configured' }, { status: 503 });
   }
 
-  // Content-Length guard — reject before parsing. A missing header parsed to 0
-  // and a malformed one to NaN, and `NaN > MAX` is false, so both walked past
-  // this check; require a real number instead.
-  const declaredLength = Number(req.headers.get('content-length') ?? '0');
-  if (!Number.isFinite(declaredLength) || declaredLength > MAX_BODY_BYTES) {
-    return NextResponse.json({ error: 'too large' }, { status: 413 });
-  }
-
   // Origin check — require a known origin; reject missing or cross-origin.
   // The archived site at LEGACY_URL is the only other origin allowed here, and
   // only it can cash in a LEGACY_QUIZ_ID token (checked again below).
@@ -420,15 +497,13 @@ async function handlePost(req: NextRequest) {
     return NextResponse.json({ error: 'forbidden' }, { status: 403 });
   }
 
-  // Read as text first rather than req.json(): Content-Length is
-  // client-supplied, so the only honest size check is on the bytes that
-  // actually arrived, and that has to happen before anything parses them.
+  // Read against the cap before anything parses the bytes.
+  const raw = await readCapped(req, MAX_BODY_BYTES);
+  if (raw === null) {
+    return NextResponse.json({ error: 'too large' }, { status: 413 });
+  }
   let json: unknown;
   try {
-    const raw = await req.text();
-    if (new TextEncoder().encode(raw).length > MAX_BODY_BYTES) {
-      return NextResponse.json({ error: 'too large' }, { status: 413 });
-    }
     json = JSON.parse(raw);
   } catch {
     return NextResponse.json({ error: 'bad request' }, { status: 400 });
@@ -451,8 +526,8 @@ async function handlePost(req: NextRequest) {
   if (body._trap) return NextResponse.json({ ok: true });
 
   // Submission proof token — must have loaded the page within last 30 min.
-  // Signature only here; the burn happens further down, once we know the
-  // request is actually going to be stored.
+  // Signature only here; the burn happens further down, once every limit has
+  // passed and the request is actually going to be stored.
   const token = body.token ?? '';
   const verified = await verifyTokenSignature(token);
   if (!verified.ok) {
@@ -494,41 +569,15 @@ async function handlePost(req: NextRequest) {
 
   if (question && !isCorrectAnswer((body.quizAnswer ?? '').slice(0, 200), question)) {
     // Throttle only wrong guesses: keeps typos free while capping brute force
-    // over a small answer space. Skip when IP is 'unknown' (see below).
-    if (quizRatelimit && ip !== 'unknown') {
-      try {
-        const { success } = await quizRatelimit.limit(ip);
-        if (!success) {
-          return NextResponse.json({ error: 'slow down' }, { status: 429 });
-        }
-      } catch (err) {
-        // Same fail-closed-in-prod reasoning as the !redis branch below.
-        console.error('[whisper] quiz rate limit failed:', err);
-        if (isProduction()) {
-          return NextResponse.json({ error: 'slow down' }, { status: 429 });
-        }
-      }
-    } else if (!redis && isProduction()) {
-      // Fail-closed in prod, same as burnToken — with no limiter store the quiz
-      // is an unmetered brute-force oracle over a tiny answer space.
-      return NextResponse.json({ error: 'slow down' }, { status: 429 });
-    }
-
-    // Non-IP-keyed backstop: the per-IP limiter above is exactly what a proxy
-    // pool defeats, so cap total wrong guesses site-wide as well.
-    if (globalQuizRatelimit) {
-      try {
-        const { success } = await globalQuizRatelimit.limit('all');
-        if (!success) {
-          return NextResponse.json({ error: 'slow down' }, { status: 429 });
-        }
-      } catch (err) {
-        console.error('[whisper] global quiz rate limit failed:', err);
-        if (isProduction()) {
-          return NextResponse.json({ error: 'slow down' }, { status: 429 });
-        }
-      }
-    }
+    // over a small answer space. Skip the per-IP bucket when IP is 'unknown'
+    // (see below); the global one still applies, and without Redis it refuses
+    // in production, where the quiz would otherwise be an unmetered oracle.
+    // The global bucket is the backstop: the per-IP limiter is exactly what a
+    // proxy pool defeats, so total wrong guesses are capped site-wide as well.
+    const refused =
+      (ip !== 'unknown' ? await limited(quizRatelimit, ip, 'quiz') : null) ??
+      (await limited(globalQuizRatelimit, 'all', 'global quiz'));
+    if (refused) return refused;
 
     // VPN/proxy block on the guessing path too — otherwise IP rotation walks
     // straight past the per-IP cap. Deferred until this client has actually
@@ -567,61 +616,52 @@ async function handlePost(req: NextRequest) {
     return NextResponse.json({ error: 'too short' }, { status: 400 });
   }
 
-  // Block VPN/proxy/datacenter IPs — fail-open on API timeout. trustedIp only:
-  // a spoofed header would otherwise let anyone pick an IP the lookup clears.
-  if (await isVpnOrProxy(trustedIp)) {
-    return NextResponse.json({ error: 'forbidden' }, { status: 403 });
-  }
-
-  // The archive's quiz-free path buys a smaller quota than the gated one, and
-  // pays it on top: a legacy submission spends both this and the limiter below.
-  //
-  // Unlike the gated path, an unverifiable IP is refused outright rather than
-  // waved through. Elsewhere 'unknown' costs a caller only its quota, because
-  // the quiz still stands between it and a stored message. Here nothing would.
+  // The archive's quiz-free path refuses an unverifiable IP outright rather
+  // than waving it through. Elsewhere 'unknown' costs a caller only its quota,
+  // because the quiz still stands between it and a stored message. Here
+  // nothing would.
   if (isLegacyToken && trustedIp === 'unknown' && isProduction()) {
     return NextResponse.json({ error: 'forbidden' }, { status: 403 });
   }
-  if (isLegacyToken && legacyRatelimit && trustedIp !== 'unknown') {
-    try {
-      const { success } = await legacyRatelimit.limit(trustedIp);
-      if (!success) {
-        return NextResponse.json({ error: 'slow down' }, { status: 429 });
-      }
-    } catch (err) {
-      console.error('[whisper] legacy rate limit failed:', err);
-      // Fail closed in prod: with no limiter, the quiz-free path has no quota.
-      if (isProduction()) {
-        return NextResponse.json({ error: 'storage unavailable' }, { status: 503 });
-      }
-    }
+
+  // A half-configured R2 env exports `r2` as null. Checked before any quota is
+  // charged, so the sender's retry once storage is back costs nothing extra.
+  if (!r2) {
+    return NextResponse.json({ error: 'storage unavailable' }, { status: 503 });
   }
 
-  // Rate limit before storing — every real submission counts against the quota,
-  // so it keys on trustedIp: on the spoofable one, 3-per-24h was a header edit
-  // away from unlimited. Skip 'unknown': one shared bucket locks out everyone.
-  if (ratelimit && trustedIp !== 'unknown') {
-    try {
-      const { success } = await ratelimit.limit(trustedIp);
-      if (!success) {
-        return NextResponse.json({ error: 'slow down' }, { status: 429 });
-      }
-    } catch (err) {
-      // Fail closed in prod: unmetered, this is the endpoint that sends mail.
-      console.error('[whisper] submission rate limit failed:', err);
-      if (isProduction()) {
-        return NextResponse.json({ error: 'slow down' }, { status: 429 });
-      }
-    }
+  // Every limit comes before anything that costs: the proxycheck lookup, the
+  // token burn, the dedup key. A 429 or 503 here leaves the token valid and
+  // the message unrecorded, so the same request succeeds once the limit clears.
+  // The quotas key on trustedIp: on the spoofable one, 3-per-24h was a header
+  // edit away from unlimited. 'unknown' skips them (one shared bucket would
+  // lock out everyone) and is bounded by the daily cap instead. The archive's
+  // quiz-free path buys a smaller quota and pays it on top of the normal one.
+  const refused =
+    (isLegacyToken && trustedIp !== 'unknown'
+      ? await limited(legacyRatelimit, trustedIp, 'legacy')
+      : null) ??
+    (trustedIp !== 'unknown'
+      ? await limited(ratelimit, trustedIp, 'submission')
+      : null) ??
+    (await overDailyCap());
+  if (refused) return refused;
+
+  // Block VPN/proxy/datacenter IPs — fail-open on API timeout. trustedIp only:
+  // a spoofed header would otherwise let anyone pick an IP the lookup clears.
+  // After the limits, so each lookup has already cost its caller a quota slot.
+  if ((await proxyVerdict(trustedIp)) === 'yes') {
+    return NextResponse.json({ error: 'forbidden' }, { status: 403 });
   }
 
-  // Dedup BEFORE the burn: both are Redis writes, and burning first meant an
-  // outage here spent the user's single-use token, dropped the message, and
-  // still 500'd. This way the worst case of a dedup failure is a duplicate.
+  if (!(await burnToken(token))) {
+    return NextResponse.json({ error: 'invalid token' }, { status: 403 });
+  }
+
   // Silent drop for an exact duplicate message from the same IP within 24h.
-  // Computed unconditionally (cheap, no I/O) so the R2-failure handler below
-  // can roll this key back even though it's only set inside the `if (redis)`
-  // block.
+  // After the burn, so a refused burn leaves no key that would swallow the
+  // sender's retry. Computed unconditionally (cheap, no I/O) so the R2-failure
+  // handler below can roll this key back.
   const dedupHash = await msgHash(message);
   const dedupKey = `whisper:dedup:${trustedIp}:${dedupHash}`;
   if (redis) {
@@ -635,17 +675,6 @@ async function handlePost(req: NextRequest) {
       // must not cost someone their message.
       console.error('[whisper] dedup check failed:', err);
     }
-  }
-
-  // Fail closed before burning the token: a half-configured R2 env exports
-  // `r2` as null, and the sender should get a retryable 503, not a spent token.
-  if (!r2) {
-    return NextResponse.json({ error: 'storage unavailable' }, { status: 503 });
-  }
-
-  // Burn the token late, so only a submission that gets this far spends it.
-  if (!(await burnToken(token))) {
-    return NextResponse.json({ error: 'invalid token' }, { status: 403 });
   }
 
   const ts = new Date().toISOString();
@@ -664,8 +693,8 @@ async function handlePost(req: NextRequest) {
   } catch (err) {
     console.error('[whisper] R2 write failed:', err);
     // Roll back so a genuine retry of this message isn't silently
-    // short-circuited by dedup (506-508's old bug: false `{ok:true}` on
-    // retry, message never stored), and so the token — still within its TTL —
+    // short-circuited by dedup (a false `{ok:true}` on retry, message never
+    // stored), and so the token — still within its TTL —
     // is usable again instead of burned for nothing. This reopens the dedup
     // window for the span of one R2 PutObject call: a genuine double-submit
     // racing exactly inside that window is possible, but it's bounded by the
@@ -687,18 +716,22 @@ async function handlePost(req: NextRequest) {
     return NextResponse.json({ error: 'storage error' }, { status: 500 });
   }
 
-  const toEmail = WHISPER_TO_EMAIL;
-  if (resend && toEmail) {
-    await resend.emails
-      .send({
-        from: WHISPER_EMAIL,
-        to: toEmail,
-        subject: 'new whisper',
-        text: message,
-      })
-      .catch((err: unknown) => {
+  await countAccepted();
+
+  // After the response: the sender is told once the message is stored, and a
+  // slow or hanging Resend can't turn a stored message into a client error.
+  if (resend && WHISPER_TO_EMAIL) {
+    const mail = {
+      from: WHISPER_EMAIL,
+      to: WHISPER_TO_EMAIL,
+      subject: 'new whisper',
+      text: message,
+    };
+    after(() =>
+      resend.emails.send(mail).catch((err: unknown) => {
         console.error('[whisper] email send failed:', err);
-      });
+      })
+    );
   }
 
   return NextResponse.json({ ok: true });

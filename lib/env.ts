@@ -118,7 +118,6 @@ const r2Schema = z.object({
   R2_ACCOUNT_ID: optional(z.string().min(1).max(256)),
   R2_ACCESS_KEY_ID: optional(secret),
   R2_SECRET_ACCESS_KEY: optional(secret),
-  R2_BUCKET_NAME: optional(z.string().min(1).max(256)),
   WHISPER_BUCKET_NAME: optional(z.string().min(1).max(256)),
 });
 
@@ -131,7 +130,6 @@ export type R2Credentials = {
 export function r2Env(): {
   credentials: R2Credentials | null;
   partiallyConfigured: boolean;
-  bucketName?: string;
   whisperBucketName?: string;
 } {
   const env = parseGroup('r2', r2Schema);
@@ -145,7 +143,6 @@ export function r2Env(): {
         ? { accountId, accessKeyId, secretAccessKey }
         : null,
     partiallyConfigured: setCount > 0 && setCount < 3,
-    bucketName: env.R2_BUCKET_NAME,
     whisperBucketName: env.WHISPER_BUCKET_NAME,
   };
 }
@@ -161,14 +158,6 @@ const authSchema = z.object({
 
 export function authEnv(): z.output<typeof authSchema> {
   return parseGroup('keystatic auth', authSchema);
-}
-
-// --- upload ------------------------------------------------------------------
-
-const uploadSchema = z.object({ UPLOAD_SECRET: optional(secret) });
-
-export function uploadEnv(): z.output<typeof uploadSchema> {
-  return parseGroup('upload', uploadSchema);
 }
 
 // --- whisper -----------------------------------------------------------------
@@ -201,17 +190,10 @@ export function rawRedactedLines(): string | undefined {
  * env var and not in the repo; a malformed bank yields an empty one and the
  * route fails closed with a 503 rather than serving an ungated form.
  */
-/**
- * Reserved: app/api/whisper/route.ts mints tokens carrying this id for the
- * archived site's quiz-free forms. A real question sharing it would be handed
- * to main-site visitors whose answer is then never checked, locking that
- * question out. Kept here rather than imported to leave lib/env.ts free of a
- * route dependency; the two must be changed together.
- */
-const RESERVED_QUIZ_ID = '!legacy';
-
-export const quizQuestionSchema = z.object({
-  id: z.string().min(1),
+const quizQuestionSchema = z.object({
+  // The id travels inside the `<ts>.<id>.<sig>` token, so it may not contain a
+  // `.`. The alphabet also keeps it clear of the route's reserved `!legacy`.
+  id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, 'id must be [A-Za-z0-9_-]{1,64}'),
   question: z.string().min(1),
   answers: z.array(z.string().refine((a) => a.trim().length > 0)).min(1),
 });
@@ -223,10 +205,6 @@ export const quizBankSchema = z
   .refine(
     (qs) => new Set(qs.map((q) => q.id)).size === qs.length,
     'WHISPER_QUIZ has duplicate ids'
-  )
-  .refine(
-    (qs) => qs.every((q) => q.id !== RESERVED_QUIZ_ID),
-    `WHISPER_QUIZ uses the reserved id ${RESERVED_QUIZ_ID}`
   );
 
 export function rawQuizBank(): string | undefined {
