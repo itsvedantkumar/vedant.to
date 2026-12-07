@@ -1,6 +1,6 @@
 # vedant.to
 
-My _widdle cworner of ze intwernet_
+My little corner of the internet (till i ofc own it all 😝)
 
 Live at **[vedant.to](https://vedant.to)**. Next.js 16 (App Router), React 19, TypeScript,
 Tailwind CSS 4, Keystatic as the CMS. Hosted on Vercel; Upstash Redis for rate limits and
