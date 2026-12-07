@@ -51,6 +51,7 @@ local mode and writes straight to `content/`; no GitHub credentials are needed.
 | `npm test`                 | Unit tests (`tests/*.test.ts`)                                |
 | `npm run test:file -- <f>` | One test file                                                 |
 | `npm run test:integration` | Redis integration tests; needs `redis-server` on `PATH`       |
+| `npm run lighthouse`       | Build, then Lighthouse on 4 pages; fails below 0.9 (manual)   |
 | `npm run lint`             | ESLint (next + security), warnings included                   |
 | `npm run typecheck`        | `tsc --noEmit`                                                |
 | `npm run format`           | Prettier over the repo                                        |
