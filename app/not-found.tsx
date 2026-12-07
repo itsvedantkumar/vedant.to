@@ -1,4 +1,5 @@
 import Link from 'next/link';
+import { FOCUS_RING } from '@/lib/styles';
 
 export default function NotFound() {
   return (
@@ -10,7 +11,7 @@ export default function NotFound() {
         </p>
         <Link
           href="/"
-          className="inline-block text-sm text-gray-400 dark:text-zinc-600 hover:text-blue-500 transition-colors"
+          className={`inline-block text-sm text-gray-500 dark:text-zinc-400 hover:text-blue-600 dark:hover:text-blue-400 ${FOCUS_RING} transition-colors`}
         >
           ← go back
         </Link>

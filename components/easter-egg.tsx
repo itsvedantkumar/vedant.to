@@ -7,7 +7,8 @@ export function EasterEgg() {
   const pathname = usePathname();
 
   useEffect(() => {
-    if (pathname.startsWith('/blog/')) return;
+    // Post and daily pages log their own drawing (PostConsoleArt).
+    if (/^\/(blog|daily)\/./.test(pathname)) return;
 
     const s0 = 'color:#27272a;font-family:monospace;font-size:11px';
     const s1 = 'color:#3f3f46;font-family:monospace;font-size:10px';

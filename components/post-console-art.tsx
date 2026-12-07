@@ -1,9 +1,4 @@
-'use client';
-
-import { useEffect } from 'react';
-
-const dim = 'color:#3f3f46;font-family:monospace;font-size:11px;line-height:1.4';
-const fade = 'color:#52525b;font-family:monospace;font-size:10px';
+import { ConsoleLog } from '@/components/console-log';
 
 // source: twitchquotes.com/copypastas/5263
 const heisenberg = `⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡿⠿⠿⠿⠿⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿
@@ -472,21 +467,13 @@ function sigil(slug: string): string {
 }
 
 export function PostConsoleArt({ slug }: { slug: string }) {
-  useEffect(() => {
-    const entry = art[slug];
-    // The String.raw drawings open on a newline so the first row lines up with
-    // the rest in the source. Drop it so every piece starts flush in the log.
-    const lines = (entry ? entry.lines : sigil(slug)).replace(/^\n/, '');
-    const caption = entry ? entry.caption : 'no drawing for this one yet.';
-
-    // No console.clear() here. It used to run, back when this fired on four
-    // posts. Now it fires on every post and every daily entry, and clearing a
-    // visitor's console on every page view is hostile -- it would also wipe
-    // the EasterEgg logs from app/layout.tsx, which mount site-wide.
-    console.log('%c' + lines, dim);
-    const t = setTimeout(() => console.log('%c' + caption, fade), 800);
-    return () => clearTimeout(t);
-  }, [slug]);
-
-  return null;
+  const entry = art[slug];
+  // The String.raw drawings open on a newline so the first row lines up with
+  // the rest in the source. Drop it so every piece starts flush in the log.
+  return (
+    <ConsoleLog
+      lines={(entry ? entry.lines : sigil(slug)).replace(/^\n/, '')}
+      caption={entry ? entry.caption : 'no drawing for this one yet.'}
+    />
+  );
 }

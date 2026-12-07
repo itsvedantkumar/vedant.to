@@ -1,4 +1,9 @@
-@import 'tailwindcss';
+/* Classes live only in app/, components/ and lib/; without this Tailwind also
+   scans legacy/, docs and tool folders and ships utilities nothing uses. */
+@import 'tailwindcss' source(none);
+@source '.';
+@source '../components';
+@source '../lib';
 
 @custom-variant dark (@media (prefers-color-scheme: dark));
 
@@ -65,6 +70,7 @@
 }
 
 html {
+  color-scheme: light dark;
   scrollbar-gutter: stable;
 }
 
@@ -108,8 +114,6 @@ code {
 pre code {
   background-color: transparent;
   padding: 0;
-  border: none;
-  font-size: 14px;
   line-height: 1.5;
 }
 
@@ -124,10 +128,6 @@ code:not(pre code) span {
 
 @media (prefers-color-scheme: dark) {
   code {
-    font-family: 'Menlo', 'Monaco', 'Courier New', monospace;
-    font-size: 14px;
-    padding: 0.2em 0.4em;
-    border-radius: 0.3em;
     background-color: #27272a; /* zinc-800 */
   }
 
@@ -145,8 +145,7 @@ hr {
 }
 
 /* Remove Safari input shadow on mobile */
-input[type='text'],
-input[type='email'] {
+input[type='text'] {
   -webkit-appearance: none;
   -moz-appearance: none;
   appearance: none;
