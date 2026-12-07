@@ -26,8 +26,9 @@ const MAX_COOKIE_LEN = 512;
 export type SessionPayload = {
   v: 1;
   sub: 'admin';
-  m: 'passkey' | 'password';
-  /** First 16 chars of the credential id that minted this session (passkey only). */
+  /** Always 'passkey': a passkey assertion is the only thing that mints a session. */
+  m: 'passkey';
+  /** First 16 chars of the credential id that minted this session. */
   cid?: string;
   iat: number;
   exp: number;
@@ -115,7 +116,8 @@ export async function verifySession(
 
     if (payload.v !== 1) return null;
     if (payload.sub !== 'admin') return null;
-    if (payload.m !== 'passkey' && payload.m !== 'password') return null;
+    // Rejects the retired 'password' sessions still within their 12 h lifetime.
+    if (payload.m !== 'passkey') return null;
     if (typeof payload.exp !== 'number') return null;
     if (payload.exp <= Math.floor(Date.now() / 1000)) return null;
 

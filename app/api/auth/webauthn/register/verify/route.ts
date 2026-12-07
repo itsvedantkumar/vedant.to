@@ -1,5 +1,5 @@
 import { verifyRegistrationResponse } from '@simplewebauthn/server';
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest, NextResponse, after } from 'next/server';
 import {
   checkContentType,
   checkOrigin,
@@ -66,11 +66,11 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
   try {
     // Validate the challenge BEFORE comparing any caller-supplied secret, so a
-    // forged challenge cookie can never be used to probe the password.
+    // forged challenge cookie can never be used to probe the enroll token.
     const challenge = await burnChallenge(nonce);
     if (!challenge || challenge.kind !== 'reg') return failed(400, 'registration failed');
 
-    const auth = await requireAdmin(req, body);
+    const auth = await requireAdmin(req);
     if (!auth.ok) return failed(auth.status, auth.error);
 
     // Re-checked here, not just at /register/options: the options endpoint is a
@@ -118,15 +118,15 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       lastUsedAt: null,
     });
 
-    // Out-of-band alert: if this enrollment wasn't you, you find out now.
-    await notifySecurityEvent(
-      'a new passkey was enrolled',
+    // Out-of-band alert: if this enrollment wasn't you, you find out now. Sent
+    // after the response so mail never delays it.
+    const alert =
       `A passkey was added to /keystatic.\n\n` +
-        `label: ${sanitizeLabel(body.label)}\n` +
-        `authorised via: ${auth.via}\n` +
-        `${requestContext(req)}\n\n` +
-        `If this wasn't you, rotate KEYSTATIC_SESSION_SECRET and KEYSTATIC_AUTH_PASSWORD on Vercel, then remove the device at /auth/keystatic/enroll.`
-    );
+      `label: ${sanitizeLabel(body.label)}\n` +
+      `authorised via: ${auth.via}\n` +
+      `${requestContext(req)}\n\n` +
+      `If this wasn't you, rotate KEYSTATIC_SESSION_SECRET and remove KEYSTATIC_ENROLL_TOKEN on Vercel, then remove the device at /auth/keystatic/enroll.`;
+    after(() => notifySecurityEvent('a new passkey was enrolled', alert));
 
     return NextResponse.json(
       { ok: true, id: credential.id },

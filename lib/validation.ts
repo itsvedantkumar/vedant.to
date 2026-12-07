@@ -128,11 +128,7 @@ export function parseSearchParams<S extends z.ZodType>(
 
 // --- shared field schemas ----------------------------------------------------
 
-/**
- * Empty string is not a value here: every caller of these treats `''` the same
- * as absent, and letting it through would mean an empty password compared with
- * timingSafeEqual.
- */
+/** Empty string is not a value here: every caller of these treats `''` the same as absent. */
 const nonEmpty = z.string().min(1);
 
 /**
@@ -213,22 +209,11 @@ export type RegistrationResponseInput = Assignable<
   RegistrationResponseJSON
 >;
 
-/**
- * `password` stays optional: these endpoints also authorise via the session
- * cookie, and requireAdmin() decides. The schema's job is only to guarantee it
- * is a string before it reaches timingSafeEqual.
- */
-export const adminBodySchema = z.object({ password: nonEmpty.max(1024).optional() });
-
 export const registerVerifyBodySchema = z.object({
   response: registrationResponseSchema,
   // Sanitised (control characters, length) after parsing — see the route.
   label: z.string().max(512).optional(),
-  password: nonEmpty.max(1024).optional(),
 });
-
-/** Break-glass login. A non-string password can never reach the comparison. */
-export const passwordBodySchema = z.object({ password: nonEmpty.max(1024) });
 
 /**
  * Credential id in the DELETE query string. Base64url alphabet only: the value

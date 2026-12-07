@@ -23,7 +23,8 @@ register(
   import.meta.url
 );
 
-const { checkContentType, checkOrigin, sessionSecret } = await import('@/lib/auth/guard');
+const { checkContentType, checkOrigin, requireAdmin, sessionSecret } =
+  await import('@/lib/auth/guard');
 const { SITE_URL, SITE_HOST } = await import('@/lib/constants');
 
 function reqWithHeaders(headers: Record<string, string>): {
@@ -163,6 +164,40 @@ test('checkContentType: rejects other content types', () => {
 
 test('checkContentType: rejects a missing content-type header', () => {
   assert.equal(checkContentType(reqWithHeaders({})), false);
+});
+
+test('checkContentType: rejects a text/plain essence carrying application/json in a parameter', () => {
+  assert.equal(
+    checkContentType(
+      reqWithHeaders({ 'content-type': 'text/plain; charset=application/json' })
+    ),
+    false
+  );
+});
+
+// --- requireAdmin --------------------------------------------------------------
+
+// No Upstash variables exist under test, so this is the real "no limiter store"
+// case: production must refuse the correct token rather than compare it unmetered.
+test('requireAdmin: production without a limiter store refuses the correct token', async () => {
+  const token = 'test-enroll-token-at-least-32-chars!!!!';
+  const nodeEnv = process.env.NODE_ENV;
+  Object.assign(process.env, {
+    NODE_ENV: 'production',
+    KEYSTATIC_SESSION_SECRET: 'test-session-secret-at-least-32-chars!!',
+    KEYSTATIC_ENROLL_TOKEN: token,
+  });
+  try {
+    const auth = await requireAdmin({
+      ...reqWithHeaders({ 'x-enroll-token': token }),
+      cookies: { get: () => undefined },
+    });
+    assert.deepEqual(auth, { ok: false, status: 429, error: 'too many attempts' });
+  } finally {
+    Object.assign(process.env, { NODE_ENV: nodeEnv });
+    delete process.env.KEYSTATIC_SESSION_SECRET;
+    delete process.env.KEYSTATIC_ENROLL_TOKEN;
+  }
 });
 
 // --- sessionSecret -----------------------------------------------------------

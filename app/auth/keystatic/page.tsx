@@ -9,7 +9,6 @@ import { FOCUS_RING } from '@/lib/styles';
 type Status = {
   configured: boolean;
   passkeysAvailable: boolean;
-  passwordEnabled: boolean;
   enrolledCount: number | null;
   sessionActive: boolean;
 };
@@ -20,8 +19,6 @@ export default function KeystaticLoginPage() {
   const [status, setStatus] = useState<Status | null>(null);
   const [state, setState] = useState<'idle' | 'sending' | 'error'>('idle');
   const [error, setError] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
-  const [password, setPassword] = useState('');
   const [supported, setSupported] = useState(true);
 
   useEffect(() => {
@@ -70,25 +67,6 @@ export default function KeystaticLoginPage() {
     }
   }
 
-  async function unlockWithPassword(e: React.FormEvent) {
-    e.preventDefault();
-    if (!password) return;
-    setState('sending');
-    setError('');
-    try {
-      const res = await fetch('/api/auth/password', {
-        method: 'POST',
-        headers: JSON_HEADERS,
-        body: JSON.stringify({ password }),
-      });
-      if (!res.ok) throw new Error((await res.json()).error ?? 'failed');
-      done();
-    } catch (err) {
-      setState('error');
-      setError(err instanceof Error ? err.message : 'could not unlock');
-    }
-  }
-
   const canUsePasskey =
     supported && (status?.passkeysAvailable ?? false) && (status?.enrolledCount ?? 0) > 0;
 
@@ -118,41 +96,10 @@ export default function KeystaticLoginPage() {
           {!supported
             ? 'this browser does not support passkeys.'
             : status.enrolledCount === 0
-              ? 'no passkeys enrolled yet.'
+              ? 'no passkeys enrolled yet — add one under manage devices with the enroll token.'
               : 'passkeys are unavailable right now.'}
         </p>
       )}
-
-      {status?.passwordEnabled &&
-        (showPassword ? (
-          <form onSubmit={unlockWithPassword} className="flex flex-col gap-4">
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="password"
-              aria-label="password"
-              autoComplete="current-password"
-              autoFocus
-              className={`w-full bg-transparent border-b border-gray-200 dark:border-zinc-800 pb-2 text-sm text-gray-800 dark:text-zinc-200 placeholder-gray-300 dark:placeholder-zinc-700 focus:border-gray-400 dark:focus:border-zinc-600 transition-colors ${FOCUS_RING}`}
-            />
-            <button
-              type="submit"
-              disabled={!password || state === 'sending'}
-              className={`self-end text-sm text-gray-500 dark:text-zinc-400 hover:text-gray-900 dark:hover:text-zinc-100 disabled:opacity-30 transition-colors tracking-tight ${FOCUS_RING}`}
-            >
-              unlock →
-            </button>
-          </form>
-        ) : (
-          <button
-            type="button"
-            onClick={() => setShowPassword(true)}
-            className={`text-sm text-gray-500 dark:text-zinc-400 hover:text-gray-900 dark:hover:text-zinc-100 transition-colors tracking-tight ${FOCUS_RING}`}
-          >
-            use password instead
-          </button>
-        ))}
 
       {state === 'error' && (
         <p role="alert" className="text-xs text-red-400">

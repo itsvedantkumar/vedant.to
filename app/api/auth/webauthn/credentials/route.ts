@@ -1,20 +1,15 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest, NextResponse, after } from 'next/server';
 import {
   checkOrigin,
   checkOriginOrAbsent,
   jsonError,
   requireAdmin,
 } from '@/lib/auth/guard';
-import { lastCredentialDeleteBlockedReason } from '@/lib/auth/enrollment';
 import { notifySecurityEvent, requestContext } from '@/lib/auth/notify';
 import {
-  countCredentials,
-  deleteCredentialRecord,
-  getCredential,
   isRedisUnavailable,
   listCredentials,
-  relinkCredentialId,
-  unlinkCredentialId,
+  removeCredential,
 } from '@/lib/webauthn/store';
 import { credentialIdSchema, parseSearchParams } from '@/lib/validation';
 
@@ -60,30 +55,19 @@ export async function DELETE(req: NextRequest): Promise<NextResponse> {
   if (!parsed.ok) return parsed.response;
   const { id } = parsed.data;
 
-  const removed = async () => {
-    await notifySecurityEvent(
-      'a passkey was removed',
-      `A passkey was removed from /keystatic.\n\nid: ${id.slice(0, 12)}\n${requestContext(req)}`
-    );
-    return NextResponse.json({ ok: true }, { headers: NO_STORE });
-  };
-
   try {
-    if (!(await getCredential(id))) return jsonError(404, 'no such credential');
-
-    // Unlink first, then count — a read-then-delete check races with a
-    // concurrent delete of a *different* credential.
-    if (!(await unlinkCredentialId(id))) return jsonError(404, 'no such credential');
-    if ((await countCredentials()) === 0) {
-      const blocked = lastCredentialDeleteBlockedReason(auth);
-      if (blocked) {
-        await relinkCredentialId(id);
-        return jsonError(409, blocked);
-      }
+    // Only the enroll token may empty the set: with zero passkeys left, the
+    // next enrollment needs the token anyway (see lib/auth/enrollment.ts).
+    const result = await removeCredential(id, auth.via === 'token');
+    if (result === 'missing') return jsonError(404, 'no such credential');
+    if (result === 'last') {
+      return jsonError(409, 'removing the last passkey requires KEYSTATIC_ENROLL_TOKEN');
     }
 
-    await deleteCredentialRecord(id);
-    return removed();
+    // Sent after the response so mail never delays it.
+    const alert = `A passkey was removed from /keystatic.\n\nid: ${id.slice(0, 12)}\n${requestContext(req)}`;
+    after(() => notifySecurityEvent('a passkey was removed', alert));
+    return NextResponse.json({ ok: true }, { headers: NO_STORE });
   } catch (err) {
     if (isRedisUnavailable(err)) return jsonError(503, 'passkeys unavailable');
     return jsonError(503, 'unavailable');
