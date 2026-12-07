@@ -13,7 +13,7 @@
 import { randomBytes, scrypt, createCipheriv, createDecipheriv } from 'node:crypto';
 import { z } from 'zod';
 
-export const redactedPayloadSchema = z.object({
+const redactedPayloadSchema = z.object({
   /** base64, 16 bytes */
   salt: z.string().min(1),
   /** base64, 12 bytes */

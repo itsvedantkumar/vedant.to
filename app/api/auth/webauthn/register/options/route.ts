@@ -22,7 +22,7 @@ import {
   putChallenge,
 } from '@/lib/webauthn/store';
 import { getIP } from '@/lib/request';
-import { makeRatelimit } from '@/lib/ratelimit';
+import { limitByIP, makeRatelimit } from '@/lib/ratelimit';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -39,13 +39,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   // raw 500 instead of the 503 the rest of this route answers with. Stays ahead
   // of requireAdmin on purpose — this bucket meters unauthenticated callers too.
   try {
-    if (ratelimit) {
-      const ip = getIP(req);
-      if (ip !== 'unknown') {
-        const { success } = await ratelimit.limit(ip);
-        if (!success) return jsonError(429, 'too many attempts');
-      }
-    }
+    if (!(await limitByIP(ratelimit, req))) return jsonError(429, 'too many attempts');
   } catch (err) {
     if (isRedisUnavailable(err)) return jsonError(503, 'passkeys unavailable');
     return jsonError(503, 'enrollment unavailable');

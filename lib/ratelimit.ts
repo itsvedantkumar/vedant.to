@@ -1,5 +1,6 @@
 import { Ratelimit, type Duration } from '@upstash/ratelimit';
 import { redis } from '@/lib/redis';
+import { getIP } from '@/lib/request';
 
 /**
  * Factory for constructing Upstash Ratelimit instances.
@@ -30,5 +31,22 @@ export function makeRatelimit(
 export async function limitStrict(limiter: Ratelimit, id: string): Promise<boolean> {
   const { success, reason } = await limiter.limit(id);
   if (reason === 'timeout') throw new Error('rate limiter timed out');
+  return success;
+}
+
+/**
+ * One request against a per-IP bucket: false once the IP's budget is spent.
+ * No store, or an IP that resolves to 'unknown', passes unmetered: one shared
+ * 'unknown' bucket would let a single client lock out everyone behind it.
+ * A store error throws, so the caller decides how to fail.
+ */
+export async function limitByIP(
+  limiter: Ratelimit | null,
+  req: { headers: { get(name: string): string | null } }
+): Promise<boolean> {
+  if (!limiter) return true;
+  const ip = getIP(req);
+  if (ip === 'unknown') return true;
+  const { success } = await limiter.limit(ip);
   return success;
 }

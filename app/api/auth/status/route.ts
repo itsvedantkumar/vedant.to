@@ -3,8 +3,7 @@ import { SESSION_COOKIE, verifySession } from '@/lib/auth/session';
 import { jsonError, sessionSecret } from '@/lib/auth/guard';
 import { isPasskeysAvailable } from '@/lib/webauthn/config';
 import { countCredentials } from '@/lib/webauthn/store';
-import { getIP } from '@/lib/request';
-import { makeRatelimit } from '@/lib/ratelimit';
+import { limitByIP, makeRatelimit } from '@/lib/ratelimit';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -22,13 +21,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   // Fail open on limiter errors: this is a capability probe, not a secret
   // endpoint, and the login UI breaking on a Redis blip is the worse outcome.
   try {
-    if (ratelimit) {
-      const ip = getIP(req);
-      if (ip !== 'unknown') {
-        const { success } = await ratelimit.limit(ip);
-        if (!success) return jsonError(429, 'too many attempts');
-      }
-    }
+    if (!(await limitByIP(ratelimit, req))) return jsonError(429, 'too many attempts');
   } catch {
     // limiter unavailable — serve the probe
   }

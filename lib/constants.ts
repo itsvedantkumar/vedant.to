@@ -1,20 +1,16 @@
 // Derived from site.config.mjs, the one file a fork edits. Keep this module
 // free of literals: `npm run check` (scripts/check-identity.mjs) fails the
 // build if the owner's name, domain or handles appear anywhere else.
-import { site, siteHost, assetsHost } from '@/site.config.mjs';
+import { site, siteHost } from '@/site.config.mjs';
 
-export { site };
 export const SITE_URL = site.url;
 export const SITE_HOST = siteHost;
 export const ASSETS_URL = site.assetsUrl;
-export const ASSETS_HOST = assetsHost;
 export const LEGACY_URL = site.legacyUrl;
 export const SITE_NAME = site.name;
 export const AUTHOR = site.author;
 export const SITE_DESCRIPTION = site.description;
 export const TWITTER_HANDLE = site.social.x ? `@${site.social.x}` : '';
-export const GITHUB_OWNER = site.github.owner;
-export const GITHUB_REPO = site.github.repo;
 export const CONTACT_EMAIL = site.email.contact;
 export const SECURITY_EMAIL = site.email.security;
 export const SECURITY_CONTACT_EMAIL = site.email.securityContact;
