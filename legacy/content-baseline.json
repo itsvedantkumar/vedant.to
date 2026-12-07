@@ -1,0 +1,746 @@
+{
+  "fills": [
+    {
+      "page": "blog/directionless.html",
+      "kind": "definition",
+      "index": { "links": 9, "images": 2, "embeds": 0, "media": 0, "jsonLd": 1 },
+      "before": {
+        "text": "No definition found for Directionless .",
+        "links": [],
+        "images": [],
+        "embeds": [],
+        "media": [],
+        "jsonLd": []
+      },
+      "after": {
+        "text": "di*rec*tion Your browser does not support the audio element. noun • guidance or supervision of action or conduct : management • the address placed on the outside of a letter or package to be delivered : superscription • an explicit instruction : order",
+        "links": [],
+        "images": [],
+        "embeds": [],
+        "media": ["/audio/direct02.mp3"],
+        "jsonLd": []
+      }
+    },
+    {
+      "page": "blog/emotions-from-a-distance.html",
+      "kind": "definition",
+      "index": { "links": 9, "images": 2, "embeds": 0, "media": 0, "jsonLd": 1 },
+      "before": {
+        "text": "No definition found for Emotions .",
+        "links": [],
+        "images": [],
+        "embeds": [],
+        "media": [],
+        "jsonLd": []
+      },
+      "after": {
+        "text": "emo*tion Your browser does not support the audio element. noun • a conscious mental reaction (such as anger or fear) subjectively experienced as strong feeling usually directed toward a specific object and typically accompanied by physiological and behavioral changes in the body • a state of feeling • the affective aspect of consciousness : feeling",
+        "links": [],
+        "images": [],
+        "embeds": [],
+        "media": ["/audio/emotio01.mp3"],
+        "jsonLd": []
+      }
+    },
+    {
+      "page": "blog/fakery-bullshit-crap.html",
+      "kind": "definition",
+      "index": { "links": 9, "images": 2, "embeds": 0, "media": 0, "jsonLd": 1 },
+      "before": {
+        "text": "No definition found for Bullshit .",
+        "links": [],
+        "images": [],
+        "embeds": [],
+        "media": [],
+        "jsonLd": []
+      },
+      "after": {
+        "text": "bull*shit Your browser does not support the audio element. noun • nonsense; especially : foolish insolent talk",
+        "links": [],
+        "images": [],
+        "embeds": [],
+        "media": ["/audio/bullsh01.mp3"],
+        "jsonLd": []
+      }
+    },
+    {
+      "page": "blog/i-feel-so-guilty-going-to-sleep-severe-insomnia.html",
+      "kind": "definition",
+      "index": { "links": 9, "images": 2, "embeds": 0, "media": 0, "jsonLd": 1 },
+      "before": {
+        "text": "No definition found for Insomnia .",
+        "links": [],
+        "images": [],
+        "embeds": [],
+        "media": [],
+        "jsonLd": []
+      },
+      "after": {
+        "text": "in*som*nia Your browser does not support the audio element. noun • prolonged and usually abnormal inability to get enough sleep especially due to trouble falling asleep or staying asleep",
+        "links": [],
+        "images": [],
+        "embeds": [],
+        "media": ["/audio/insomn01.mp3"],
+        "jsonLd": []
+      }
+    },
+    {
+      "page": "blog/masculinity.html",
+      "kind": "definition",
+      "index": { "links": 9, "images": 2, "embeds": 0, "media": 0, "jsonLd": 1 },
+      "before": {
+        "text": "No definition found for Masculinity .",
+        "links": [],
+        "images": [],
+        "embeds": [],
+        "media": [],
+        "jsonLd": []
+      },
+      "after": {
+        "text": "mas*cu*lin*i*ty Your browser does not support the audio element. noun • the quality or nature of the male sex : the quality, state, or degree of being masculine or manly",
+        "links": [],
+        "images": [],
+        "embeds": [],
+        "media": ["/audio/mascul02.mp3"],
+        "jsonLd": []
+      }
+    },
+    {
+      "page": "blog/mediocrity.html",
+      "kind": "definition",
+      "index": { "links": 9, "images": 2, "embeds": 0, "media": 0, "jsonLd": 1 },
+      "before": {
+        "text": "No definition found for Mediocrity .",
+        "links": [],
+        "images": [],
+        "embeds": [],
+        "media": [],
+        "jsonLd": []
+      },
+      "after": {
+        "text": "me*di*oc*ri*ty Your browser does not support the audio element. noun • the quality or state of being mediocre • moderate ability or value • a mediocre person",
+        "links": [],
+        "images": [],
+        "embeds": [],
+        "media": ["/audio/medioc02.mp3"],
+        "jsonLd": []
+      }
+    },
+    {
+      "page": "blog/pets-are-merely-the-prisoners-of-our-affection.html",
+      "kind": "definition",
+      "index": { "links": 9, "images": 2, "embeds": 0, "media": 0, "jsonLd": 1 },
+      "before": {
+        "text": "No definition found for Prisoners .",
+        "links": [],
+        "images": [],
+        "embeds": [],
+        "media": [],
+        "jsonLd": []
+      },
+      "after": {
+        "text": "pris*on*er Your browser does not support the audio element. noun • a person deprived of liberty and kept under involuntary restraint, confinement, or custody; especially : one on trial or in prison • someone restrained as if in prison",
+        "links": [],
+        "images": [],
+        "embeds": [],
+        "media": ["/audio/prison02.mp3"],
+        "jsonLd": []
+      }
+    },
+    {
+      "page": "blog/relationships.html",
+      "kind": "definition",
+      "index": { "links": 9, "images": 2, "embeds": 0, "media": 0, "jsonLd": 1 },
+      "before": {
+        "text": "No definition found for Relationships .",
+        "links": [],
+        "images": [],
+        "embeds": [],
+        "media": [],
+        "jsonLd": []
+      },
+      "after": {
+        "text": "re*la*tion*ship Your browser does not support the audio element. noun • the way in which two or more things or people are connected : the state of being related or interrelated • the way in which two or more people, groups, countries, etc., talk to, behave toward, and deal with each other • one's feelings or behavior towards something that one deals with regularly",
+        "links": [],
+        "images": [],
+        "embeds": [],
+        "media": ["/audio/relati03.mp3"],
+        "jsonLd": []
+      }
+    },
+    {
+      "page": "blog/religion-socially-accepted-cult-with-prolonged-brainwashing-imposition.html",
+      "kind": "definition",
+      "index": { "links": 9, "images": 2, "embeds": 0, "media": 0, "jsonLd": 1 },
+      "before": {
+        "text": "No definition found for Cult .",
+        "links": [],
+        "images": [],
+        "embeds": [],
+        "media": [],
+        "jsonLd": []
+      },
+      "after": {
+        "text": "cult Your browser does not support the audio element. noun • a group (such as an organization or religious sect) with tenets and practices regarded as coercive, insular, or dangerous —often used before another noun • great devotion to a person, idea, object, movement, or work (such as a film or book) • the object of such devotion —often used before another noun",
+        "links": [],
+        "images": [],
+        "embeds": [],
+        "media": ["/audio/cult0001.mp3"],
+        "jsonLd": []
+      }
+    },
+    {
+      "page": "blog/the-(dystopian)-future.html",
+      "kind": "definition",
+      "index": { "links": 9, "images": 2, "embeds": 0, "media": 0, "jsonLd": 1 },
+      "before": {
+        "text": "No definition found for Dystopian .",
+        "links": [],
+        "images": [],
+        "embeds": [],
+        "media": [],
+        "jsonLd": []
+      },
+      "after": {
+        "text": "dys*to*pi*an Your browser does not support the audio element. adjective • of, relating to, or being an imagined world or society in which people lead dehumanized, fearful lives : relating to or characteristic of a dystopia",
+        "links": [],
+        "images": [],
+        "embeds": [],
+        "media": ["/audio/dystop02.mp3"],
+        "jsonLd": []
+      }
+    },
+    {
+      "page": "index.html",
+      "kind": "player",
+      "index": { "links": 16, "images": 2, "embeds": 1, "media": 0, "jsonLd": 1 },
+      "before": {
+        "text": "",
+        "links": [],
+        "images": ["https://i.ytimg.com/vi_webp/8Gs4cy0xH24/maxresdefault.webp"],
+        "embeds": [
+          "https://www.youtube.com/embed/8Gs4cy0xH24?iv_load_policy=3&rel=0&modestbranding=1&playsinline=1&autoplay=0"
+        ],
+        "media": [],
+        "jsonLd": []
+      },
+      "after": {
+        "text": "",
+        "links": [],
+        "images": [],
+        "embeds": [
+          "https://www.youtube.com/embed/8Gs4cy0xH24?iv_load_policy=3&rel=0&modestbranding=1&playsinline=1&autoplay=0"
+        ],
+        "media": [],
+        "jsonLd": []
+      }
+    },
+    {
+      "page": "index.html",
+      "kind": "player",
+      "index": { "links": 16, "images": 3, "embeds": 2, "media": 0, "jsonLd": 1 },
+      "before": {
+        "text": "",
+        "links": [],
+        "images": ["https://i.ytimg.com/vi_webp/SUeByna-Tug/maxresdefault.webp"],
+        "embeds": [
+          "https://www.youtube.com/embed/SUeByna-Tug?iv_load_policy=3&rel=0&modestbranding=1&playsinline=1&autoplay=0"
+        ],
+        "media": [],
+        "jsonLd": []
+      },
+      "after": {
+        "text": "",
+        "links": [],
+        "images": [],
+        "embeds": [
+          "https://www.youtube.com/embed/SUeByna-Tug?iv_load_policy=3&rel=0&modestbranding=1&playsinline=1&autoplay=0"
+        ],
+        "media": [],
+        "jsonLd": []
+      }
+    }
+  ],
+  "pages": {
+    "404.html": {
+      "text": "772:c3f59d22a8b09904fceb9bf613bae0eb",
+      "links": "23:8a5b5cafc96f9e24310e4e88f2734cc7",
+      "images": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog.html": {
+      "text": "28906:08a49fbeada22cda4661c30b74f9bf6d",
+      "links": "166:36c2f3ac6a6d45c91b541a4da984098d",
+      "images": "138:f601fec573e0561184b677d61691d891",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/americophile.html": {
+      "text": "2000:d49c59b84bafaab89a77e0e5e69ecf0a",
+      "links": "23:b2cade42b54e57de847ea441181e0949",
+      "images": "2:9a437e6ac70a944d87d9cc46665df725",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/an-honest-conversation-about-privilege.html": {
+      "text": "4550:68a870f74fe7ae1e59cbfe93c645474f",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "2:5f20ee0e04d68b58f34049bc276d03ea",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/authenticity-will-be-a-moat.html": {
+      "text": "3495:5fdb50db1d832727c5300e2cd95b2a93",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/being-bipolar.html": {
+      "text": "1476:838ac0a40dc688f808e11b6fa9e06b68",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/black-mirror.html": {
+      "text": "4336:38f2b00f3c8bf147084aeafd75b4ddb3",
+      "links": "23:4d477a5e8caa894d95f756642f3bda41",
+      "images": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/comfort-and-a-world-of-dreams.html": {
+      "text": "2674:b4012c465a5d2c073d3c09732f1964e6",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "2:cd9c5e8a55c374d0de87c6b8c0dca9a3",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/comprehensive-delhi-university-tier-list-delhi-university-college-rankings-2025-by-vedant-kumar.html": {
+      "text": "8344:68161334ae6749bbf5d2313495b19759",
+      "links": "34:cadcef726c9b8068915d691e62f0bccf",
+      "images": "2:6c6327499a95fc4c16628363e446d05c",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/cyclical.html": {
+      "text": "2476:58cad495bd7a342da61850fe71f27245",
+      "links": "23:539d08934e446ef637efdf8489cfbe8a",
+      "images": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/directionless.html": {
+      "text": "2432:8872c42fc402c061cd2ed97067946dcf",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "4:f5f098d8e0eaeba08f826f6d5120d005",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/does-a-perfect-life-exist.html": {
+      "text": "2207:0c8ec7400a248a68b30768c1bcb08daa",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/emotions-from-a-distance.html": {
+      "text": "2541:25da8c691fb2debefbac1f36cb640ae1",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "2:2ad18782ee48b33e830552be809cbe79",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/entrepreneur-first.html": {
+      "text": "5511:8780927c97b665b18500e6802d26fa18",
+      "links": "24:6ca998b79fcf1d6560663a4864caa59c",
+      "images": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/fakery-bullshit-crap.html": {
+      "text": "3593:fbb0ac370550a8001d6624b82ec147d0",
+      "links": "23:7bb1c54b451bff43ffb832318b5a54c6",
+      "images": "2:853200c3514f11349f5a5377b07f646f",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/falling-behind-(part-2).html": {
+      "text": "2757:b8b7e9cadf4b85a19aa6cf7eaaf8fa2c",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "2:03720dee0d6eaf4114e1810da1b6342b",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/falling-behind.html": {
+      "text": "2385:3ce00470a10bf5eaee25a601a20781d5",
+      "links": "23:e797d08bf9a88736d47a521d6213e127",
+      "images": "2:a017ac109efe2a2f871dff84e97cae45",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/favorites.html": {
+      "text": "3150:848281588d305a9f0fc83537d0618f84",
+      "links": "25:c6f33f07388b6f65da96ad3187bf8f71",
+      "images": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/helvetica-is-so-hot.html": {
+      "text": "878:ced1f62695682ea16c47864bac3f2173",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/here-s-my-journey-so-far.html": {
+      "text": "2362:9fa4a9db27e7537938c48b269e0bc050",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/i-am-feeling-like-i-am-falling-behind.html": {
+      "text": "2577:d46efca6d3170be504dd4fdb1bcff4d3",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/i-don’t-like-being-happy.html": {
+      "text": "2025:47a73734951cf994d176b0111ac93339",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "2:354249d496d2f7f551b8e6b04a548b69",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/i-feel-so-guilty-going-to-sleep-severe-insomnia.html": {
+      "text": "2276:6d32c7ebb0453a07c490fad1f36216f7",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "2:f41a83b743ba95f5b2ce6a73986d0f8b",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/i-love-my-schedule-nowadays.html": {
+      "text": "2659:e9a2c9b212950a7e083e0b829280b115",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/i-m-tired.html": {
+      "text": "3130:a3de6055faf7d9af8f7cb6acc34a0f30",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "2:fcdbd1082aba0be0e3f7c81680204c93",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/i-think-i-am-a-cat.html": {
+      "text": "3481:35056b8f5fa5cbddade6712e85e54bb5",
+      "links": "43:13902e31f932e22f5f6033e3a63b1bd0",
+      "images": "6:5fb6b3692ff9fad3276228028810c9e3",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/i-will-never-have-a-home.html": {
+      "text": "3471:235f7f2e09de903937aca032da8c64f0",
+      "links": "23:4aa3c5a165a77cddc2987ea96518ae4f",
+      "images": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/i-wish-i-was-a-prodigy.html": {
+      "text": "1424:f9861435bd996bd2bf63ea674d1cfac3",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/indian-food-chai-soft-power.html": {
+      "text": "5474:b766e8ca8247550a2528e1bb7aad3660",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/it-was-love-at-first-sight.html": {
+      "text": "3408:423f70581c52ab0dbfb064ef6f635f1a",
+      "links": "24:41010c12bbdd833c4259ab024f6fe10f",
+      "images": "4:f411cefbfd9abaf32f89ee804050acca",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/kisi-ki-muskurahaton-pe-nisar.html": {
+      "text": "3270:61e4ff1fde2086b078e12c0675d6add0",
+      "links": "24:3a6b5f51121d7ef207f19912c8961f57",
+      "images": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/life-just-doesn’t-make-any-sense.html": {
+      "text": "2263:e2fe6b946da96bcaf4b170b4529bc84d",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "2:76d599e055b2098550eb25ae5e650536",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/little-update.html": {
+      "text": "3032:a65bbe9108b4975c333f4633fce72b87",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/masculinity.html": {
+      "text": "4338:6b2eedc2892ff0abbad885630e1f0c3a",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "2:c574b3abc8929f589b31d8bc43fa671f",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/mediocrity.html": {
+      "text": "3057:858e721bed0ee41379b28744b381dd3b",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "2:f2ed2501b3329727594a6cb076ff6427",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/method-to-madness.html": {
+      "text": "2590:45c40538ee2bb812f8aebc004fe5addc",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/my-biggest-gripe-with-chatgpt.html": {
+      "text": "2038:b2fe3bfc66142735fd05bd6c8cf21f2e",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "2:03df0134a4f441efc79482e5e23fcd82",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/my-first-chrome-extension.html": {
+      "text": "2132:4a191d387d8508a6132e41627862385c",
+      "links": "23:63bf4fbd68eda6d9832b79e69ff5e530",
+      "images": "8:a6f2d99deb26a8183bfc1bbf23c33908",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/my-new-obsession-(passion).html": {
+      "text": "3644:4321a3d51b9cf4e26d74c702e139a3a4",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/okay-i-hate-this-shit-but-i-m-obsessed.html": {
+      "text": "3327:d18a512ff25b82056daf2e6cc6111f02",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "8:eb7fb61ccf5fda480a410bb6c521d82d",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/pets-are-merely-the-prisoners-of-our-affection.html": {
+      "text": "8823:6e108a24ca6176e34dc911161b72ecd4",
+      "links": "23:2cf0364c108ffa0419a8ad6727986240",
+      "images": "4:c59723f2d46c47953d3b7bc4b5147cd7",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/relationships.html": {
+      "text": "2658:284e52b6fa8ad676f3737f1d98ac793d",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "2:927b7be82198e4f936b78b65c827e93b",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/religion-socially-accepted-cult-with-prolonged-brainwashing-imposition.html": {
+      "text": "15434:b9dae359783bf9f3856ea87d95535a22",
+      "links": "43:e399208c579ae062ecdf188169e0cfd1",
+      "images": "16:768ef3e2b807294e0e01a760b6514507",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/reply-on-as-overthinking.html": {
+      "text": "2683:6fa553d0f6476b95bc067169b1720924",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "2:2fdebf252f2721d692828fb30ff63d96",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/short-term-plan.html": {
+      "text": "5668:f1152d9933740447c1aec56767faa753",
+      "links": "24:cbdd77a7786aa45361133af6ebfecd32",
+      "images": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/soft-kitty-warm-kitty.html": {
+      "text": "1020:c7cb0ac6fa7eadf8ff524c2f390e38ca",
+      "links": "23:81823d96168acb5fdb2ac245a5a3ac4b",
+      "images": "2:7d6c8c933334b66c769c6bb872c393cf",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/stuck.html": {
+      "text": "2223:6e627c43907e39baa5d7038c65b1c888",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/the-(dystopian)-future.html": {
+      "text": "2893:9bd3a1f90d553284d836ead18af853d2",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "2:eb6284f65311fb1e0f83a563bc84b914",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/uncertainty.html": {
+      "text": "2256:a4c943728d19f9a3da18b841a7922af1",
+      "links": "22:dca79e9ccdb63cb3a84658699f2f4302",
+      "images": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "blog/we-have-to-export-indian-culture-to-a-non-diaspora-audience.html": {
+      "text": "5689:0e9e273c7582bacdc4aa6e4e6fd4b60a",
+      "links": "24:bc4cb7d40c101b2a3116d4ea3ee91473",
+      "images": "8:cf21e81527e093f5557400473d43f443",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "index.html": {
+      "text": "5049:a5af3d1d9549457a929b1c33defa6f83",
+      "links": "56:7c7f13580d831ee7d41f8cf71f79e968",
+      "images": "12:44ec42a7d4fb31e34d65a31e1c1f2233",
+      "embeds": "3:c0baa533e9f343592c365593746134ef",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "poetry.html": {
+      "text": "711:b5c3c212f14444223a72ca91dcf4d21d",
+      "links": "30:984e2b7ba0d93eecf24dfb5e9886aff7",
+      "images": "14:9c416b1ffb2efdaec24b751ce994e264",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "poetry/an-opioid.html": {
+      "text": "884:c565c5d3a5515b741a21586d00da7a6f",
+      "links": "23:17b0425ccb80f13a156651c4de0d01b1",
+      "images": "2:7a054490f978070aea7fb2ecb2346e62",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "poetry/civil-war.html": {
+      "text": "955:bd26f11ab6a84b0585224daddf17473b",
+      "links": "23:423e6650d3f98861be1e2249d3145b4e",
+      "images": "2:6f33fd506468026ff81445165ce9a8d3",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "poetry/love-is-thy-enemy.html": {
+      "text": "1427:41b86849552e7e02acced141d56e48e6",
+      "links": "23:a3392466bfc49f432e5f4451cb9ab0e3",
+      "images": "2:abcaaa0dba6c7b4da280f0c14ded6026",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "poetry/masquerade.html": {
+      "text": "942:a341967b3ac51521ec09d84d637846b4",
+      "links": "23:df7b2283bdc1ac10dc6379e044c2694d",
+      "images": "2:2de9689a3083092570393341233bbb2d",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "poetry/my-dream-for-a-better-world.html": {
+      "text": "1405:78b376c75557615219774c83018a57f5",
+      "links": "23:359eed7be53870338eb38170efc7dd01",
+      "images": "2:7fefb843b8276d92fa8cba8200535678",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "poetry/que-sera-sera.html": {
+      "text": "1357:d2561cfbcfe8e2ee552abdd3460bc24a",
+      "links": "23:cd07cd5cd8504505cd8506cdcf88696e",
+      "images": "2:559341ee0751bb2648a1a233d88d1e3f",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "poetry/sugar-rush.html": {
+      "text": "976:cdaf8d5541652cf28e74fbee5f28b9b7",
+      "links": "22:8f674a22e5b219930b63c04701e9bf3d",
+      "images": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    },
+    "poetry/the-mask.html": {
+      "text": "1140:723960f33702a2e91e317d1c8e2813b2",
+      "links": "22:d74a66c4420ebb10505fea087cf2783b",
+      "images": "2:ed8c94f8a00beafcbd77678faa9f67cf",
+      "embeds": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "media": "0:4f53cda18c2baa0c0354bb5f9a3ecbe5",
+      "jsonLd": "2:825a430658d8ca5c156a289c4c3e45d7"
+    }
+  }
+}

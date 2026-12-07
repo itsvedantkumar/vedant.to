@@ -5,7 +5,8 @@
  * Snapshots the previous (Framer-built) site into legacy/, rewritten so that it
  * runs entirely from our own infrastructure and never contacts Framer.
  *
- *   legacy/site/**    rewritten HTML, one file per route (tracked in git)
+ *   legacy/site/**    static HTML, one file per route (tracked in git), baked
+ *                     from the mirrored runtime by scripts/legacy-static.mjs
  *   legacy/assets/**  every JS chunk, font, image and CMS blob (gitignored;
  *                     uploaded to R2 by scripts/legacy-upload-r2.mjs)
  *
@@ -36,6 +37,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { site } from '../site.config.mjs';
+import { bakeArchive } from './legacy-static.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const OUT_SITE = join(ROOT, 'legacy/site');
@@ -81,9 +83,9 @@ if (Buffer.byteLength(FRAMER) !== Buffer.byteLength(MIRROR)) {
  * import for a data: URL that exports the same symbol keeps the destructure
  * and the call site intact while rendering nothing.
  *
- * The forms endpoint is belt and braces. The injected handler below cancels
- * submission at capture phase, so this action should never fire; if it ever
- * did, a 404 on our own origin beats posting someone's message to Framer.
+ * The forms endpoint is belt and braces. The bake removes the forms from the
+ * pages, so this action should never fire; if it ever did, a 404 on our own
+ * origin beats posting someone's message to Framer.
  */
 const FRAMER_ENDPOINTS = [
   [
@@ -317,6 +319,9 @@ async function main() {
   if (!DRY) {
     // Allow, not Disallow: a crawler has to fetch a page to see its noindex.
     writeFileSync(join(OUT_SITE, 'robots.txt'), 'User-agent: *\nAllow: /\n');
+    // Run the runtime once, here, against the assets just mirrored, and ship
+    // what it rendered as plain HTML: the archive serves no script.
+    await bakeArchive();
   }
   log(DRY ? 'dry run, nothing written' : 'done');
 }
@@ -329,93 +334,6 @@ const SCRIPT_BLOCKLIST = [
   'events.framer.com',
   '__framer_force_showing_editorbar_since',
 ];
-
-/**
- * The archive's two forms ("Send Anonymous Message", "Send Message") posted to
- * Framer's API, which the mirror cannot reach. They are rewired to the live
- * site's /api/whisper instead, keeping their markup byte-identical: the handler
- * is attached at capture phase so React's own submit handler never runs.
- *
- * /api/whisper normally asks a quiz question, and these forms have one textarea
- * and nowhere to put it. Tokens minted for this origin carry a sentinel that
- * attests to skipping the quiz — see LEGACY_QUIZ_ID in app/api/whisper/route.ts.
- */
-const formScript = (endpoint) => `<script>(function(){
-  var ENDPOINT = ${JSON.stringify(endpoint)};
-  var token = null, pending = null, mintedAt = 0;
-  function mintToken(){
-    if (pending) return pending;
-    pending = fetch(ENDPOINT, { credentials: 'omit' })
-      .then(function(r){ return r.ok ? r.json() : null; })
-      .then(function(j){ token = j && j.token; mintedAt = Date.now(); return token; })
-      .catch(function(){ return null; });
-    return pending;
-  }
-  function say(form, text){
-    var note = form._legacyNote;
-    if (!note) {
-      note = document.createElement('p');
-      note.setAttribute('data-legacy-note', '');
-      note.style.cssText = 'margin:8px 0 0;font-size:13px;opacity:.75';
-      // Framer sizes the form to its content and clips it with overflow:hidden,
-      // so a note appended inside is laid out past the bottom edge and never
-      // painted. Every success and failure message was invisible. Put it after
-      // the form, in the parent, which does not clip.
-      if (form.parentElement) form.parentElement.insertBefore(note, form.nextSibling);
-      else form.appendChild(note);
-      form._legacyNote = note;
-    }
-    note.textContent = text;
-  }
-  function wire(form){
-    if (form.dataset.legacyWired) return;
-    var field = form.querySelector('textarea[name="Message"]');
-    if (!field) return;
-    form.dataset.legacyWired = '1';
-    field.addEventListener('focus', mintToken, { once: true });
-    form.addEventListener('submit', function(event){
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      var message = (field.value || '').trim();
-      if (message.length < 5) { say(form, 'A little longer, please.'); return; }
-      // The footer form asks for a name and an email as well, and the endpoint
-      // takes a single anonymous message, so fold them in rather than drop what
-      // the visitor typed. Framer renders one input per breakpoint under the
-      // same name, so take the first that was actually filled in.
-      var who = [];
-      ['Name', 'Email'].forEach(function(label){
-        var filled = null;
-        form.querySelectorAll('input[name="' + label + '"]').forEach(function(input){
-          if (!filled && (input.value || '').trim()) filled = input.value.trim();
-        });
-        if (filled) who.push(label + ': ' + filled);
-      });
-      var payload = who.length ? who.join('\\n') + '\\n\\n' + message : message;
-      var trap = form.querySelector('input[name="website"]');
-      say(form, 'Sending…');
-      mintToken().then(function(t){
-        // The endpoint refuses a token younger than three seconds. Someone who
-        // pastes a message and clicks straight away would otherwise be told it
-        // did not go through, so wait out the remainder instead.
-        var wait = mintedAt ? Math.max(0, 3200 - (Date.now() - mintedAt)) : 0;
-        return new Promise(function(resolve){ setTimeout(function(){ resolve(t); }, wait); });
-      }).then(function(t){
-        return fetch(ENDPOINT, {
-          method: 'POST',
-          credentials: 'omit',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ message: payload, token: t || '', _trap: trap ? trap.value : '' })
-        });
-      }).then(function(res){
-        if (res && res.ok) { field.value = ''; token = null; pending = null; say(form, 'Sent. Thank you.'); }
-        else { token = null; pending = null; say(form, 'That did not go through. Try again in a moment.'); }
-      }).catch(function(){ say(form, 'That did not go through. Try again in a moment.'); });
-    }, true);
-  }
-  function wireAll(){ document.querySelectorAll('form').forEach(wire); }
-  wireAll();
-  new MutationObserver(wireAll).observe(document.documentElement, { childList: true, subtree: true });
-})();</script>`;
 
 /**
  * Resource hints name a bare origin, with no path for the URL rewrite above to
@@ -525,7 +443,7 @@ function walkFiles(dir) {
 }
 
 function transformPage(raw) {
-  let html = raw
+  const html = raw
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, (tag) =>
       SCRIPT_BLOCKLIST.some((needle) => tag.includes(needle)) ? '' : tag
     )
@@ -544,16 +462,7 @@ function transformPage(raw) {
 
   const headClose = html.indexOf('</head>');
   if (headClose === -1) throw new Error('page has no </head>');
-  html = html.slice(0, headClose) + INJECT + html.slice(headClose);
-
-  // After hydration, so the observer sees the forms React renders.
-  const bodyClose = html.lastIndexOf('</body>');
-  if (bodyClose === -1) throw new Error('page has no </body>');
-  html =
-    html.slice(0, bodyClose) +
-    formScript(`${site.url}/api/whisper`) +
-    html.slice(bodyClose);
-  return html;
+  return html.slice(0, headClose) + INJECT + html.slice(headClose);
 }
 
 main().catch((err) => {
