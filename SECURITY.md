@@ -21,12 +21,11 @@ is supported. There are no released versions to back-port fixes to.
 - **HTTP security headers** on all public routes: CSP, HSTS (2y, preload),
   `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`,
   `frame-ancestors 'none'`.
-- **Admin gate:** `/keystatic` CMS UI is behind WebAuthn passkeys, with a
-  constant-time break-glass password as the recovery path (Basic Auth is only
-  the fallback when `KEYSTATIC_AUTH_MODE` is not `passkey`). Sessions are
+- **Admin gate:** `/keystatic` CMS UI is behind WebAuthn passkeys only. Recovery
+  is a temporary, metered `KEYSTATIC_ENROLL_TOKEN` set on Vercel. Sessions are
   signed, 12h, and revoked en masse by rotating the signing secret. See
   [docs/auth.md](docs/auth.md).
-- **Rate limiting** (Upstash Redis) on every abusable endpoint: admin login,
+- **Rate limiting** (Upstash Redis) on every abusable endpoint: enroll-token checks,
   passkey enrollment, image upload, OG rendering, `/api/whisper`, and `/api/redact`
   (5 attempts per IP per hour, 60 site-wide, spent atomically before key derivation).
 - **Whisper anti-abuse:** submissions need an HMAC proof-of-page-load token

@@ -1,126 +1,128 @@
 # Keystatic authentication
 
 `/keystatic` is effectively git write access to the content repo. It is gated by WebAuthn
-passkeys (Touch ID, Face ID, or a hardware key), with a break-glass password as the recovery
-path of last resort.
+passkeys (Touch ID, Face ID, or a hardware key) and nothing else. There is no password and
+no HTTP Basic auth.
 
-The reasoning: a human-memorable shared secret is the weakest thing that could guard commit
-access, and typing it into the browser's native prompt on every visit is enough friction to
-encourage bad habits. Passkeys make the common path a fingerprint and demote the password to
-a rarely-touched recovery role.
+Exactly two credentials exist:
+
+1. **A passkey session cookie** (`ks_session`). Minted only by a verified passkey assertion.
+   It opens the CMS and lets you manage devices.
+2. **The `x-enroll-token` header**, accepted only while `KEYSTATIC_ENROLL_TOKEN` is set on
+   Vercel. It enrolls and removes passkeys. It never opens the CMS and never mints a session.
 
 ## Request flow
 
-`proxy.ts` gates everything under `/keystatic` and `/api/keystatic`, in this order:
+`proxy.ts` gates everything under `/keystatic` and `/api/keystatic`, and nothing else:
 
-1. **Fail-closed precheck.** A missing `KEYSTATIC_SESSION_SECRET` means 503 for everyone.
-2. **Session cookie.** A valid `ks_session` passes through.
-3. **Rate limit.** Unauthenticated requests only (20 per 10 min).
-4. **Break-glass Basic Auth.** Constant-time password comparison.
-5. **Deny.** 307 to `/auth/keystatic` for navigations, 401 JSON for `/api/*`.
+1. **Missing `KEYSTATIC_SESSION_SECRET`** → 503 for everyone.
+2. **Valid passkey session** → allowed through, with a per-request CSP nonce.
+3. **Otherwise** → a page load (GET or HEAD with `Sec-Fetch-Mode: navigate` or an HTML
+   `Accept`) gets 307 to `/auth/keystatic?next=<path>`; anything else gets 401 JSON. Both carry
+   `Cache-Control: no-store`.
 
-The rate limiter sits _behind_ the session check deliberately. Metering every `/keystatic`
-request against 20/10min throttled normal editing, because Keystatic's admin UI is chatty. It
-now meters login attempts only.
+The proxy makes no network call. A request without a session carries no credential the proxy
+accepts, so there is nothing to rate limit. `app/api/keystatic/[...params]/route.ts` checks
+again (`requireAdmin`, session only), so a proxy bypass still meets the same rule.
 
-An earlier version of this gate had a real hole: with `KEYSTATIC_AUTH_PASSWORD` unset it
-fell through and left `/keystatic` wide open. The precheck now denies instead.
+## The `/api/auth/*` routes
+
+`requireAdmin` in `lib/auth/guard.ts` accepts one credential per request:
+
+- If an `x-enroll-token` header is sent, it is checked **instead of** the cookie. The attempt
+  is metered first (5 per 15 min per IP, then 50 per 15 min globally), and only then compared
+  in constant time. A denied budget refuses even the correct token. In production a missing
+  limiter store, an Upstash error or an Upstash timeout all refuse (`limitStrict` turns
+  Upstash's `reason: 'timeout'` pass into a failure). It is metered whether or not a token is
+  configured, so the answer does not reveal whether recovery is open.
+- Otherwise the session cookie decides. A cookie is never metered.
+
+Policy (`lib/auth/enrollment.ts` and the credentials route):
+
+| Action                     | Passkey session | Enroll token |
+| -------------------------- | --------------- | ------------ |
+| Open the CMS               | yes             | no           |
+| Enroll, ≥ 1 passkey exists | yes             | yes          |
+| Enroll the first passkey   | no              | yes          |
+| Remove a passkey           | yes             | yes          |
+| Remove the last passkey    | no              | yes          |
+
+The last-passkey rule is enforced inside one atomic Redis script (`removeCredential` in
+`lib/webauthn/store.ts`), so two concurrent deletes cannot empty the set between them.
+`/register/options` and `/register/verify` both re-check the enrollment rule; the second
+request's verdict does not rely on the first.
+
+`/api/auth/status` reports whether passkeys are available, how many are enrolled, whether a
+session is active and whether that session may enroll. It never says whether a token is set.
 
 ## Key files
 
-| File                                   | Role                                                            |
-| -------------------------------------- | --------------------------------------------------------------- |
-| `proxy.ts`                             | The auth gate. Auth-mode switch (`AUTH_MODE` const).            |
-| `lib/auth/session.ts`                  | Stateless HMAC-SHA256 `ks_session` cookie. Edge-safe.           |
-| `lib/auth/guard.ts`                    | `requireAdmin`, `checkOrigin`, `checkContentType`, rate bucket. |
-| `lib/auth/enrollment.ts`               | `enrollmentBlockedReason`, the step-up rule.                    |
-| `lib/auth/next-param.ts`               | `safeNext` open-redirect guard for `?next=`.                    |
-| `lib/auth/notify.ts`                   | Best-effort email alerts on credential changes.                 |
-| `lib/webauthn/config.ts`               | rpID / origin pinning per environment.                          |
-| `lib/webauthn/store.ts`                | Redis credential + challenge storage. Owns every `ks:*` key.    |
-| `app/api/auth/**`                      | 8 route handlers, all `runtime = 'nodejs'`.                     |
-| `app/auth/keystatic/{page,layout}.tsx` | Login UI.                                                       |
-| `app/auth/keystatic/enroll/page.tsx`   | Device management.                                              |
+| File                                   | Role                                                                       |
+| -------------------------------------- | -------------------------------------------------------------------------- |
+| `proxy.ts`                             | The gate.                                                                  |
+| `lib/auth/session.ts`                  | Stateless HMAC-SHA256 `ks_session` cookie. Rejects any method but passkey. |
+| `lib/auth/guard.ts`                    | `requireAdmin`, `checkOrigin`, `checkContentType`, token metering.         |
+| `lib/auth/enrollment.ts`               | `enrollmentBlockedReason`.                                                 |
+| `lib/auth/next-param.ts`               | `safeNext` open-redirect guard for `?next=`.                               |
+| `lib/auth/notify.ts`                   | Best-effort email alerts on credential changes.                            |
+| `lib/ratelimit.ts`                     | `makeRatelimit`, and `limitStrict` for buckets that guard a secret.        |
+| `lib/webauthn/config.ts`               | rpID / origin pinning per environment.                                     |
+| `lib/webauthn/store.ts`                | Redis credential + challenge storage. Owns every `ks:*` key.               |
+| `app/api/auth/**`                      | Route handlers, all `runtime = 'nodejs'`.                                  |
+| `app/auth/keystatic/{page,layout}.tsx` | Login UI.                                                                  |
+| `app/auth/keystatic/enroll/page.tsx`   | Device management; shows a token field when the session cannot enroll.     |
 
-`lib/auth/session.ts` uses only Web Crypto and `atob`/`btoa`, nothing Node-specific. That was
-required when the gate was edge middleware. As of Next 16 `proxy.ts` runs on the Node.js
-runtime and cannot be configured otherwise, so the rule is now a deliberate choice rather than
-a constraint: nine modules import this one. `verifySession` returns `null` on any problem and
-never throws, so a malformed cookie is declined instead of 500ing the gate.
+`lib/auth/session.ts` uses only Web Crypto and `atob`/`btoa`. `proxy.ts` runs on the Node.js
+runtime as of Next 16, so this is a choice rather than a constraint: it keeps Redis and
+`@simplewebauthn` off the path of every `/keystatic` request. `verifySession` returns `null`
+on any problem and never throws, so a malformed cookie is declined instead of 500ing the gate.
 
 ## Design decisions
 
-**Stateless session cookie, not Redis-backed.** Middleware runs on every `/api/keystatic/*`
-call and the admin UI is chatty, so a per-request Upstash round-trip would be slow, and an
-Upstash outage would become a total lockout. The trade-off is that individual sessions cannot
-be revoked. The revocation primitive is rotating `KEYSTATIC_SESSION_SECRET`, which kills every
-outstanding session at once. TTL is 12 hours.
+**Stateless session cookie, not Redis-backed.** The admin UI is chatty, so a per-request
+Upstash round trip would be slow, and an Upstash outage would become a total lockout. The
+trade-off is that individual sessions cannot be revoked. The revocation primitive is rotating
+`KEYSTATIC_SESSION_SECRET`, which kills every outstanding session at once. TTL is 12 hours.
 
 **`SameSite=Lax`, not `Strict`.** Keystatic's GitHub OAuth callback arrives as a top-level
 cross-site GET. `Strict` would drop the cookie and 401 the handoff.
 
-**One shared `keystatic:pw` rate-limit bucket, inside `requireAdmin`.** Not per-route. A
-security review found `/webauthn/credentials` and `/webauthn/register/verify` calling
-`requireAdmin` with no limiter attached, which gave an unthrottled brute-force oracle for the
-break-glass password via distinguishable status codes. Metering now happens inside
-`requireAdmin`, before any comparison, and only when a secret was actually offered.
+**The token never becomes a session.** A token caller enrolls a device; that device is what
+logs in. So setting the token grants enrollment for as long as it is set, and nothing that
+outlives removing it except the passkeys it enrolled, each of which sends an alert.
 
-**Enrollment is passkey step-up, not password-gated.** Once any passkey exists, the break-glass
-password can no longer mint a new credential. Only an existing passkey-proved session or
-`KEYSTATIC_ENROLL_TOKEN` can. Without this, a leaked or guessed password would let an attacker
-enroll their own permanent passkey: a foothold that survives rotating the password. The session
-cookie's `m` claim (`'passkey' | 'password'`) distinguishes the two, and the rule is enforced
-independently at both `/register/options` and `/register/verify`. The cost is that losing every
-device means setting `KEYSTATIC_ENROLL_TOKEN` on Vercel to recover. Deliberate, since only the
-account owner can do that.
+**`checkContentType` compares the MIME essence.** `text/plain; charset=application/json` is
+still the CORS-safelisted `text/plain` and sends no preflight, so it is refused.
 
-**No `WWW-Authenticate` header by default.** It would pop the browser's native prompt instead
-of the passkey page. `?basic=1` opts back in for a no-JS emergency.
-
-**Every credential change emails an alert** (`lib/auth/notify.ts`, via the existing Resend
-setup): passkey enrolled, passkey removed, break-glass password used. Best-effort, it never
-blocks the response. Goes to `KEYSTATIC_ALERT_EMAIL`, falling back to `WHISPER_TO_EMAIL`.
+**Every credential change emails an alert** (`lib/auth/notify.ts`, via Resend): passkey
+enrolled, passkey removed. Sent with `after()`, so mail never delays the response. Goes to
+`KEYSTATIC_ALERT_EMAIL`, falling back to `WHISPER_TO_EMAIL`.
 
 **`checkOrigin` rejects `*.vercel.app` in production**, accepting it only when
 `VERCEL_ENV === 'preview'`. Accepting the shared domain in prod would have admitted any
 attacker-hosted page on it.
 
 **The login page lives at `/auth/keystatic`, outside the `/keystatic` prefix.** Naming it
-`/keystatic/login` would match `startsWith('/keystatic')` and cause a redirect loop.
-
-**`KEYSTATIC_AUTH_MODE` defaults to `basic`**, exactly the old behaviour. Only the
-literal string `passkey` opts in. Shipping the code is deliberately a no-op: if the default
-were `passkey`, the deploy would 503 `/keystatic` the moment it landed, before
-`KEYSTATIC_SESSION_SECRET` existed on Vercel. Rollback needs no data migration.
-
-Production runs `passkey`, verified against the live site on 2026-09-02. You can tell which
-mode a deployment is in without reading its env: in `basic` mode every deny carries
-`WWW-Authenticate`, so a plain `curl -sI https://vedant.to/keystatic` that answers 401 with
-no such header is in `passkey` mode.
+`/keystatic/login` would put it behind the gate it serves and loop.
 
 ## Verifying the gate is live
 
-The gate runs in `proxy.ts`, and as of Next 16 a proxy file always runs on the Node.js
-runtime. It cannot be put on the Edge runtime: a route-segment `runtime` export in a proxy
-file throws at build time.
-
-That has one trap. `.next/server/middleware-manifest.json` is **empty** after a build,
-because proxy compiles to the Node server rather than the edge server. Reading only that
-file suggests the auth gate has vanished. It has not. Look in
+`.next/server/middleware-manifest.json` is **empty** after a build, because proxy compiles to
+the Node server rather than the edge server. Look in
 `.next/server/functions-config-manifest.json`, under `/_middleware`, which carries
 `runtime: nodejs` and the four matchers.
 
-Better, check the running site instead of a manifest. Against production:
+Better, check the running site:
 
 ```
 curl -sI https://vedant.to/keystatic                     # 401, cache-control: no-store
 curl -sI -H 'Accept: text/html' https://vedant.to/keystatic
                                                           # 307 -> /auth/keystatic?next=%2Fkeystatic
-curl -sI -H 'Accept: text/html' 'https://vedant.to/keystatic?basic=1'
-                                                          # 401 + WWW-Authenticate: Basic
+curl -s https://vedant.to/api/keystatic/x                # 401 {"error":"unauthorized"}
 ```
 
-A 200 from any of those means the gate is not doing its job.
+A 200 from any of those means the gate is not doing its job. No response carries
+`WWW-Authenticate`.
 
 ## Storing the public key, a landmine
 
@@ -145,39 +147,38 @@ replayed even under concurrent requests.
 | Var                        | Required | Notes                                                                                           |
 | -------------------------- | -------- | ----------------------------------------------------------------------------------------------- |
 | `KEYSTATIC_SESSION_SECRET` | yes      | `openssl rand -hex 32`. Missing means 503 on all `/keystatic`. Rotating it kills every session. |
-| `KEYSTATIC_AUTH_PASSWORD`  | yes      | Break-glass only. Long, random, in a password manager.                                          |
-| `KEYSTATIC_AUTH_MODE`      | no       | **Defaults to `basic`.** Only the literal `passkey` turns passkeys on.                          |
-| `KEYSTATIC_ENROLL_TOKEN`   | no       | Bootstrap escape hatch, sent as `x-enroll-token`. Delete once a passkey exists.                 |
+| `KEYSTATIC_ENROLL_TOKEN`   | no       | `openssl rand -hex 32`. Set only for first enrollment or recovery, then remove it.              |
 | `KEYSTATIC_RP_ID`          | no       | Overrides the pinned `vedant.to`.                                                               |
 | `KEYSTATIC_ALERT_EMAIL`    | no       | Where credential alerts go. Falls back to `WHISPER_TO_EMAIL`. Needs `RESEND_API_KEY`.           |
-| `UPSTASH_REDIS_REST_URL`   | yes      | Credential + challenge storage. WebAuthn routes 503 without it.                                 |
+| `UPSTASH_REDIS_REST_URL`   | yes      | Credentials, challenges and the token limiter. WebAuthn routes 503 without it.                  |
 | `UPSTASH_REDIS_REST_TOKEN` | yes      | As above.                                                                                       |
-
-Rotate secrets with `gh secret set <NAME>`, then run the `setup-env` workflow to sync them to
-Vercel.
 
 ## Enrolling a device
 
-1. Unlock at `/auth/keystatic` with a passkey, or the break-glass password if no passkey exists yet.
-2. Go to `/auth/keystatic/enroll` and add the credential.
+With a passkey: unlock at `/auth/keystatic`, go to `/auth/keystatic/enroll`, add the device.
 
-If every enrolled device is lost, the password alone is not enough: set
-`KEYSTATIC_ENROLL_TOKEN` on Vercel, enroll with it in the `x-enroll-token` header, then delete
-the token again.
+## Recovery runbook (first device, or every device lost)
+
+1. Set `KEYSTATIC_ENROLL_TOKEN` on Vercel for Production (`openssl rand -hex 32`).
+2. Redeploy, so the running deployment reads it.
+3. Open `/auth/keystatic/enroll`, paste the token into the token field, name the device and
+   add it. Repeat for a second device. To remove a lost device's passkey, unlock with the new
+   one and remove it there; removing the very last passkey needs the token
+   (`DELETE /api/auth/webauthn/credentials?id=…` with the `x-enroll-token` header).
+4. Remove `KEYSTATIC_ENROLL_TOKEN` from Vercel.
+5. Redeploy again. Until this deploy is live, the token still works.
+
+If you suspect a session cookie leaked, rotate `KEYSTATIC_SESSION_SECRET` and redeploy.
 
 ## Known limitations
 
 - **Clone detection is weak.** The `suspended` flag on signature-counter regression only ever
   fires for hardware keys. iCloud Keychain and Google Password Manager passkeys always report
   `signCount: 0`. Treat it as a signal, not a control.
-- **The keystatic CSP still allows `script-src 'unsafe-inline'`.** Pre-existing and out of
-  scope here, but it is the main residual risk to cookie confidentiality, and the reason the
-  session TTL stays at 12 hours rather than something longer.
 - **Preview deploys are a separate credential namespace.** Passkeys enrolled on a
-  `*.vercel.app` preview have that rpID and will not work on `vedant.to`. Use the password on
-  previews.
+  `*.vercel.app` preview have that rpID and will not work on `vedant.to`, and the reverse. A
+  preview needs its own enrollment with the token.
 - **Origin comparison is a literal string match.** If `www.vedant.to` is ever served, it must
   be added to the `origins` array in `lib/webauthn/config.ts`.
-- **Keep at least two passkeys enrolled.** With one, losing that device drops you to the
-  break-glass password, and the step-up rule means the password cannot add a replacement. You
-  would need `KEYSTATIC_ENROLL_TOKEN`.
+- **Keep at least two passkeys enrolled.** With one, losing that device means the recovery
+  runbook above.

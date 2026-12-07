@@ -39,15 +39,12 @@ Object.assign(process.env, { NODE_ENV: 'test' });
 // Read at module scope by the routes and by lib/auth/guard.ts, so they have to
 // be set before the first import below.
 process.env.KEYSTATIC_SESSION_SECRET = 'test-session-secret-at-least-32-chars!!';
-process.env.KEYSTATIC_AUTH_PASSWORD = 'test-break-glass-password';
 process.env.UPLOAD_SECRET = 'test-upload-secret';
 process.env.R2_BUCKET_NAME = 'test-bucket';
 
 const { NextRequest } = await import('next/server');
-const { CHALLENGE_COOKIE } = await import('@/lib/auth/session');
-const { POST: passwordPOST } = await import('@/app/api/auth/password/route');
-const { POST: registerOptionsPOST } =
-  await import('@/app/api/auth/webauthn/register/options/route');
+const { CHALLENGE_COOKIE, SESSION_COOKIE, signSession } =
+  await import('@/lib/auth/session');
 const { POST: registerVerifyPOST } =
   await import('@/app/api/auth/webauthn/register/verify/route');
 const { POST: authVerifyPOST } =
@@ -72,47 +69,11 @@ function jsonReq(url: string, body: unknown, extraHeaders: HeadersInit = {}): Re
   });
 }
 
-/** Basic credential carrying the break-glass password, as requireAdmin reads it. */
-function basicAuth(): string {
-  return `Basic ${btoa(`admin:${process.env.KEYSTATIC_AUTH_PASSWORD}`)}`;
-}
-
-// --- /api/auth/password ------------------------------------------------------
-
-test('password: non-string password is rejected as a bad request, not compared', async () => {
-  const res = await passwordPOST(
-    jsonReq('http://localhost:3000/api/auth/password', { password: 12345 })
-  );
-  assert.equal(res.status, 400);
-  assert.equal((await res.json()).error, 'invalid_request');
-});
-
-test('password: missing password field is rejected', async () => {
-  const res = await passwordPOST(jsonReq('http://localhost:3000/api/auth/password', {}));
-  assert.equal(res.status, 400);
-});
-
-test('password: body that is not JSON at all is rejected', async () => {
-  const req = new NextRequest('http://localhost:3000/api/auth/password', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', origin: ORIGIN },
-    body: '{not json',
-  });
-  const res = await passwordPOST(req);
-  assert.equal(res.status, 400);
-});
-
-// --- /api/auth/webauthn/register/options ------------------------------------
-
-test('register/options: non-string password is rejected before requireAdmin', async () => {
-  const res = await registerOptionsPOST(
-    jsonReq('http://localhost:3000/api/auth/webauthn/register/options', {
-      password: { toString: 'nope' },
-    })
-  );
-  assert.equal(res.status, 400);
-  assert.equal((await res.json()).error, 'invalid_request');
-});
+/** A passkey session, so requireAdmin lets the request through to validation. */
+const SESSION = `${SESSION_COOKIE}=${await signSession(
+  { m: 'passkey' },
+  process.env.KEYSTATIC_SESSION_SECRET
+)}`;
 
 // --- /api/auth/webauthn/register/verify -------------------------------------
 
@@ -180,7 +141,7 @@ test('authenticate/verify: wrong credential type is rejected', async () => {
 test('credentials DELETE: id outside the base64url alphabet is rejected', async () => {
   const req = new NextRequest(
     'http://localhost:3000/api/auth/webauthn/credentials?id=../../etc/passwd',
-    { method: 'DELETE', headers: { origin: ORIGIN, authorization: basicAuth() } }
+    { method: 'DELETE', headers: { origin: ORIGIN, cookie: SESSION } }
   );
   const res = await credentialsDELETE(req);
   assert.equal(res.status, 400);
@@ -190,7 +151,7 @@ test('credentials DELETE: id outside the base64url alphabet is rejected', async 
 test('credentials DELETE: missing id is still a 400', async () => {
   const req = new NextRequest('http://localhost:3000/api/auth/webauthn/credentials', {
     method: 'DELETE',
-    headers: { origin: ORIGIN, authorization: basicAuth() },
+    headers: { origin: ORIGIN, cookie: SESSION },
   });
   assert.equal((await credentialsDELETE(req)).status, 400);
 });

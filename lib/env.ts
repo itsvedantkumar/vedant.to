@@ -19,7 +19,7 @@
  *
  * 2. **Optional stays optional.** Most of these are genuinely absent in a valid
  *    deployment and the code already degrades (no Redis → no rate limiting; no
- *    R2 → 503; no password → password login disabled). Schemas therefore
+ *    R2 → 503; no enroll token → token recovery disabled). Schemas therefore
  *    validate *shape*, and nothing here throws on an absent variable.
  *
  * Not listed: KEYSTATIC_GITHUB_CLIENT_ID / KEYSTATIC_GITHUB_CLIENT_SECRET /
@@ -154,22 +154,13 @@ export function r2Env(): {
 
 const authSchema = z.object({
   KEYSTATIC_SESSION_SECRET: optional(secret),
-  KEYSTATIC_AUTH_PASSWORD: optional(secret),
   KEYSTATIC_ENROLL_TOKEN: optional(secret),
   KEYSTATIC_RP_ID: optional(z.string().min(1).max(253)),
-  // Anything other than the literal 'passkey' means 'basic' — the rollback
-  // default. Parsed, not compared inline, so a typo can never silently select
-  // a third mode.
-  KEYSTATIC_AUTH_MODE: optional(z.string().min(1).max(32)),
   KEYSTATIC_ALERT_EMAIL: optional(emailish),
 });
 
 export function authEnv(): z.output<typeof authSchema> {
   return parseGroup('keystatic auth', authSchema);
-}
-
-export function keystaticAuthMode(): 'passkey' | 'basic' {
-  return authEnv().KEYSTATIC_AUTH_MODE === 'passkey' ? 'passkey' : 'basic';
 }
 
 // --- upload ------------------------------------------------------------------

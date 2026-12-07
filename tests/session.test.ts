@@ -5,7 +5,7 @@
 // token gets accepted.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { signSession, verifySession } from '@/lib/auth/session';
+import { bytesToB64Url, signSession, verifySession } from '@/lib/auth/session';
 
 const SECRET = 'unit-test-secret-do-not-use-in-prod';
 
@@ -21,12 +21,32 @@ test('round trip: sign then verify returns the original claims', async () => {
   assert.ok((payload?.jti.length ?? 0) > 0);
 });
 
-test('round trip: password-mode session has no cid', async () => {
-  const token = await signSession({ m: 'password' }, SECRET);
-  const payload = await verifySession(token, SECRET);
-  assert.ok(payload);
-  assert.equal(payload?.m, 'password');
-  assert.equal(payload?.cid, undefined);
+test('a correctly signed session with a method other than passkey is rejected', async () => {
+  // Built by hand because signSession only mints passkey sessions; the cookie
+  // format and signature are otherwise exactly what it produces.
+  const now = Math.floor(Date.now() / 1000);
+  const body = bytesToB64Url(
+    new TextEncoder().encode(
+      JSON.stringify({
+        v: 1,
+        sub: 'admin',
+        m: 'password',
+        iat: now,
+        exp: now + 3600,
+        jti: 'x',
+      })
+    )
+  );
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(SECRET),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(body));
+  const cookie = `${body}.${bytesToB64Url(new Uint8Array(sig))}`;
+  assert.equal(await verifySession(cookie, SECRET), null);
 });
 
 test('cid is truncated to 16 characters, matching the docstring', async () => {

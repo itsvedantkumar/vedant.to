@@ -8,13 +8,7 @@ import {
   requireAdmin,
   sessionSecret,
 } from '@/lib/auth/guard';
-import {
-  CHALLENGE_TTL_SEC,
-  SESSION_TTL_SEC,
-  challengeCookie,
-  sessionCookie,
-  signSession,
-} from '@/lib/auth/session';
+import { CHALLENGE_TTL_SEC, challengeCookie } from '@/lib/auth/session';
 import {
   WEBAUTHN_USER_DISPLAY_NAME,
   WEBAUTHN_USER_ID,
@@ -29,7 +23,6 @@ import {
 } from '@/lib/webauthn/store';
 import { getIP } from '@/lib/request';
 import { makeRatelimit } from '@/lib/ratelimit';
-import { adminBodySchema, parseInput } from '@/lib/validation';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -40,8 +33,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   if (!checkOrigin(req)) return jsonError(403, 'bad origin');
   if (!checkContentType(req)) return jsonError(415, 'expected application/json');
 
-  const secret = sessionSecret();
-  if (!secret) return jsonError(503, 'auth misconfigured');
+  if (!sessionSecret()) return jsonError(503, 'auth misconfigured');
 
   // Guarded: an Upstash error thrown out here used to escape the handler as a
   // raw 500 instead of the 503 the rest of this route answers with. Stays ahead
@@ -59,19 +51,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return jsonError(503, 'enrollment unavailable');
   }
 
-  // An absent or unparseable body is NOT an error here — the session-cookie
-  // path sends none — but a body that is present and wrong-typed is, so a
-  // non-string password can never reach the comparison in requireAdmin.
-  let raw: unknown = {};
-  try {
-    raw = await req.json();
-  } catch {
-    raw = {};
-  }
-  const parsed = parseInput(raw, adminBodySchema);
-  if (!parsed.ok) return parsed.response;
-
-  const auth = await requireAdmin(req, parsed.data);
+  const auth = await requireAdmin(req);
   if (!auth.ok) return jsonError(auth.status, auth.error);
 
   try {
@@ -111,19 +91,14 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       ip: getIP(req),
     });
 
-    const headers: [string, string][] = [
-      ['Set-Cookie', challengeCookie(nonce, CHALLENGE_TTL_SEC)],
-      ['Cache-Control', 'no-store'],
-    ];
-
-    // Bootstrapping via password/token also mints a session, so the password is
-    // typed once and several devices can be enrolled back to back.
-    if (auth.via !== 'session') {
-      const token = await signSession({ m: 'password' }, secret);
-      headers.push(['Set-Cookie', sessionCookie(token, SESSION_TTL_SEC)]);
-    }
-
-    return NextResponse.json(options, { headers });
+    // A token caller gets no session cookie: the token enrolls a device, and
+    // that device is what logs in.
+    return NextResponse.json(options, {
+      headers: {
+        'Set-Cookie': challengeCookie(nonce, CHALLENGE_TTL_SEC),
+        'Cache-Control': 'no-store',
+      },
+    });
   } catch (err) {
     if (isRedisUnavailable(err)) return jsonError(503, 'passkeys unavailable');
     return jsonError(503, 'enrollment unavailable');

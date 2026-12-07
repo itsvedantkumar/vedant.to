@@ -57,10 +57,6 @@ export function getRelyingParty(req: {
   };
 }
 
-export function isPasswordConfigured(): boolean {
-  return Boolean(authEnv().KEYSTATIC_AUTH_PASSWORD);
-}
-
 /** Passkeys need Redis for credential + challenge storage. */
 export function isPasskeysAvailable(): boolean {
   return redis !== null;
