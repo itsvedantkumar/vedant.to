@@ -36,7 +36,7 @@ process.env.WHISPER_QUIZ = JSON.stringify([
   { id: QUIZ_ID, question: 'test question?', answers: ['the answer'] },
 ]);
 
-const { POST } = await import('@/app/api/whisper/route');
+const { GET, POST } = await import('@/app/api/whisper/route');
 const { NextRequest } = await import('next/server');
 
 // Mirrors route.ts's private `hmac()` exactly (HMAC-SHA256, base64) so tests
@@ -236,18 +236,40 @@ test('production without Redis: a wrong answer is refused 503', async () => {
   assert.equal(res.status, 503);
 });
 
-test('production: a legacy token from an unverifiable IP is refused', async () => {
-  const res = await inProduction(async () =>
-    POST(
-      postReq(
-        {
-          token: await signedToken(Date.now() - 4000, QUIZ_SECRET, '!legacy'),
-          message: 'hello there',
-        },
-        LEGACY_URL
-      )
-    )
+// The archived site used to get a quiz-free `!legacy` token and CORS. Both are
+// gone: its origin is now just another foreign origin.
+test('a POST from the archive origin is refused, even with a !legacy token', async () => {
+  for (const token of [
+    await signedToken(Date.now() - 4000, QUIZ_SECRET, '!legacy'),
+    await realToken(),
+  ]) {
+    const res = await POST(
+      postReq({ token, quizAnswer: 'the answer', quizOnly: true }, LEGACY_URL)
+    );
+    assert.equal(res.status, 403);
+    assert.equal(res.headers.get('access-control-allow-origin'), null);
+  }
+});
+
+test('a !legacy token is refused from the site origin', async () => {
+  const res = await POST(
+    postReq({
+      token: await signedToken(Date.now() - 4000, QUIZ_SECRET, '!legacy'),
+      quizOnly: true,
+    })
   );
   assert.equal(res.status, 403);
-  assert.equal((await res.json()).error, 'forbidden');
+});
+
+test('GET from the archive origin gets a quiz question and no CORS grant', async () => {
+  const res = await GET(
+    new NextRequest('http://localhost:3000/api/whisper', {
+      headers: { origin: LEGACY_URL },
+    })
+  );
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('access-control-allow-origin'), null);
+  const json = await res.json();
+  assert.equal(json.quiz?.id, QUIZ_ID);
+  assert.equal(json.token.split('.')[1], QUIZ_ID);
 });

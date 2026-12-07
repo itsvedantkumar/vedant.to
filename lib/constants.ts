@@ -35,6 +35,7 @@ export const SOCIAL_LINKS = {
     : null,
 } as const;
 
+// Twin of scripts/regex.mjs, which .mjs config and scripts use: they cannot import TS.
 /** Escapes a literal for use inside a RegExp source. */
 export function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -42,13 +43,3 @@ export function escapeRegExp(value: string): string {
 
 /** Matches exactly the canonical origin (no subdomains, no trailing path). */
 export const SITE_ORIGIN_RE = new RegExp(`^${escapeRegExp(SITE_URL)}$`);
-
-/**
- * Matches exactly the archived Framer site's origin.
- *
- * Deliberately a separate constant rather than a widening of SITE_ORIGIN_RE:
- * that one gates CSRF on every auth and admin route (lib/auth/guard.ts), and
- * the subdomain wildcard was removed from it on purpose. Only /api/whisper
- * consults this one.
- */
-export const LEGACY_ORIGIN_RE = new RegExp(`^${escapeRegExp(LEGACY_URL)}$`);

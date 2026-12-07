@@ -192,8 +192,7 @@ export function rawRedactedLines(): string | undefined {
  * route fails closed with a 503 rather than serving an ungated form.
  */
 const quizQuestionSchema = z.object({
-  // The id travels inside the `<ts>.<id>.<sig>` token, so it may not contain a
-  // `.`. The alphabet also keeps it clear of the route's reserved `!legacy`.
+  // The id travels inside the `<ts>.<id>.<sig>` token, so it may not contain a `.`.
   id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, 'id must be [A-Za-z0-9_-]{1,64}'),
   question: z.string().min(1),
   answers: z.array(z.string().refine((a) => a.trim().length > 0)).min(1),
