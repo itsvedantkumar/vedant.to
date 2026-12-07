@@ -4,28 +4,13 @@
 // (forces a CORS preflight), and sessionSecret (fails closed when unset).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { register } from 'node:module';
-
-// next/server ships with no package.json "exports" map, so Node's strict ESM
-// resolver refuses the extensionless "next/server" specifier that
-// lib/auth/guard.ts imports (only CJS `require`/webpack tolerate that).
-// Patch resolution for this one specifier before dynamically importing
-// guard.ts. This mirrors tests/alias-hook.mjs's existing "@/*" workaround —
-// test-only module plumbing, not a change to any source file.
-register(
-  'data:text/javascript,' +
-    encodeURIComponent(
-      `export function resolve(specifier, context, nextResolve) {
-         if (specifier === 'next/server') return nextResolve('next/server.js', context);
-         return nextResolve(specifier, context);
-       }`
-    ),
-  import.meta.url
-);
-
-const { checkContentType, checkOrigin, requireAdmin, sessionSecret } =
-  await import('@/lib/auth/guard');
-const { SITE_URL, SITE_HOST } = await import('@/lib/constants');
+import {
+  checkContentType,
+  checkOrigin,
+  requireAdmin,
+  sessionSecret,
+} from '@/lib/auth/guard';
+import { SITE_URL, SITE_HOST } from '@/lib/constants';
 
 function reqWithHeaders(headers: Record<string, string>): {
   headers: { get(name: string): string | null };

@@ -10,15 +10,20 @@
 //   - the site stores at most 50 messages a day, whoever sends them;
 //   - the notification mail goes out after the response.
 //
-// Every outside service is faked: Upstash (@/lib/redis) by an in-memory map,
-// @upstash/ratelimit by a limiter that answers whatever globalThis.__limit
-// says, R2 (@/lib/r2) by a recorder that can be switched off, Resend by a
+// Every outside service is faked (tests/fakes/): Upstash (@/lib/redis) by an
+// in-memory map, @upstash/ratelimit by a limiter that answers whatever the
+// test sets, R2 (@/lib/r2) by a recorder that can be switched off, Resend by a
 // recorder, proxycheck by a fetch stub. next/server's after() records its
 // task, since the real one throws outside a Next request scope.
 import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { register } from 'node:module';
 import { LEGACY_URL, SITE_URL, WHISPER_EMAIL } from '@/lib/constants';
+import { stub } from '@/tests/alias-hook.mjs';
+import { afterTasks } from '@/tests/fakes/next-server';
+import { setR2 } from '@/tests/fakes/r2';
+import { limiter, resetLimiter } from '@/tests/fakes/ratelimit';
+import { setRedis } from '@/tests/fakes/redis';
+import { mails } from '@/tests/fakes/resend';
 
 type SetOpts = { nx?: boolean; ex?: number };
 
@@ -65,21 +70,11 @@ class FakeRedis {
   }
 }
 
-type LimitAnswer = { success: boolean; reason?: string };
-
 const fake = new FakeRedis();
 const puts: unknown[] = [];
-const mails: unknown[] = [];
 const fakeR2 = { send: async (cmd: unknown) => void puts.push(cmd) };
-let afterTasks: (() => unknown)[] = [];
 let proxyCalls = 0;
 let proxyAnswer: () => Response = () => Response.json({ status: 'ok' });
-
-Reflect.set(globalThis, '__fakeRedis', fake);
-Reflect.set(globalThis, '__fakeR2', fakeR2);
-Reflect.set(globalThis, '__mails', mails);
-Reflect.set(globalThis, '__after', (task: () => unknown) => afterTasks.push(task));
-Reflect.set(globalThis, '__limit', undefined);
 
 globalThis.fetch = async (input: string | URL | Request) => {
   const url = new URL(input instanceof Request ? input.url : input);
@@ -88,54 +83,12 @@ globalThis.fetch = async (input: string | URL | Request) => {
   return proxyAnswer();
 };
 
-register(
-  'data:text/javascript,' +
-    encodeURIComponent(
-      `export async function resolve(specifier, context, nextResolve) {
-         const stub = (code) => ({
-           url: 'data:text/javascript,' + encodeURIComponent(code),
-           shortCircuit: true,
-         });
-         if (specifier === 'next/server') {
-           const real = await nextResolve('next/server.js', context);
-           return stub(
-             'export * from ' + JSON.stringify(real.url) + ';' +
-             'export function after(task) { globalThis.__after(task); }'
-           );
-         }
-         if (specifier === '@/lib/redis') {
-           return stub('export const redis = globalThis.__fakeRedis;');
-         }
-         if (specifier === '@/lib/r2') {
-           return stub(
-             'export let r2 = globalThis.__fakeR2;' +
-             'globalThis.__setR2 = (v) => { r2 = v; };'
-           );
-         }
-         if (specifier === 'resend') {
-           return stub(
-             'export class Resend {' +
-             '  emails = { send: async (m) => { globalThis.__mails.push(m); return {}; } };' +
-             '}'
-           );
-         }
-         if (specifier === '@upstash/ratelimit') {
-           return stub(
-             'export class Ratelimit {' +
-             '  static slidingWindow() { return null; }' +
-             '  constructor(opts) { this.prefix = opts.prefix; }' +
-             '  async limit(id) {' +
-             '    const f = globalThis.__limit;' +
-             '    return f ? f(this.prefix, id) : { success: true };' +
-             '  }' +
-             '}'
-           );
-         }
-         return nextResolve(specifier, context);
-       }`
-    ),
-  import.meta.url
-);
+stub('next/server', '@/tests/fakes/next-server');
+stub('@/lib/redis', '@/tests/fakes/redis');
+stub('@/lib/r2', '@/tests/fakes/r2');
+stub('resend', '@/tests/fakes/resend');
+stub('@upstash/ratelimit', '@/tests/fakes/ratelimit');
+setRedis(fake);
 
 const SECRET = 'test-whisper-token-secret';
 const QUIZ_ID = 'q1';
@@ -148,18 +101,10 @@ process.env.WHISPER_QUIZ = JSON.stringify([
 process.env.RESEND_API_KEY = 'test-resend-key';
 process.env.WHISPER_TO_EMAIL = WHISPER_EMAIL;
 
-// Dynamic, not static: the resolve hook above has to be registered, and the
-// env set, before the route and its imports load.
+// Dynamic, not static: the stubs have to be in place, and the env set, before
+// the route and its imports load.
 const { POST } = await import('@/app/api/whisper/route');
 const { NextRequest } = await import('next/server');
-
-function setR2(value: typeof fakeR2 | null): void {
-  (Reflect.get(globalThis, '__setR2') as (v: unknown) => void)(value);
-}
-
-function setLimit(answer: ((prefix: string) => LimitAnswer) | undefined): void {
-  Reflect.set(globalThis, '__limit', answer);
-}
 
 function setNodeEnv(value: 'test' | 'production'): void {
   Object.assign(process.env, { NODE_ENV: value });
@@ -169,10 +114,10 @@ beforeEach(() => {
   fake.reset();
   puts.length = 0;
   mails.length = 0;
-  afterTasks = [];
+  afterTasks.length = 0;
   proxyCalls = 0;
   proxyAnswer = () => Response.json({ status: 'ok' });
-  setLimit(undefined);
+  resetLimiter();
   setR2(fakeR2);
   setNodeEnv('test');
 });
@@ -224,12 +169,12 @@ function assertNothingSpent(): void {
 
 test('a rate-limited submission keeps its token for after the limit clears', async () => {
   const tok = await token();
-  setLimit(() => ({ success: false }));
+  limiter.answer = () => ({ success: false });
   const refused = await POST(post({ body: submission(tok), ip: '203.0.113.1' }));
   assert.equal(refused.status, 429);
   assertNothingSpent();
 
-  setLimit(undefined);
+  resetLimiter();
   const accepted = await POST(post({ body: submission(tok), ip: '203.0.113.1' }));
   assert.equal(accepted.status, 200);
   assert.equal(puts.length, 1);
@@ -259,7 +204,7 @@ for (const [name, answer] of [
 ] as const) {
   test(`in production, a limiter that ${name} fails closed with 503 and spends nothing`, async () => {
     setNodeEnv('production');
-    setLimit((prefix) => (prefix === 'whisper' ? answer() : { success: true }));
+    limiter.answer = (prefix) => (prefix === 'whisper' ? answer() : { success: true });
     const res = await POST(post({ body: submission(await token()), ip: '203.0.113.3' }));
     assert.equal(res.status, 503);
     assertNothingSpent();
@@ -267,7 +212,7 @@ for (const [name, answer] of [
 }
 
 test('a legacy submission over quota never reaches proxycheck', async () => {
-  setLimit((prefix) => ({ success: prefix !== 'whisper-legacy' }));
+  limiter.answer = (prefix) => ({ success: prefix !== 'whisper-legacy' });
   const res = await POST(
     post({
       body: { token: await token('!legacy'), message: 'hello there' },

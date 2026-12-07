@@ -1,46 +1,20 @@
 // Covers lib/feed-utils.ts getSortedFeedItems: every feed item carries a
 // non-empty description. A post's is its trimmed excerpt, else the opening
 // words of its body; a daily entry's is the opening words of its body. The
-// Keystatic reader is stubbed via a module hook (same idiom as
-// tests/draft-invariant.test.ts) so no fixture touches content/.
+// Keystatic reader is replaced by tests/fakes/reader.ts, so no fixture touches
+// content/.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { register } from 'node:module';
 import type { getPublishedPosts as GetPublishedPosts } from '@/lib/posts';
 import type { getPublishedDailyEntries as GetPublishedDailyEntries } from '@/lib/daily';
+import { stub } from '@/tests/alias-hook.mjs';
+import { content } from '@/tests/fakes/reader';
 
 type PostRecord = Awaited<ReturnType<typeof GetPublishedPosts>>[number];
 type DailyRecord = Awaited<ReturnType<typeof GetPublishedDailyEntries>>[number];
 
-const readerStub =
-  'data:text/javascript,' +
-  encodeURIComponent(
-    `const get = (key) => globalThis[key] ?? [];
-     export const reader = {
-       collections: {
-         posts: { all: async () => get('__feedUtilsPosts') },
-         daily: { all: async () => get('__feedUtilsDaily') },
-       },
-     };`
-  );
-register(
-  'data:text/javascript,' +
-    encodeURIComponent(
-      `export function resolve(specifier, context, nextResolve) {
-         if (
-           specifier === './reader' &&
-           context.parentURL &&
-           /\\/lib\\/(posts|daily)\\.ts$/.test(context.parentURL)
-         ) {
-           return { url: ${JSON.stringify(readerStub)}, shortCircuit: true };
-         }
-         return nextResolve(specifier, context);
-       }`
-    ),
-  import.meta.url
-);
-
-// Imported after register() so the reader stub is in place when it loads.
+stub('@/lib/reader', '@/tests/fakes/reader');
+// Dynamic, not static: the stub has to be in place before lib/posts loads.
 const { getSortedFeedItems } = await import('@/lib/feed-utils');
 
 const body = async () => [
@@ -71,8 +45,8 @@ function daily(slug: string): DailyRecord {
 }
 
 function setContent(posts: PostRecord[], entries: DailyRecord[]): void {
-  Reflect.set(globalThis, '__feedUtilsPosts', posts);
-  Reflect.set(globalThis, '__feedUtilsDaily', entries);
+  content.posts = posts;
+  content.daily = entries;
 }
 
 test('post with an empty excerpt is described by its opening body words', async () => {

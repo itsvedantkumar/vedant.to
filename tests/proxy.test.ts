@@ -3,51 +3,25 @@
 // session cookie, and it decides without any network call.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { register } from 'node:module';
+import { stub } from '@/tests/alias-hook.mjs';
+import { limiter } from '@/tests/fakes/ratelimit';
+import { setRedis } from '@/tests/fakes/redis';
 
-// next/server has no "exports" map, so Node's ESM resolver needs the file name;
-// same workaround as tests/guard.test.ts. Redis is made truthy and the limiter
-// counts its calls, so "no limiter work" below is measured with a limiter that
-// would have run.
-register(
-  'data:text/javascript,' +
-    encodeURIComponent(
-      `export function resolve(specifier, context, nextResolve) {
-         if (specifier === 'next/server') return nextResolve('next/server.js', context);
-         if (specifier === '@/lib/redis') {
-           return { url: 'data:text/javascript,export const redis = {};', shortCircuit: true };
-         }
-         if (specifier === '@upstash/ratelimit') {
-           return {
-             url: 'data:text/javascript,' + encodeURIComponent(
-               'export class Ratelimit {' +
-               '  static slidingWindow() { return null; }' +
-               '  async limit() { globalThis.__limitCalls = (globalThis.__limitCalls ?? 0) + 1; return { success: true }; }' +
-               '}'
-             ),
-             shortCircuit: true,
-           };
-         }
-         return nextResolve(specifier, context);
-       }`
-    ),
-  import.meta.url
-);
+// Redis is made truthy and the limiter counts its calls, so "no limiter work"
+// below is measured with a limiter that would have run.
+stub('@upstash/ratelimit', '@/tests/fakes/ratelimit');
+stub('@/lib/redis', '@/tests/fakes/redis');
+setRedis({});
 
 const SECRET = 'test-session-secret-at-least-32-chars!!';
 process.env.KEYSTATIC_SESSION_SECRET = SECRET;
 
-// Dynamic, not static: the resolve hook above has to be registered before these
-// modules (and their imports) load, and static imports are hoisted above it.
+// Dynamic, not static: the stubs above have to be in place before these
+// modules (and their imports) load, and static imports are hoisted above them.
 const { proxy, config } = await import('@/proxy');
 const { NextRequest } = await import('next/server');
-const { unstable_doesMiddlewareMatch } =
-  await import('next/experimental/testing/server.js');
+const { unstable_doesMiddlewareMatch } = await import('next/experimental/testing/server');
 const { SESSION_COOKIE, bytesToB64Url, signSession } = await import('@/lib/auth/session');
-
-function limitCalls(): number {
-  return Reflect.get(globalThis, '__limitCalls') ?? 0;
-}
 
 /** A correctly signed cookie carrying any payload, built the way signSession builds one. */
 async function signRaw(payload: object): Promise<string> {
@@ -120,21 +94,21 @@ test('a non-GET request is never redirected, even with an HTML accept header', a
 });
 
 test('an anonymous request does no limiter work', async () => {
-  const before = limitCalls();
+  const before = limiter.calls;
   await proxy(request('/keystatic', NAVIGATE));
   await proxy(request('/api/keystatic/tree'));
-  assert.equal(limitCalls() - before, 0);
+  assert.equal(limiter.calls - before, 0);
 });
 
 test('a passkey session passes with a nonce CSP and no limiter work', async () => {
   const cookie = await signSession({ m: 'passkey', cid: 'abc' }, SECRET);
-  const before = limitCalls();
+  const before = limiter.calls;
   const res = await proxy(
     request('/keystatic', { ...NAVIGATE, cookie: `${SESSION_COOKIE}=${cookie}` })
   );
   assert.equal(res.headers.get('x-middleware-next'), '1');
   assert.match(res.headers.get('content-security-policy') ?? '', /'nonce-/);
-  assert.equal(limitCalls() - before, 0);
+  assert.equal(limiter.calls - before, 0);
 });
 
 test('a correctly signed password-method session is rejected', async () => {

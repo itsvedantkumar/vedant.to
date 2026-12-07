@@ -4,7 +4,14 @@ import security from 'eslint-plugin-security';
 
 const config = [
   {
-    ignores: ['.next/**', 'node_modules/**', 'public/**', 'content/**', 'legacy/**'],
+    ignores: [
+      '.next/**',
+      'node_modules/**',
+      'public/**',
+      'content/**',
+      'legacy/site/**',
+      'legacy/assets/**',
+    ],
   },
   ...nextVitals,
   ...nextTs,
@@ -18,6 +25,34 @@ const config = [
       // config level rather than sprinkling per-line disables.
       'security/detect-object-injection': 'off',
       'security/detect-non-literal-fs-filename': 'warn',
+    },
+  },
+  // Drafts must never reach the live site. Only lib/posts.ts and lib/daily.ts
+  // touch the posts and daily collections (their getPublished* helpers filter
+  // drafts and undated entries), and only lib/reader.ts builds a reader.
+  {
+    ignores: ['lib/posts.ts', 'lib/daily.ts', 'lib/reader.ts'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector:
+            "MemberExpression[object.property.name='collections'][property.name=/^(posts|daily)$/]",
+          message:
+            'Read posts and daily entries through lib/posts.ts or lib/daily.ts, which filter out drafts.',
+        },
+      ],
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [
+            {
+              name: '@keystatic/core/reader',
+              message: 'Use the shared reader in lib/reader.ts.',
+            },
+          ],
+        },
+      ],
     },
   },
 ];

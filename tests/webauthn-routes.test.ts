@@ -23,7 +23,6 @@
 // outside a Next request scope.
 import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { register } from 'node:module';
 import {
   createHash,
   generateKeyPairSync,
@@ -36,6 +35,9 @@ import type {
   AuthenticationResponseJSON,
   RegistrationResponseJSON,
 } from '@simplewebauthn/server';
+import { stub } from '@/tests/alias-hook.mjs';
+import { afterTasks } from '@/tests/fakes/next-server';
+import { setRedis } from '@/tests/fakes/redis';
 
 // --- in-memory Upstash client --------------------------------------------------
 
@@ -127,55 +129,18 @@ class FakeRedis {
 }
 
 const fake = new FakeRedis();
-Reflect.set(globalThis, '__fakeRedis', fake);
-Reflect.set(globalThis, '__afterTasks', []);
-
-register(
-  'data:text/javascript,' +
-    encodeURIComponent(
-      `export async function resolve(specifier, context, nextResolve) {
-         if (specifier === 'next/server') {
-           // next/server ships with no "exports" map, so the file name is
-           // needed; everything but after() is the real module.
-           const real = await nextResolve('next/server.js', context);
-           return {
-             url: 'data:text/javascript,' + encodeURIComponent(
-               'export * from ' + JSON.stringify(real.url) + ';' +
-               'export function after(task) { globalThis.__afterTasks.push(task); }'
-             ),
-             shortCircuit: true,
-           };
-         }
-         if (specifier === '@/lib/redis') {
-           return {
-             url: 'data:text/javascript,export const redis = globalThis.__fakeRedis;',
-             shortCircuit: true,
-           };
-         }
-         if (specifier === '@upstash/ratelimit') {
-           return {
-             url: 'data:text/javascript,' + encodeURIComponent(
-               'export class Ratelimit {' +
-               '  static slidingWindow() { return null; }' +
-               '  async limit() { return { success: true }; }' +
-               '}'
-             ),
-             shortCircuit: true,
-           };
-         }
-         return nextResolve(specifier, context);
-       }`
-    ),
-  import.meta.url
-);
+stub('next/server', '@/tests/fakes/next-server');
+stub('@/lib/redis', '@/tests/fakes/redis');
+stub('@upstash/ratelimit', '@/tests/fakes/ratelimit');
+setRedis(fake);
 
 const SECRET = 'test-session-secret-at-least-32-chars!!';
 const TOKEN = 'test-enroll-token-at-least-32-chars!!!!';
 process.env.KEYSTATIC_SESSION_SECRET = SECRET;
 process.env.KEYSTATIC_ENROLL_TOKEN = TOKEN;
 
-// Dynamic, not static: the resolve hook above has to be registered before the
-// routes and their imports load, and static imports are hoisted above it.
+// Dynamic, not static: the stubs above have to be in place before the routes
+// and their imports load, and static imports are hoisted above them.
 const regOptions = await import('@/app/api/auth/webauthn/register/options/route');
 const regVerify = await import('@/app/api/auth/webauthn/register/verify/route');
 const authOptions = await import('@/app/api/auth/webauthn/authenticate/options/route');
@@ -188,7 +153,7 @@ fake.counterAdvances = store.counterAdvances;
 
 beforeEach(() => {
   fake.reset();
-  Reflect.set(globalThis, '__afterTasks', []);
+  afterTasks.length = 0;
 });
 
 // --- software authenticator ----------------------------------------------------

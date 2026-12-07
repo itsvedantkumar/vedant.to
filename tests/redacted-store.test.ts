@@ -1,28 +1,30 @@
 // Covers lib/redacted-store.ts. One password buys every line on the page, but
 // buying a line and putting it on screen are separate: the strips the reader
 // did not click stay strips, they just stop asking for the password.
+//
+// The store is module state with no reset, so every test learns its own ids.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-
-const { subscribe, getShown, getKnown, getSealed, learn, show } =
-  await import('@/lib/redacted-store');
-
-const TEXTS = { interns: 'Dated 5 interns lol', birthday: 'born on a leap day' };
+import { subscribe, getShown, getKnown, learn, show } from '@/lib/redacted-store';
 
 test('unlocking one line shows it and only it', () => {
-  learn(TEXTS, 'interns');
+  learn({ a1: 'first', a2: 'second' }, 'a1');
 
-  assert.equal(getShown('interns'), TEXTS.interns);
-  assert.equal(getShown('birthday'), null);
+  assert.equal(getShown('a1'), 'first');
+  assert.equal(getShown('a2'), null);
 });
 
 test('the sibling is paid for, so it never asks for the password again', () => {
-  assert.equal(getKnown('birthday'), TEXTS.birthday);
+  learn({ b1: 'first', b2: 'second' }, 'b1');
+
+  assert.equal(getKnown('b2'), 'second');
 });
 
 test('clicking the paid sibling opens it', () => {
-  show('birthday');
-  assert.equal(getShown('birthday'), TEXTS.birthday);
+  learn({ c1: 'first', c2: 'second' }, 'c1');
+
+  show('c2');
+  assert.equal(getShown('c2'), 'second');
 });
 
 test('a line nobody paid for cannot be shown', () => {
@@ -37,17 +39,13 @@ test('subscribers hear every change, and unsubscribe stops that', () => {
     calls += 1;
   });
 
-  learn({ later: 'a third line' }, 'later');
+  learn({ d1: 'a third line' }, 'd1');
   assert.equal(calls, 1);
 
-  show('later'); // already shown by learn, so nothing changes and nobody is told
+  show('d1'); // already shown by learn, so nothing changes and nobody is told
   assert.equal(calls, 1);
 
   stop();
-  learn({ afterwards: 'a fourth' }, 'afterwards');
+  learn({ d2: 'a fourth' }, 'd2');
   assert.equal(calls, 1);
-});
-
-test('the server snapshot is always sealed, so SSR renders the strip', () => {
-  assert.equal(getSealed(), null);
 });

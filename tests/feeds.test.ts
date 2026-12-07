@@ -1,47 +1,21 @@
 // Covers what the RSS, JSON Feed and sitemap routes publish: live posts and
 // daily entries only, titles escaped for XML, the site's own description, and
-// no admin or unlisted pages. The Keystatic reader is stubbed via a module
-// hook (same idiom as tests/draft-invariant.test.ts) so no fixture touches
-// content/; the routes and lib code run unmodified.
+// no admin or unlisted pages. The Keystatic reader is replaced by
+// tests/fakes/reader.ts, so no fixture touches content/; the routes and lib
+// code run unmodified.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { register } from 'node:module';
 import type { getPublishedPosts as GetPublishedPosts } from '@/lib/posts';
 import type { getPublishedDailyEntries as GetPublishedDailyEntries } from '@/lib/daily';
 import { SITE_DESCRIPTION, SITE_URL } from '@/lib/constants';
+import { stub } from '@/tests/alias-hook.mjs';
+import { content } from '@/tests/fakes/reader';
 
 type PostRecord = Awaited<ReturnType<typeof GetPublishedPosts>>[number];
 type DailyRecord = Awaited<ReturnType<typeof GetPublishedDailyEntries>>[number];
 
-const readerStub =
-  'data:text/javascript,' +
-  encodeURIComponent(
-    `const get = (key) => globalThis[key] ?? [];
-     export const reader = {
-       collections: {
-         posts: { all: async () => get('__feedsPosts') },
-         daily: { all: async () => get('__feedsDaily') },
-       },
-     };`
-  );
-register(
-  'data:text/javascript,' +
-    encodeURIComponent(
-      `export function resolve(specifier, context, nextResolve) {
-         if (
-           specifier === './reader' &&
-           context.parentURL &&
-           /\\/lib\\/(posts|daily)\\.ts$/.test(context.parentURL)
-         ) {
-           return { url: ${JSON.stringify(readerStub)}, shortCircuit: true };
-         }
-         return nextResolve(specifier, context);
-       }`
-    ),
-  import.meta.url
-);
-
-// Imported after register() so the reader stub is in place when they load.
+stub('@/lib/reader', '@/tests/fakes/reader');
+// Dynamic, not static: the stub has to be in place before lib/posts loads.
 const { GET: rss } = await import('@/app/rss.xml/route');
 const { GET: jsonFeed } = await import('@/app/feed.json/route');
 const { GET: sitemap } = await import('@/app/sitemap.xml/route');
@@ -73,15 +47,15 @@ function daily(slug: string, date: string, draft: boolean): DailyRecord {
   return { slug, entry: { slug, date, draft, content: body } };
 }
 
-Reflect.set(globalThis, '__feedsPosts', [
+content.posts = [
   post('live', 'A & B <c>', '2025-03-01', false),
   post('older', 'Older', '2025-01-01', false),
   post('secret', 'Secret', '2025-04-01', true),
-]);
-Reflect.set(globalThis, '__feedsDaily', [
+];
+content.daily = [
   daily('2-february-2025', '2025-02-02', false),
   daily('hidden-day', '2025-05-05', true),
-]);
+];
 
 const ADMIN_PATHS = ['/keystatic', '/auth', '/whisper', '/api'];
 

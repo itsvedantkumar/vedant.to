@@ -19,24 +19,6 @@
 // keeps this test honest if the archive ever moves.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { register } from 'node:module';
-
-// Same next/server resolver shim as tests/whisper-route.test.ts.
-register(
-  'data:text/javascript,' +
-    encodeURIComponent(
-      `export function resolve(specifier, context, nextResolve) {
-         if (specifier === 'next/server') return nextResolve('next/server.js', context);
-         return nextResolve(specifier, context);
-       }`
-    ),
-  import.meta.url
-);
-
-// Pinned for the same reason as tests/whisper-route.test.ts: a Vercel build
-// container exports NODE_ENV=production, and the non-production branch of the
-// origin check is what admits the localhost origin used as "the main site".
-Object.assign(process.env, { NODE_ENV: 'test' });
 
 const TOKEN_SECRET = 'test-whisper-token-secret';
 const QUIZ_ID = 'q1';

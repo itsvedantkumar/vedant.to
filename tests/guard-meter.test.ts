@@ -4,47 +4,24 @@
 // denied or unreachable limiter refuses even the right token.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { register } from 'node:module';
+import { stub } from '@/tests/alias-hook.mjs';
+import { limiter, resetLimiter } from '@/tests/fakes/ratelimit';
+import { setRedis } from '@/tests/fakes/redis';
 
-// The limiter stub counts its calls and answers with globalThis.__limitResult,
-// so each test decides what Upstash says. @/lib/redis is made truthy so the
-// guard builds its limiters at all; next/server needs the same extension fix as
-// tests/guard.test.ts.
-register(
-  'data:text/javascript,' +
-    encodeURIComponent(
-      `export function resolve(specifier, context, nextResolve) {
-         if (specifier === 'next/server') return nextResolve('next/server.js', context);
-         if (specifier === '@/lib/redis') {
-           return { url: 'data:text/javascript,export const redis = {};', shortCircuit: true };
-         }
-         if (specifier === '@upstash/ratelimit') {
-           return {
-             url: 'data:text/javascript,' + encodeURIComponent(
-               'export class Ratelimit {' +
-               '  static slidingWindow() { return null; }' +
-               '  async limit() {' +
-               '    globalThis.__limitCalls = (globalThis.__limitCalls ?? 0) + 1;' +
-               '    return globalThis.__limitResult ?? { success: true };' +
-               '  }' +
-               '}'
-             ),
-             shortCircuit: true,
-           };
-         }
-         return nextResolve(specifier, context);
-       }`
-    ),
-  import.meta.url
-);
+// The limiter fake counts its calls and answers what each test sets, so each
+// test decides what Upstash says. Redis is made truthy so the guard builds its
+// limiters at all.
+stub('@upstash/ratelimit', '@/tests/fakes/ratelimit');
+stub('@/lib/redis', '@/tests/fakes/redis');
+setRedis({});
 
 const SECRET = 'test-session-secret-at-least-32-chars!!';
 const TOKEN = 'test-enroll-token-at-least-32-chars!!!!';
 process.env.KEYSTATIC_SESSION_SECRET = SECRET;
 process.env.KEYSTATIC_ENROLL_TOKEN = TOKEN;
 
-// Dynamic, not static: the resolve hook above has to be registered before the
-// guard and its imports load, and static imports are hoisted above it.
+// Dynamic, not static: the stubs above have to be in place before the guard
+// and its imports load, and static imports are hoisted above them.
 const { requireAdmin } = await import('@/lib/auth/guard');
 const { signSession } = await import('@/lib/auth/session');
 
@@ -56,17 +33,20 @@ function req(headers: Record<string, string>, cookie?: string) {
 }
 
 async function metered<T>(run: () => Promise<T>): Promise<{ calls: number; result: T }> {
-  const before = Reflect.get(globalThis, '__limitCalls') ?? 0;
+  const before = limiter.calls;
   const result = await run();
-  return { calls: (Reflect.get(globalThis, '__limitCalls') ?? 0) - before, result };
+  return { calls: limiter.calls - before, result };
 }
 
-async function withLimitResult<T>(result: object, run: () => Promise<T>): Promise<T> {
-  Reflect.set(globalThis, '__limitResult', result);
+async function withLimitResult<T>(
+  result: { success: boolean; reason?: string },
+  run: () => Promise<T>
+): Promise<T> {
+  limiter.answer = () => result;
   try {
     return await run();
   } finally {
-    Reflect.deleteProperty(globalThis, '__limitResult');
+    resetLimiter();
   }
 }
 

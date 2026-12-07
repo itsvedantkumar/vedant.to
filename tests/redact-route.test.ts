@@ -1,19 +1,7 @@
 // Covers app/api/redact/route.ts: the only path to a redacted line's plaintext.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { register } from 'node:module';
 import { SITE_URL } from '@/lib/constants';
-
-register(
-  'data:text/javascript,' +
-    encodeURIComponent(
-      `export function resolve(specifier, context, nextResolve) {
-         if (specifier === 'next/server') return nextResolve('next/server.js', context);
-         return nextResolve(specifier, context);
-       }`
-    ),
-  import.meta.url
-);
 
 // The preload sets NODE_ENV=test and strips Redis, so the localhost origin
 // below is accepted and a missing Redis degrades to "no limiter" instead of
