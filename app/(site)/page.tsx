@@ -32,7 +32,7 @@ export default async function Home() {
         <p className="text-gray-600 dark:text-zinc-400">{SITE_DESCRIPTION}</p>
         <p className="mt-2">
           <Link href="/sidequests" className={TEXT_LINK}>
-            Crazy things I&apos;ve done
+            My Sidequests
           </Link>
         </p>
       </div>
