@@ -8,20 +8,43 @@ repo but never runs for the same reason; `.githooks/pre-push` already runs `gitl
 
 ## What runs where
 
-| Job        | Where                                   | Schedule                       | Does                                                                                                                                                                                                                                                                      |
-| ---------- | --------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Backup     | `ops/worker/index.mjs`, `runBackup`     | daily 03:17 UTC                | Fetches the GitHub tarball of `main`, writes it to the private backup bucket as `backups/repo-YYYY-MM-DD.tar.gz`, prunes copies older than 30 days, and mirrors the public asset bucket into `r2-assets/` in the same bucket.                                             |
-| Health     | `ops/worker/index.mjs`, `runHealth`     | 00:20, 06:20, 12:20, 18:20 UTC | Probes `/`, `/blog`, `/rss.xml`, `/feed.json`, `/sitemap.xml`, `/robots.txt`, and checks the homepage response contains the site name. Emails once through Resend when it starts failing, once when it recovers. State lives at `health/state.json` in the backup bucket. |
-| IndexNow   | `scripts/indexnow.mjs`, npm `postbuild` | every production build         | Pings IndexNow with every public URL. Runs only when `VERCEL_ENV=production` (or `INDEXNOW_FORCE=1`), so local, preview and CI builds skip it. The key is whichever `public/<32 hex>.txt` file exists.                                                                    |
-| Link check | `npm run links`                         | manual, no schedule            | Runs `lychee` over `content/**/*.mdoc` and README.md. Run it yourself before a release.                                                                                                                                                                                   |
+| Job        | Where                                   | Schedule                       | Does                                                                                                                                                                                                                                                                                                                                                                     |
+| ---------- | --------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Backup     | `ops/worker/index.mjs`, `runBackup`     | daily 03:17 UTC                | Fetches the tarball of `main` from `codeload.github.com`, writes it to the private backup bucket as `backups/repo-YYYY-MM-DD.tar.gz`, prunes copies older than 30 days (only after today's copy is stored, and never below the newest 7), and mirrors the public asset bucket into `r2-assets/` in the same bucket.                                                      |
+| Health     | `ops/worker/index.mjs`, `runHealth`     | 00:20, 06:20, 12:20, 18:20 UTC | Probes `/`, `/blog`, `/rss.xml`, `/feed.json`, `/sitemap.xml`, `/robots.txt`, checks the homepage response contains the site name, and reads the newest status of the latest `Production` deployment from the GitHub Deployments API. Emails once through Resend when it starts failing, once when it recovers. State lives at `health/state.json` in the backup bucket. |
+| IndexNow   | `scripts/indexnow.mjs`, npm `postbuild` | every production build         | Pings IndexNow with every public URL. Runs only when `VERCEL_ENV=production` (or `INDEXNOW_FORCE=1`), so local, preview and CI builds skip it. The key is whichever `public/<32 hex>.txt` file exists.                                                                                                                                                                   |
+| Link check | `npm run links`                         | manual, no schedule            | Runs `lychee` over `content/**/*.mdoc` and README.md. Run it yourself before a release.                                                                                                                                                                                                                                                                                  |
 
 ## Limits
 
 The Worker runs on Cloudflare's free plan: 50 subrequests and 10 ms CPU per invocation.
-Every R2 read or write is a subrequest, so the asset mirror copies at most 18 objects
-(`MIRROR_BUDGET` in `ops/worker/index.mjs`) per backup run. A large batch of changed assets
-converges over a few days instead of failing in one run. The tarball fetch is capped at
-100 MB (`MAX_TARBALL_BYTES`); a repo bigger than that needs a different approach.
+Every fetch and every R2 read, write, list page or delete is a subrequest, so the backup run
+counts them (`SUBREQUEST_LIMIT` in `ops/worker/index.mjs`). Bucket listings follow R2's
+cursor 1,000 keys a page; the asset mirror then copies changed objects (a get and a put each)
+until the budget is spent, and logs how many are left as `mirrorPending`. A large batch of
+changed assets converges over a few days instead of failing in one run. A listing that cannot
+finish inside the budget stops, and the run reports it as a failure and emails. The tarball
+fetch is capped at 100 MB (`MAX_TARBALL_BYTES`); a repo bigger than that needs a different
+approach.
+
+## Alerts
+
+Both jobs email through Resend. A health alert counts as sent only when Resend accepts it:
+if the send fails, or `RESEND_API_KEY` is unset, the stored state stays as it was and the next
+run tries again, so a broken mail setup repeats the attempt every six hours rather than
+losing the alert.
+
+The health run reads
+`GET api.github.com/repos/<repo>/deployments?environment=Production&per_page=1` and then that
+deployment's `/statuses?per_page=1`, unauthenticated. A newest status of `failure` or `error`
+is a failing line (`deploy: latest Production deployment failure (<sha>)`): a failed build
+leaves the previous deploy serving, so the route probes alone stay green. This is the check
+whose absence let production deploys fail for three months unnoticed. Any other answer from
+GitHub (rate limit, outage) skips the check rather than failing it. A new deploy that is still
+building counts as recovered.
+
+Pruning never runs on a day the snapshot failed, so a fetch that keeps failing cannot age every
+copy out; the backup-failed email fires instead.
 
 ## Deploy
 
@@ -32,13 +55,14 @@ R2_BUCKET_NAME=<assets bucket> R2_BACKUP_BUCKET_NAME=<backup bucket> npm run ops
 This runs `scripts/ops-deploy.mjs`, which reads `site.config.mjs` for the site's identity
 (URL, host, name, GitHub repo, alert sender and recipient), takes the two bucket names from
 the environment, writes `ops/worker/wrangler.generated.jsonc` (gitignored, so no identity
-is checked in), and deploys it with `npx wrangler@4 deploy`. The backup bucket must differ
+is checked in), and deploys it with `npx --yes wrangler@4.169.1 deploy` (an exact pin: wrangler
+runs with the Cloudflare API token in its environment). The backup bucket must differ
 from the assets bucket; the script refuses to deploy otherwise.
 
 One secret has to be set once, by hand, so it never touches argv or the generated config:
 
 ```sh
-npx wrangler secret put RESEND_API_KEY --config ops/worker/wrangler.generated.jsonc
+npx --yes wrangler@4.169.1 secret put RESEND_API_KEY --config ops/worker/wrangler.generated.jsonc
 ```
 
 `ALERT_TO` is not a secret. It comes from `site.email.securityContact` in `site.config.mjs`
@@ -50,7 +74,7 @@ backup and health crons finished green.
 ## Run it by hand
 
 ```sh
-npx wrangler dev --config ops/worker/wrangler.generated.jsonc --test-scheduled
+npx --yes wrangler@4.169.1 dev --config ops/worker/wrangler.generated.jsonc --test-scheduled
 ```
 
 Then, in another terminal, fire the cron you want to test:
@@ -65,12 +89,12 @@ The Worker has no route of its own; `fetch()` only exists to answer `--test-sche
 ## Logs
 
 ```sh
-npx wrangler tail --config ops/worker/wrangler.generated.jsonc
+npx --yes wrangler@4.169.1 tail --config ops/worker/wrangler.generated.jsonc
 ```
 
 Each run logs one JSON line, `{"job": "backup", ...}` or `{"job": "health", ...}`, with
-enough in it to see what happened without re-running the job: bytes written, objects pruned
-and mirrored, or which paths failed.
+enough in it to see what happened without re-running the job: bytes written, objects pruned,
+mirrored and still pending, or which checks failed.
 
 ## What was dropped, and why
 
@@ -78,8 +102,9 @@ Four scheduled workflows were deleted: `backup.yml`, `health.yml`, `indexnow.yml
 `links.yml`. All four needed GitHub Actions, which is permanently billing-locked. What they
 did, and where it lives now:
 
-- Health's "prod lags main" check is gone outright. It needed a Vercel token to compare the
-  deployed commit against `main`, and nothing replaces it yet.
+- Health's "prod lags main" check is gone. It needed a Vercel token to compare the deployed
+  commit against `main`. The health run's deployment-status check covers the failure that
+  matters (a production build that failed) without any token.
 - Backup's git tags (`backup/YYYY-MM-DD`) and workflow artifacts are gone. Git history
   already covers the same ground: the tag pointed at a commit already reachable from `main`,
   and the artifact held the same content the repo already tracks.
