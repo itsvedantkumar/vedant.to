@@ -20,6 +20,7 @@
     "test": "node --experimental-strip-types --import ./tests/setup.mjs --test --test-timeout=60000 tests/*.test.ts",
     "test:file": "node --experimental-strip-types --import ./tests/setup.mjs --test --test-timeout=60000",
     "test:integration": "node --experimental-strip-types --import ./tests/setup.mjs --test --test-timeout=60000 tests/integration/*.test.ts",
+    "lighthouse": "next build && npx --yes @lhci/cli@0.16.1 autorun",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "images:sync": "node scripts/sync-images-to-r2.mjs",
