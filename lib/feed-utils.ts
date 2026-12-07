@@ -1,7 +1,8 @@
-import { getPublishedPosts } from './posts';
-import { getPublishedDailyEntries } from './daily';
-import { formatDate } from './date';
-import { SITE_URL } from './constants';
+import { getPublishedPosts, postDescription } from '@/lib/posts';
+import { getPublishedDailyEntries } from '@/lib/daily';
+import { formatDate } from '@/lib/date';
+import { SITE_URL } from '@/lib/constants';
+import { docToExcerpt } from '@/lib/excerpt';
 
 export const FEED_CACHE_CONTROL = 'public, max-age=3600, stale-while-revalidate=86400';
 
@@ -37,23 +38,23 @@ export type FeedItem = {
 export async function getSortedFeedItems(): Promise<FeedItem[]> {
   const { posts, daily } = await getPublishedContent();
 
-  const postItems: FeedItem[] = posts.map(({ slug, entry }) => ({
+  const postItems = posts.map(async ({ slug, entry }): Promise<FeedItem> => ({
     title: entry.title,
     url: `${SITE_URL}/blog/${slug}`,
-    excerpt: entry.excerpt ?? '',
+    excerpt: await postDescription(entry),
     date: new Date(entry.publishedAt),
     updatedAt: entry.updatedAt ? new Date(entry.updatedAt) : undefined,
     coverImage: entry.coverImage,
   }));
 
-  const dailyItems: FeedItem[] = daily.map(({ slug, entry }) => ({
+  const dailyItems = daily.map(async ({ slug, entry }): Promise<FeedItem> => ({
     title: formatDate(entry.date, 'long'),
     url: `${SITE_URL}/daily/${slug}`,
-    excerpt: '',
+    excerpt: docToExcerpt(await entry.content()),
     date: new Date(entry.date),
   }));
 
-  return [...postItems, ...dailyItems].sort(
+  return (await Promise.all([...postItems, ...dailyItems])).sort(
     (a, b) => b.date.getTime() - a.date.getTime()
   );
 }
