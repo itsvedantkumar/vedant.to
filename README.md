@@ -18,6 +18,7 @@ Cloudflare Workers for scheduled jobs and the old site's archive.
 | `app/keystatic/`             | The CMS UI                                                         |
 | `app/auth/keystatic/`        | Passkey login and device management                                |
 | `proxy.ts`                   | The `/keystatic` gate (Next 16 proxy, Node runtime)                |
+| `instrumentation-client.ts`  | PostHog browser client, production deploys only                    |
 | `lib/`                       | Content readers, feeds, SEO, env (`lib/env.ts`), input validation  |
 | `content/`                   | Keystatic collections: `posts/`, `daily/` (`.mdoc`), `quotes/`     |
 | `scripts/`                   | Content audit, identity check, image sync, deploy helpers, restore |
@@ -55,6 +56,7 @@ local mode and writes straight to `content/`; no GitHub credentials are needed.
 | `npm run lint`             | ESLint (next + security), warnings included                   |
 | `npm run typecheck`        | `tsc --noEmit`                                                |
 | `npm run format`           | Prettier over the repo                                        |
+| `npm run links`            | lychee link check over content and README (manual)            |
 
 Where they run:
 
@@ -175,6 +177,7 @@ closed until you set their variables; delete them if you don't want them. `legac
 - [docs/ops.md](docs/ops.md): Workers, backups, health checks, redacted lines, legacy archive.
 - [docs/security.md](docs/security.md): scanners and repository security settings.
 - [.env.example](.env.example): every environment variable.
+- [.omp/AGENTS.md](.omp/AGENTS.md): build, test, lint and run commands for agents.
 
 ## Credits
 

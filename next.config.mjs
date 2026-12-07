@@ -29,6 +29,10 @@ const PUBLIC_CSP = [
   "object-src 'none'",
 ].join('; ');
 
+// Same on the public site and the CMS: neither uses any of these features.
+const PERMISSIONS_POLICY =
+  'camera=(), microphone=(), geolocation=(), interest-cohort=(), browsing-topics=(), payment=(), usb=()';
+
 // Framer slug -> the slug its post was migrated under.
 const LEGACY_RENAMES = {
   'indian-food-chai-soft-power': 'indian-food-chai-and-soft-power',
@@ -164,6 +168,7 @@ export default {
           { key: 'X-Content-Type-Options', value: 'nosniff' },
           { key: 'X-Frame-Options', value: 'SAMEORIGIN' },
           { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
+          { key: 'Permissions-Policy', value: PERMISSIONS_POLICY },
           ...(isProd
             ? [
                 {
@@ -180,11 +185,7 @@ export default {
           { key: 'X-Content-Type-Options', value: 'nosniff' },
           { key: 'X-Frame-Options', value: 'DENY' },
           { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
-          {
-            key: 'Permissions-Policy',
-            value:
-              'camera=(), microphone=(), geolocation=(), interest-cohort=(), browsing-topics=(), payment=(), usb=()',
-          },
+          { key: 'Permissions-Policy', value: PERMISSIONS_POLICY },
           ...(isProd
             ? [
                 {

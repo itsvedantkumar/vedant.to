@@ -1,3 +1,4 @@
+// Next 16 renamed the middleware.ts file convention to proxy.ts; this is that file.
 import { NextRequest, NextResponse } from 'next/server';
 import { SESSION_COOKIE, verifySession } from '@/lib/auth/session';
 import { authEnv, isProduction } from '@/lib/env';
