@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { DocumentRenderer } from '@keystatic/core/renderer';
 import { reader } from '@/lib/reader';
-import { getPublishedPosts } from '@/lib/posts';
+import { getPublishedPosts, postDescription } from '@/lib/posts';
 import { renderers } from '@/lib/renderers';
 import { createMetadata, coverImageUrl } from '@/lib/metadata';
 import { getReadingStats } from '@/lib/reading-time';
@@ -35,7 +35,7 @@ export async function generateMetadata({
 
     return createMetadata({
       title: post.title,
-      description: post.excerpt ?? post.title,
+      description: await postDescription(post),
       path: `/blog/${slug}`,
       publishedAt: post.publishedAt,
       updatedAt: post.updatedAt,
@@ -69,7 +69,7 @@ export default async function BlogPost({
 
   const schema = articleSchema({
     title: post.title,
-    description: post.excerpt ?? post.title,
+    description: await postDescription(post),
     slug,
     publishedAt: post.publishedAt,
     updatedAt: post.updatedAt,
