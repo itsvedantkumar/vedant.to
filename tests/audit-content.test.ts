@@ -53,3 +53,17 @@ test('a loose list still fails', () => {
     frontmatter('publishedAt: 2026-01-01\nexcerpt: Summary.\n') + '\n- one\n\n- two\n';
   assert.equal(auditExitCode('posts/loose-list.mdoc', source), 1);
 });
+
+// The build converts these to .webp and the renderer requests the .webp, so a
+// CMS upload of any image type must not fail the audit.
+test('PNG/JPEG body images and PNG/GIF covers on the asset host pass', () => {
+  const source =
+    frontmatter(
+      `publishedAt: 2026-01-01\nexcerpt: Summary.\ncoverImage: >-\n  ${site.assetsUrl}/i/x/cover.png\n`
+    ) + `\n![](${site.assetsUrl}/i/x/a.png)\n\n![](${site.assetsUrl}/i/x/b.JPG)\n`;
+  assert.equal(auditExitCode('posts/png-images.mdoc', source), 0);
+  const gifCover = frontmatter(
+    `publishedAt: 2026-01-01\nexcerpt: Summary.\ncoverImage: ${site.assetsUrl}/i/x/cover.gif\n`
+  );
+  assert.equal(auditExitCode('posts/gif-cover.mdoc', gifCover + '\nBody.\n'), 0);
+});
