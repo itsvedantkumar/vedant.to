@@ -9,7 +9,7 @@
 // Usage:
 //   R2_BUCKET_NAME=<assets> R2_BACKUP_BUCKET_NAME=<backups> npm run ops:deploy
 // One-time secret (prompted, never on argv):
-//   npx wrangler secret put RESEND_API_KEY --config ops/worker/wrangler.generated.jsonc
+//   npx --yes wrangler@4.169.1 secret put RESEND_API_KEY --config ops/worker/wrangler.generated.jsonc
 
 import { spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
@@ -54,6 +54,14 @@ const config = {
 const out = resolve(root, 'ops/worker/wrangler.generated.jsonc');
 writeFileSync(out, JSON.stringify(config, null, 2) + '\n');
 
-const args = ['--yes', 'wrangler@4', 'deploy', '--config', out, ...process.argv.slice(2)];
+// Exact pin: wrangler runs with the Cloudflare API token in its environment.
+const args = [
+  '--yes',
+  'wrangler@4.169.1',
+  'deploy',
+  '--config',
+  out,
+  ...process.argv.slice(2),
+];
 const res = spawnSync('npx', args, { stdio: 'inherit', cwd: root });
 process.exit(res.status ?? 1);
