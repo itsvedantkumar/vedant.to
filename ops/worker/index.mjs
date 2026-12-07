@@ -211,10 +211,16 @@ async function runHealth(env) {
   );
   for (const c of checks) if (c) failures.push(c);
   const deploy = await checkDeploy(env);
-  if (deploy) failures.push(deploy);
+  const prev = await readState(env);
+  // A skipped check knows nothing new: carry the last run's deploy verdict so
+  // an unreachable GitHub neither raises nor clears the alert.
+  if (deploy === DEPLOY_SKIPPED) {
+    for (const line of prev.last) if (line.startsWith(DEPLOY_LINE)) failures.push(line);
+  } else if (deploy) {
+    failures.push(deploy);
+  }
 
   const now = new Date().toISOString();
-  const prev = await readState(env);
   const failing = failures.length > 0;
   console.log(JSON.stringify({ job: 'health', failing, failures, at: now }));
   if (failing === prev.failing) return;
@@ -241,11 +247,15 @@ async function runHealth(env) {
   });
 }
 
+const DEPLOY_LINE = 'deploy: ';
+const DEPLOY_SKIPPED = Symbol('deploy check skipped');
+
 /**
  * The latest Production deployment on GitHub, as a failing line when its
- * newest status is `failure` or `error`. A failed build leaves the previous
- * deploy serving, so the route probes cannot see it. Anything but a 200 from
- * GitHub is skipped: its rate limit is not the site failing.
+ * newest status is `failure` or `error`, else null. A failed build leaves the
+ * previous deploy serving, so the route probes cannot see it. Anything but a
+ * 200 from GitHub returns DEPLOY_SKIPPED: its rate limit is not the site
+ * failing, and not proof the deploy recovered either.
  */
 async function checkDeploy(env) {
   const api = `https://api.github.com/repos/${env.REPO}`;
@@ -271,24 +281,27 @@ async function checkDeploy(env) {
     if (res.status !== 200) throw new Error(`statuses ${res.status}`);
     const [status] = await res.json();
     if (status?.state !== 'failure' && status?.state !== 'error') return null;
-    return `deploy: latest Production deployment ${status.state} (${String(deployment.sha).slice(0, 7)})`;
+    return `${DEPLOY_LINE}latest Production deployment ${status.state} (${String(deployment.sha).slice(0, 7)})`;
   } catch (err) {
     console.warn(`deploy check skipped: ${message(err)}`);
-    return null;
+    return DEPLOY_SKIPPED;
   }
 }
 
 async function readState(env) {
   try {
     const obj = await env.BACKUPS.get(STATE_KEY);
-    if (!obj) return { failing: false, since: null };
+    if (!obj) return { failing: false, since: null, last: [] };
     const parsed = await obj.json();
     return {
       failing: Boolean(parsed.failing),
       since: typeof parsed.since === 'string' ? parsed.since : null,
+      last: Array.isArray(parsed.last)
+        ? parsed.last.filter((line) => typeof line === 'string')
+        : [],
     };
   } catch {
-    return { failing: false, since: null };
+    return { failing: false, since: null, last: [] };
   }
 }
 

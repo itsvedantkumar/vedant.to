@@ -290,15 +290,58 @@ test('a failed production deploy alerts once, and its recovery once', async () =
   assert.match(net.mails[1].subject, /recovered/);
 });
 
-test('a deploy status of error fails too; a non-200 from GitHub is ignored', async () => {
+test('a deploy status of error fails too', async () => {
   net.deployState = 'error';
   await run(HEALTH_CRON);
   assert.equal(net.mails.length, 1);
+  assert.match(net.mails[0].text, /deploy.*error/);
+});
 
+test('an unreachable GitHub keeps a failing deploy failing, with no false recovery', async () => {
+  const stored = JSON.stringify({
+    failing: true,
+    since: '2026-12-06T21:20:00.000Z',
+    last: ['deploy: latest Production deployment failure (abcdef1)'],
+  });
+  backups.seed('health/state.json', stored);
   net.deploymentsStatus = 403;
   await run(HEALTH_CRON);
-  assert.equal(net.mails.length, 2);
-  assert.match(net.mails[1].subject, /recovered/);
+  assert.equal(net.mails.length, 0);
+  assert.ok(!backups.puts.includes('health/state.json'));
+  assert.equal(backups.objects.get('health/state.json')!.body, stored);
+
+  // Once GitHub answers again and the deploy is fine, it recovers once.
+  net.deploymentsStatus = 200;
+  await run(HEALTH_CRON);
+  assert.equal(net.mails.length, 1);
+  assert.match(net.mails[0].subject, /recovered/);
+});
+
+test('an unreachable GitHub while everything passes sends nothing', async () => {
+  backups.seed(
+    'health/state.json',
+    JSON.stringify({ failing: false, since: null, last: [] })
+  );
+  net.deploymentsStatus = 403;
+  await run(HEALTH_CRON);
+  await run(HEALTH_CRON);
+  assert.equal(net.mails.length, 0);
+  assert.ok(!backups.puts.includes('health/state.json'));
+});
+
+test('an unreachable GitHub does not hold up recovery of the routes', async () => {
+  backups.seed(
+    'health/state.json',
+    JSON.stringify({
+      failing: true,
+      since: '2026-12-06T21:20:00.000Z',
+      last: ['/: HTTP 503'],
+    })
+  );
+  net.deploymentsStatus = 403;
+  await run(HEALTH_CRON);
+  assert.equal(net.mails.length, 1);
+  assert.match(net.mails[0].subject, /recovered/);
 });
 
 test('an undelivered alert does not flip the stored state', async () => {
