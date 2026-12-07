@@ -163,19 +163,19 @@ Worker redirects `http:` to `https:` and sends `x-robots-tag: noindex, nofollow`
 npm run legacy:mirror                          # re-fetch, rewrite, write legacy/
 R2_BUCKET_NAME=<assets bucket> npm run legacy:upload
 R2_BUCKET_NAME=<assets bucket> npm run legacy:deploy
-npm run legacy:verify -- --runtime          # against the deployed origin
+npm run legacy:verify                        # against the deployed origin
 ```
 
 `legacy:deploy` binds the archive's hostname to the Worker when `CLOUDFLARE_API_TOKEN` is set;
 otherwise bind it by hand under Workers > Settings > Domains & Routes.
 
 `legacy:verify` is the acceptance test, and it runs against the live origin rather than
-`legacy/` on disk, because the failures worth catching are the ones the Worker introduces: a
-mirror key that never got uploaded, a `?range=` answer of the wrong length, a page that still
-reaches Framer once hydrated. The static pass checks every route for a 200, the `noindex`
-meta and header, and any third-party host; then it checks a real CMS blob byte for byte,
-including the malformed-range 400s. `--runtime` adds the slow headless-browser pass, which is
-the only one that can see a request made after hydration.
+`legacy/` on disk, because the failures worth catching are the ones the deploy introduces: a
+stale page, an asset that never got uploaded, a missing header. It checks that every route
+answers 200 with exactly the bytes in `legacy/site`, the `noindex` header and a CSP with
+`script-src 'none'`, that every image, font and audio file a page loads from the archive
+answers 200, and that `robots.txt` and the 404 behave. `tests/legacy-archive.test.ts` covers
+the pages themselves on disk.
 
 `legacy:upload` goes through `wrangler r2 object put`, not the S3 client
 `scripts/sync-images-to-r2.mjs` uses, so it needs only the Cloudflare API token. It skips a
@@ -214,11 +214,8 @@ in `site.config.mjs` means changing the `fr-mirr` segment to compensate.
 **Some Framer requests exist in no file.** `script_main.*.mjs` imports Framer's on-page
 editor bar (`framer.com/edit/init.mjs`), which loads icon components straight from
 `framerusercontent.com`. `scripts/legacy-mirror.mjs` swaps that import for a `data:` URL
-exporting a no-op `createEditorBar`, and swaps the `api.framer.com/forms/v1/` form action for
-a dead path on our own origin. Only the network view catches this class of leak, which is
-why `npm run legacy:verify -- --runtime` exists and why its request blocklist is wider than
-its HTML one. `framer.com` has to stay legal in the markup (the hidden badge links to it)
-while staying illegal on the wire.
+exporting a no-op `createEditorBar`. Since `scripts/legacy-static.mjs` baked the runtime out,
+no archive page runs a script, and the Worker's page CSP (`script-src 'none'`) keeps it so.
 
 **Re-mirroring is not enough on its own; the edge has to be told.** Framer hash-names each
 file after its own content, the mirror rewrites that content under the same name, and the
@@ -227,28 +224,7 @@ edge keeps serving the pre-fix bytes. `scripts/legacy-deploy.mjs` sets `MIRROR_V
 digest of `legacy/assets-manifest.json`, and the Worker folds it into its `caches.default`
 key, so a deploy after a re-mirror invalidates exactly what changed.
 
-### The archive's forms, and what that costs
+### The archive's forms
 
-The two Framer forms post to this site's `/api/whisper`. They have a single Message textarea
-and nowhere to render the quiz question that endpoint normally asks, so tokens minted for
-the legacy origin carry the sentinel quiz id `!legacy` and `POST` skips the quiz for them.
-`!legacy` is reserved in `quizBankSchema` (`lib/env.ts`) so a real question can never collide
-with it.
-
-Be clear about the guarantee. `Origin` is unforgeable inside a browser and freely forged
-everywhere else, and the archive's URL is public. That makes this CSRF protection, not
-authentication. **Any scripted client can mint an `!legacy` token and skip the quiz.** The
-HMAC only stops a token minted for one origin being replayed at the other. It does not make
-the origin claim trustworthy. The quiz is this endpoint's real bot gate and this path does
-not have one.
-
-What bounds abuse on that path instead: the `whisper-legacy` limiter (2 per trusted IP per
-24h) charged _on top of_ the normal `whisper` limiter (3/24h), the site-wide cap of 50
-accepted messages a day, the VPN/datacenter block, the single-use token burn, the 3-second
-minimum token age, the honeypot, and the message dedup. An unverifiable `trustedIp` is
-refused outright in production on this path, unlike the gated one, because nothing else
-would stand in its way. Ceiling: two whispers per real egress IP per day.
-
-This is the tradeoff the owner accepted to keep the archive pixel-identical. If it stops
-being enough, add a quiz field to the two forms in `scripts/legacy-mirror.mjs` and accept a
-visibly different archive.
+There are none: `scripts/legacy-static.mjs` removes them, and the page CSP sets
+`form-action 'none'`. `/api/whisper` accepts the main site's origin only.

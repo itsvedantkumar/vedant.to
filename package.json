@@ -16,7 +16,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "check": "node scripts/audit-content.mjs && node scripts/check-identity.mjs && eslint . --quiet && npm test",
-    "verify": "tsc --noEmit && npm run check && prettier --check .",
+    "verify": "tsc --noEmit && npm run check && npm run format:check",
     "test": "node --experimental-strip-types --import ./tests/setup.mjs --test --test-timeout=60000 tests/*.test.ts",
     "test:file": "node --experimental-strip-types --import ./tests/setup.mjs --test --test-timeout=60000",
     "test:integration": "node --experimental-strip-types --import ./tests/setup.mjs --test --test-timeout=60000 tests/integration/*.test.ts",

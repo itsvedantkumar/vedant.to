@@ -23,6 +23,55 @@ const MAX_RANGES = 64;
 const MAX_RANGE_BYTES = 8 * 1024 * 1024;
 const IMMUTABLE = 'public, max-age=31536000, immutable';
 
+// On every response, cached or not.
+const SECURITY_HEADERS = {
+  'strict-transport-security': 'max-age=63072000; includeSubDomains',
+  'x-frame-options': 'DENY',
+  'permissions-policy': 'camera=(), microphone=(), geolocation=()',
+};
+
+// The archive is static HTML: no script runs, no form submits, and every
+// image, font and audio file is served from this origin. The only third
+// parties are the two embeds, framed by the pages that show them.
+const PAGE_CSP = [
+  "default-src 'none'",
+  "script-src 'none'",
+  "style-src 'unsafe-inline'",
+  "img-src 'self' data:",
+  "font-src 'self'",
+  "media-src 'self'",
+  'frame-src https://www.youtube.com https://open.spotify.com',
+  "form-action 'none'",
+  "base-uri 'none'",
+  "frame-ancestors 'none'",
+].join('; ');
+
+// Anything else is never rendered as a document, so framing is all to deny.
+const OTHER_CSP = "frame-ancestors 'none'";
+
+// The archive duplicates writing that also lives on the main site; keep it
+// out of the index rather than compete with it.
+const PAGE_HEADERS = {
+  'x-robots-tag': 'noindex, nofollow',
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'strict-origin-when-cross-origin',
+};
+
+/** A copy of `res` with `extra`, the security headers and the CSP for its type set. */
+function withHeaders(res, extra = {}) {
+  const headers = new Headers(res.headers);
+  for (const [key, value] of Object.entries({ ...extra, ...SECURITY_HEADERS })) {
+    headers.set(key, value);
+  }
+  const html = (headers.get('content-type') ?? '').startsWith('text/html');
+  headers.set('content-security-policy', html ? PAGE_CSP : OTHER_CSP);
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  });
+}
+
 const CONTENT_TYPES = {
   js: 'text/javascript; charset=utf-8',
   mjs: 'text/javascript; charset=utf-8',
@@ -138,28 +187,25 @@ async function serveMirror(request, env, ctx, url) {
 export default {
   async fetch(request, env, ctx) {
     if (request.method !== 'GET' && request.method !== 'HEAD') {
-      return new Response('method not allowed', {
-        status: 405,
-        headers: { allow: 'GET, HEAD' },
-      });
+      return withHeaders(
+        new Response('method not allowed', {
+          status: 405,
+          headers: { allow: 'GET, HEAD' },
+        })
+      );
     }
     const url = new URL(request.url);
     // The API token cannot turn on the zone's "Always Use HTTPS", so the
     // upgrade happens here; it is why every request runs through the Worker.
     if (url.protocol === 'http:') {
       url.protocol = 'https:';
-      return Response.redirect(url.toString(), 301);
+      return withHeaders(Response.redirect(url.toString(), 301));
     }
+    // Mirror responses are cached without these headers and get them here, so
+    // entries cached before they existed carry them too.
     if (url.pathname.startsWith(MIRROR_PREFIX))
-      return serveMirror(request, env, ctx, url);
+      return withHeaders(await serveMirror(request, env, ctx, url));
 
-    const res = await env.ASSETS.fetch(request);
-    // The archive duplicates writing that also lives on the main site; keep it
-    // out of the index rather than compete with it.
-    const headers = new Headers(res.headers);
-    headers.set('x-robots-tag', 'noindex, nofollow');
-    headers.set('x-content-type-options', 'nosniff');
-    headers.set('referrer-policy', 'strict-origin-when-cross-origin');
-    return new Response(res.body, { status: res.status, headers });
+    return withHeaders(await env.ASSETS.fetch(request), PAGE_HEADERS);
   },
 };

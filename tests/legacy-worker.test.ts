@@ -5,11 +5,16 @@
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { extname, join } from 'node:path';
 import worker from '../legacy/worker/index.mjs';
 
 const SITE = join(import.meta.dirname, '..', 'legacy', 'site');
 const ORIGIN = 'https://archive.test';
+const TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.mp3': 'audio/mpeg',
+};
 
 const cacheStore = new Map<string, Response>();
 Object.assign(globalThis, {
@@ -47,13 +52,23 @@ const env = {
       };
     },
   },
+  // What the static-assets binding does with `html_handling: 'auto-trailing-slash'`
+  // and `not_found_handling: '404-page'`: `/x` serves x.html, `/` index.html, a
+  // miss 404.html, each typed by its extension.
   ASSETS: {
     async fetch(req: Request) {
       const path = new URL(req.url).pathname;
+      const file = path === '/' ? 'index.html' : extname(path) ? path : `${path}.html`;
       try {
-        return new Response(await readFile(join(SITE, path)), { status: 200 });
+        return new Response(await readFile(join(SITE, file)), {
+          status: 200,
+          headers: { 'content-type': TYPES[extname(file)] ?? 'application/octet-stream' },
+        });
       } catch {
-        return new Response('not found', { status: 404 });
+        return new Response(await readFile(join(SITE, '404.html')), {
+          status: 404,
+          headers: { 'content-type': TYPES['.html'] },
+        });
       }
     },
   },
@@ -114,4 +129,68 @@ test('the archive robots.txt lets crawlers reach the noindex', async () => {
   const res = await get(`${ORIGIN}/robots.txt`);
   assert.equal(res.status, 200);
   assert.doesNotMatch(await res.text(), /^\s*Disallow:\s*\/\s*$/m);
+});
+
+test('every archive response carries the security headers', async () => {
+  const cases = [
+    `${ORIGIN}/robots.txt`,
+    `${ORIGIN}/no-such-page`,
+    `${ORIGIN}/fr-mirr/a.js`,
+    // The same object again is a cache hit, which must carry them too.
+    `${ORIGIN}/fr-mirr/a.js`,
+    `${ORIGIN}/fr-mirr/a.js?range=junk`,
+    'http://archive.test/blog/x',
+  ];
+  for (const url of cases) {
+    const { headers } = await get(url);
+    assert.equal(
+      headers.get('strict-transport-security'),
+      'max-age=63072000; includeSubDomains',
+      url
+    );
+    assert.equal(headers.get('x-frame-options'), 'DENY', url);
+    assert.equal(
+      headers.get('permissions-policy'),
+      'camera=(), microphone=(), geolocation=()',
+      url
+    );
+    assert.match(
+      headers.get('content-security-policy') ?? '',
+      /frame-ancestors 'none'/,
+      url
+    );
+  }
+});
+
+const PAGE_CSP =
+  "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; " +
+  "font-src 'self'; media-src 'self'; frame-src https://www.youtube.com https://open.spotify.com; " +
+  "form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
+
+test('archive pages, the 404 page included, get the locked-down page CSP', async () => {
+  for (const url of [
+    `${ORIGIN}/`,
+    `${ORIGIN}/blog/americophile`,
+    `${ORIGIN}/no-such-page`,
+  ]) {
+    const res = await get(url);
+    assert.match(res.headers.get('content-type') ?? '', /^text\/html/, url);
+    assert.equal(res.headers.get('content-security-policy'), PAGE_CSP, url);
+  }
+});
+
+test('non-HTML responses keep the framing-only CSP', async () => {
+  for (const url of [
+    `${ORIGIN}/robots.txt`,
+    `${ORIGIN}/fr-mirr/a.js`,
+    `${ORIGIN}/fr-mirr/a.js?range=junk`,
+    'http://archive.test/blog/x',
+  ]) {
+    const res = await get(url);
+    assert.equal(
+      res.headers.get('content-security-policy'),
+      "frame-ancestors 'none'",
+      url
+    );
+  }
 });
