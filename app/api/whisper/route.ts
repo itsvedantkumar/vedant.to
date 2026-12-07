@@ -727,11 +727,17 @@ async function handlePost(req: NextRequest) {
       subject: 'new whisper',
       text: message,
     };
-    after(() =>
-      resend.emails.send(mail).catch((err: unknown) => {
-        console.error('[whisper] email send failed:', err);
-      })
-    );
+    // Resend reports API failures (bad key, quota) as a returned `error`, not
+    // a rejection. Only its name and status are logged.
+    after(async () => {
+      const { error } = await resend.emails
+        .send(mail)
+        .catch((err: unknown) => ({ error: err }));
+      if (error) {
+        const { name, statusCode } = error as { name?: unknown; statusCode?: unknown };
+        console.error('[whisper] email send failed:', { name, statusCode });
+      }
+    });
   }
 
   return NextResponse.json({ ok: true });
