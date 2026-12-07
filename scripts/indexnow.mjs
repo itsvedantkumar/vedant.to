@@ -60,6 +60,8 @@ async function main() {
   const urlList = collectUrls(siteHost);
   const res = await fetch('https://api.indexnow.org/indexnow', {
     method: 'POST',
+    // A hung endpoint would otherwise hold the build for minutes.
+    signal: AbortSignal.timeout(10_000),
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       host: siteHost,

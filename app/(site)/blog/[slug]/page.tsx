@@ -3,9 +3,9 @@ import Image from 'next/image';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { DocumentRenderer } from '@keystatic/core/renderer';
-import { reader } from '@/lib/reader';
-import { getPublishedPosts, postDescription } from '@/lib/posts';
-import { renderers } from '@/lib/renderers';
+import { getPublishedPost, getPublishedPosts, postDescription } from '@/lib/posts';
+import { BODY_SIZES, renderers } from '@/lib/renderers';
+import { assetUrl } from '@/lib/asset-path.mjs';
 import { createMetadata, coverImageUrl } from '@/lib/metadata';
 import { getReadingStats } from '@/lib/reading-time';
 import { articleSchema } from '@/lib/json-ld';
@@ -16,6 +16,8 @@ import { formatDate } from '@/lib/date';
 import { FOCUS_RING } from '@/lib/styles';
 
 export const revalidate = false;
+// Only the slugs listed below exist; any other answers 404 without a render.
+export const dynamicParams = false;
 
 export async function generateStaticParams() {
   const posts = await getPublishedPosts();
@@ -29,9 +31,8 @@ export async function generateMetadata({
 }): Promise<Metadata> {
   const { slug } = await params;
   try {
-    const post = await reader.collections.posts.read(slug);
-
-    if (!post || !post.publishedAt || post.draft) return {};
+    const post = await getPublishedPost(slug);
+    if (!post) return {};
 
     return createMetadata({
       title: post.title,
@@ -53,9 +54,8 @@ export default async function BlogPost({
   params: Promise<{ slug: string }>;
 }) {
   const { slug } = await params;
-  const post = await reader.collections.posts.read(slug);
-
-  if (!post || !post.publishedAt || post.draft) notFound();
+  const post = await getPublishedPost(slug);
+  if (!post) notFound();
 
   const raw = await post.content();
   const content = normalizeDoc(raw);
@@ -70,7 +70,7 @@ export default async function BlogPost({
   const schema = articleSchema({
     title: post.title,
     description: await postDescription(post),
-    slug,
+    path: `/blog/${slug}`,
     publishedAt: post.publishedAt,
     updatedAt: post.updatedAt,
     image: coverImageUrl(post.coverImage),
@@ -96,12 +96,12 @@ export default async function BlogPost({
       {post.coverImage &&
         (post.coverImage.startsWith('/') || post.coverImage.startsWith(ASSETS_URL)) && (
           <Image
-            src={post.coverImage}
+            src={assetUrl(post.coverImage)}
             alt={post.title}
             width={1200}
             height={675}
             priority
-            sizes="(max-width: 768px) 100vw, 768px"
+            sizes={BODY_SIZES}
             className="w-full aspect-video object-cover rounded-xl mb-10"
           />
         )}
@@ -110,11 +110,14 @@ export default async function BlogPost({
       </article>
 
       {(newer || older) && (
-        <nav className="mt-16 flex justify-between gap-4 border-t border-gray-100 pt-6 text-sm dark:border-zinc-800">
+        <nav
+          aria-label="Older and newer posts"
+          className="mt-16 flex justify-between gap-4 border-t border-gray-100 pt-6 text-sm dark:border-zinc-800"
+        >
           {older ? (
             <Link
               href={`/blog/${older.slug}`}
-              className={`group max-w-[45%] text-gray-500 hover:text-blue-500 dark:text-gray-400 ${FOCUS_RING}`}
+              className={`group max-w-[45%] text-gray-500 hover:text-blue-600 dark:text-gray-400 ${FOCUS_RING}`}
             >
               <span className="block text-xs text-gray-500 dark:text-zinc-400">
                 ← Older
@@ -129,7 +132,7 @@ export default async function BlogPost({
           {newer ? (
             <Link
               href={`/blog/${newer.slug}`}
-              className={`group max-w-[45%] text-right text-gray-500 hover:text-blue-500 dark:text-gray-400 ${FOCUS_RING}`}
+              className={`group max-w-[45%] text-right text-gray-500 hover:text-blue-600 dark:text-gray-400 ${FOCUS_RING}`}
             >
               <span className="block text-xs text-gray-500 dark:text-zinc-400">
                 Newer →

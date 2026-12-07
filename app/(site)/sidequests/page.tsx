@@ -1,7 +1,8 @@
 import type { Metadata } from 'next';
 import { createMetadata } from '@/lib/metadata';
-import { ASSETS_URL, IAF_PROFILE_URL, OLD_BLOG_URL, SOCIAL_LINKS } from '@/lib/constants';
+import { ASSETS_URL, IAF_PROFILE_URL, LEGACY_URL, SOCIAL_LINKS } from '@/lib/constants';
 import { Redacted } from '@/components/redacted';
+import { TEXT_LINK } from '@/lib/styles';
 
 export const metadata: Metadata = createMetadata({
   title: 'Sidequests',
@@ -10,9 +11,6 @@ export const metadata: Metadata = createMetadata({
 });
 
 export const revalidate = false;
-
-const LINK =
-  'text-blue-500 hover:text-blue-700 dark:text-gray-400 dark:hover:text-gray-300 dark:underline dark:underline-offset-2 dark:decoration-gray-800';
 
 const DUBLIEU_IMAGE = `${ASSETS_URL}/i/crazy/dublieu-mun-ranking.webp`;
 const BEFORE_PHOTOS =
@@ -29,7 +27,7 @@ const YOUTUBE = SOCIAL_LINKS.youtube;
 
 function ExternalLink({ href, children }: { href: string; children: React.ReactNode }) {
   return (
-    <a href={href} target="_blank" rel="noopener noreferrer" className={LINK}>
+    <a href={href} target="_blank" rel="noopener noreferrer" className={TEXT_LINK}>
       {children}
     </a>
   );
@@ -143,7 +141,7 @@ export default function CrazyPage() {
             2 months (made DU-related content)
           </li>
           <li>
-            Made a very <ExternalLink href={OLD_BLOG_URL}>emo blog</ExternalLink> (yes, I
+            Made a very <ExternalLink href={LEGACY_URL}>emo blog</ExternalLink> (yes, I
             had an <em>even more</em> emo blog)
           </li>
           <li>

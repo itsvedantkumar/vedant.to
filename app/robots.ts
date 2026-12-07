@@ -7,7 +7,8 @@ export default function robots(): MetadataRoute.Robots {
       {
         userAgent: '*',
         allow: '/',
-        disallow: ['/keystatic', '/whisper', '/admin', '/api/'],
+        // /whisper stays crawlable so crawlers can read its noindex.
+        disallow: ['/keystatic', '/api/'],
       },
     ],
     sitemap: `${SITE_URL}/sitemap.xml`,

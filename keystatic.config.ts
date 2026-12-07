@@ -97,7 +97,7 @@ export default config({
       format: { contentField: 'content' },
       schema: {
         slug: fields.slug({
-          name: { label: 'Slug (e.g. 2026-06-07)' },
+          name: { label: 'Slug (e.g. 7 June, 2026 → 7-june-2026)' },
         }),
         date: fields.date({
           label: 'Date',

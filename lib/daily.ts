@@ -1,14 +1,23 @@
 import { reader } from './reader';
 import { docToExcerpt } from '@/lib/excerpt';
 
+const isPublished = (entry: { date: string; draft: boolean }) =>
+  Boolean(entry.date) && !entry.draft;
+
 export async function getPublishedDailyEntries() {
   const entries = await reader.collections.daily.all();
   return entries
-    .filter((e) => e.entry.date && !e.entry.draft)
+    .filter((e) => isPublished(e.entry))
     .sort(
       (a, b) =>
         (new Date(b.entry.date).getTime() || 0) - (new Date(a.entry.date).getTime() || 0)
     );
+}
+
+/** One live entry by slug; null for a draft, an undated or a missing entry. */
+export async function getPublishedDailyEntry(slug: string) {
+  const entry = await reader.collections.daily.read(slug);
+  return entry && isPublished(entry) ? entry : null;
 }
 
 export async function getRecentDailyEntries(limit = 3) {

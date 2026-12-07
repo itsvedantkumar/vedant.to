@@ -1,5 +1,6 @@
 import type { Metadata } from 'next';
 import { SITE_URL, SITE_NAME, TWITTER_HANDLE } from '@/lib/constants';
+import { assetUrl } from '@/lib/asset-path.mjs';
 
 interface PageMetadataOptions {
   title: string;
@@ -35,14 +36,15 @@ export function ogImageUrl(path: string): string {
 }
 
 /**
- * Absolute URL for a cover image. Anything that isn't already absolute or
- * root-relative is unrecognised data, so we return undefined rather than
- * fabricate a URL — callers fall back to the generated OG image instead of
- * publishing a 404 into metadata, JSON-LD, or the feed.
+ * Absolute URL for a cover image. A CMS upload on the asset host resolves to
+ * the key the build uploaded (lib/asset-path.mjs). Anything that isn't
+ * already absolute or root-relative is unrecognised data, so we return
+ * undefined rather than fabricate a URL — callers fall back to the generated
+ * OG image instead of publishing a 404 into metadata, JSON-LD, or the feed.
  */
 export function coverImageUrl(coverImage: string | null | undefined): string | undefined {
   if (!coverImage) return undefined;
-  if (coverImage.startsWith('https://')) return coverImage;
+  if (coverImage.startsWith('https://')) return assetUrl(coverImage);
   if (coverImage.startsWith('/')) return `${SITE_URL}${coverImage}`;
   return undefined;
 }
@@ -71,7 +73,12 @@ export function createMetadata({
       type: publishedAt ? 'article' : 'website',
       ...(publishedAt ? { publishedTime: publishedAt } : {}),
       ...(updatedAt ? { modifiedTime: updatedAt } : {}),
-      images: [{ url: ogImage, width: 1200, height: 630, alt: title }],
+      // Only the generated card is known to be 1200×630; a cover is any size.
+      images: [
+        image
+          ? { url: image, alt: title }
+          : { url: ogImage, width: 1200, height: 630, alt: title },
+      ],
     },
     twitter: {
       card: 'summary_large_image',
