@@ -8,8 +8,7 @@
 // reader as surely as a literal misleads the build.
 //
 // Allowlisted paths are prose or the owner's content, not code that a fork
-// runs: README, docs, LICENSE, SECURITY.md, content/, package metadata, and
-// the agent configuration directories.
+// runs: README, docs, LICENSE, SECURITY.md, content/ and package metadata.
 import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import { site, siteHost, assetsHost } from '../site.config.mjs';
@@ -23,9 +22,6 @@ const ALLOW = [
   /^docs\//,
   /^content\//,
   /^package(-lock)?\.json$/,
-  /^CLAUDE\.md$/,
-  /^\.claude\//,
-  /^\.conductor\//,
   /^\.audit\//,
   // The archived Framer site is the owner's own content, mirrored verbatim.
   /^legacy\//,
@@ -74,6 +70,7 @@ const WALK_SKIP = new Set([
   '.next',
   '.vercel',
   '.claude',
+  '.conductor',
   '.audit',
   'out',
   'coverage',

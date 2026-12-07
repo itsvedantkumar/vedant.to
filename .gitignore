@@ -28,20 +28,15 @@ yarn-error.log*
 .pnpm-debug.log*
 
 # local env files: ignore every .env variant, commit only .env.example
-.env
-.env.local
-.env*.local
-.env.development
-.env.production
+.env*
+!.env.example
 
 # vercel
 .vercel
 
-# claude code (local only; IDE config, machine paths, and AI session logs shouldn't be in public repos)
-.claude/worktrees/
-.claude/launch.json
-.claude/settings.local.json
-.claude/context/
+# local agent tooling
+.claude/
+.conductor/
 # local scan output (/security, ZAP, nuclei)
 .audit/
 .context
