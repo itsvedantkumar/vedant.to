@@ -88,6 +88,8 @@ function legacyRedirects() {
 const nextConfig = {
   // ZAP baseline flagged `x-powered-by: Next.js` on 404 responses. Nothing needs it.
   poweredByHeader: false,
+  // Agent notes live in .omp/AGENTS.md; `next dev` must not write its own.
+  agentRules: false,
   pageExtensions: ['ts', 'tsx'],
   // Force-include content files in serverless function bundles.
   // Vercel's NFT can't trace fs.readdir at runtime, so dynamic pages

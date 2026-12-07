@@ -3,8 +3,8 @@
 // REDACTED_LINES is also passed, and refuses a malformed one rather than drop
 // its lines. The password never touches the repo.
 //
-//   REDACT_PASSWORD='…' [REDACTED_LINES='{…}'] node scripts/redact.mjs <id> "<text>"
-//   printf '%s' "$(…)" | npx vercel env add REDACTED_LINES production --sensitive
+//   REDACT_PASSWORD (exported, read with `read -rs`) [REDACTED_LINES='{…}']
+//   node scripts/redact.mjs <id> "<text>"; full runbook in docs/ops.md.
 import { encryptLine, redactedLinesSchema } from '../lib/redact.ts';
 
 const [id, ...rest] = process.argv.slice(2);
