@@ -1,7 +1,5 @@
 import { readdirSync } from 'node:fs';
 
-import { withPostHogConfig } from '@posthog/nextjs-config';
-
 import { escapeRegExp } from './scripts/regex.mjs';
 import { assetsHost, site, siteHost } from './site.config.mjs';
 
@@ -85,7 +83,7 @@ function legacyRedirects() {
 }
 
 /** @type {import('next').NextConfig} */
-const nextConfig = {
+export default {
   // ZAP baseline flagged `x-powered-by: Next.js` on 404 responses. Nothing needs it.
   poweredByHeader: false,
   // Agent notes live in .omp/AGENTS.md; `next dev` must not write its own.
@@ -200,19 +198,3 @@ const nextConfig = {
     ];
   },
 };
-
-// POSTHOG_API_KEY is a PostHog personal API key scoped to error_tracking:write,
-// used only at build time to upload sourcemaps. Without it the build is
-// untouched — nextConfig is exported as-is.
-export default process.env.POSTHOG_API_KEY
-  ? withPostHogConfig(nextConfig, {
-      personalApiKey: process.env.POSTHOG_API_KEY,
-      projectId: process.env.POSTHOG_PROJECT_ID ?? '505234',
-      host: 'https://us.posthog.com',
-      sourcemaps: {
-        enabled: process.env.VERCEL_ENV === 'production',
-        releaseName: siteHost,
-        deleteAfterUpload: true,
-      },
-    })
-  : nextConfig;

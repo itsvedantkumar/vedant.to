@@ -1,11 +1,8 @@
-// Runs once in the browser before hydration (Next.js instrumentation-client).
-// PostHog is proxied through /ingest (next.config.mjs rewrites) so the CSP
-// stays same-origin and ad blockers do not see a third-party host.
-//
-// Credit discipline: production deploys only (previews stay silent), admin
-// routes dropped before send, surveys off, network timing off, Do Not Track
-// honoured, replay inputs masked. Sampling and the minimum replay duration live
-// in the PostHog project settings.
+// PostHog browser client; Next runs this once before hydration, production deploys only.
+// Collects: pageviews, page leaves, clicks and submits, exceptions, web vitals, session
+// replay with inputs masked. Excluded: /keystatic, /auth, /api, /whisper
+// (lib/analytics.ts), surveys, network timing, Do Not Track visitors.
+// Sent via /ingest (next.config.mjs rewrites): CSP stays same-origin, no third-party host.
 import posthog from 'posthog-js';
 import { isTrackedPath, pathnameOf, syncSessionRecording } from '@/lib/analytics';
 
