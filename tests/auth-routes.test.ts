@@ -8,119 +8,41 @@
 //   only a passkey session reaches the inner Keystatic handler. The enroll
 //   token is for enrollment, not git writes.
 //
-// @/lib/auth/guard (requireAdmin/checkOrigin/jsonError), @/lib/webauthn/store
-// and @keystatic/next/route-handler are stubbed via a node:module resolve
-// hook (same idiom as tests/draft-invariant.test.ts and tests/guard.test.ts) —
-// no Redis, no real WebAuthn ceremony, no @keystatic/core. next/server's
-// after() needs a request scope that only the Next server creates, so it is
-// replaced by one that records the task.
+// @/lib/auth/guard (requireAdmin/checkOrigin/jsonError), @/lib/webauthn/store,
+// @keystatic/next/route-handler and keystatic.config are replaced by fakes in
+// tests/fakes/: no Redis, no real WebAuthn ceremony, no @keystatic/core.
+// next/server's after() needs a request scope that only the Next server
+// creates, so it is replaced by one that records the task.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { register } from 'node:module';
 import type { AdminGranted } from '@/lib/auth/guard';
+import { stub } from '@/tests/alias-hook.mjs';
+import { guard } from '@/tests/fakes/auth-guard';
+import { innerCalls } from '@/tests/fakes/keystatic';
+import { afterTasks } from '@/tests/fakes/next-server';
+import { store } from '@/tests/fakes/webauthn-store';
 
-function toDataUrl(source: string): string {
-  return 'data:text/javascript,' + encodeURIComponent(source);
-}
+stub('next/server', '@/tests/fakes/next-server');
+stub('@/lib/auth/guard', '@/tests/fakes/auth-guard');
+stub('@/lib/webauthn/store', '@/tests/fakes/webauthn-store');
+stub('@keystatic/next/route-handler', '@/tests/fakes/keystatic');
+stub('@/keystatic.config', '@/tests/fakes/keystatic');
 
-// --- stub: @/lib/auth/guard ---------------------------------------------
-// checkOrigin/checkOriginOrAbsent are covered against the real module in
-// tests/guard.test.ts. requireAdmin returns whatever the test placed on
-// globalThis.__adminAuth.
-const guardStubUrl = toDataUrl(`
-  export function checkOrigin(req) { return true; }
-  export function checkOriginOrAbsent(req) { return true; }
-  export function jsonError(status, error) {
-    return new Response(JSON.stringify({ error }), {
-      status,
-      headers: { 'content-type': 'application/json' },
-    });
-  }
-  export async function requireAdmin(req) {
-    return globalThis.__adminAuth;
-  }
-`);
-
-// --- stub: @/lib/webauthn/store ------------------------------------------
-// removeCredential records its arguments and answers globalThis.__removeResult.
-const storeStubUrl = toDataUrl(`
-  export async function removeCredential(id, allowLast) {
-    globalThis.__removeCalls.push([id, allowLast]);
-    return globalThis.__removeResult;
-  }
-  export function isRedisUnavailable(err) { return false; }
-  export async function listCredentials() { return []; }
-`);
-
-// --- stub: @keystatic/next/route-handler ---------------------------------
-// Records whether the inner handler was reached at all.
-const routeHandlerStubUrl = toDataUrl(`
-  export function makeRouteHandler(opts) {
-    return {
-      GET: async (request) => {
-        globalThis.__innerCalls.push('GET');
-        return new Response(JSON.stringify({ inner: true }), { status: 200 });
-      },
-      POST: async (request) => {
-        globalThis.__innerCalls.push('POST');
-        return new Response(JSON.stringify({ inner: true }), { status: 200 });
-      },
-    };
-  }
-`);
-
-// --- stub: keystatic.config.ts -------------------------------------------
-const configStubUrl = toDataUrl(`export default { stub: true };`);
-
-register(
-  toDataUrl(`
-    export async function resolve(specifier, context, nextResolve) {
-      if (specifier === 'next/server') {
-        // next/server ships with no "exports" map, so the file name is needed;
-        // everything but after() is the real module.
-        const real = await nextResolve('next/server.js', context);
-        return {
-          url: 'data:text/javascript,' + encodeURIComponent(
-            'export * from ' + JSON.stringify(real.url) + ';' +
-            'export function after(task) { globalThis.__afterTasks.push(task); }'
-          ),
-          shortCircuit: true,
-        };
-      }
-      if (specifier === '@/lib/auth/guard') {
-        return { url: ${JSON.stringify(guardStubUrl)}, shortCircuit: true };
-      }
-      if (specifier === '@/lib/webauthn/store') {
-        return { url: ${JSON.stringify(storeStubUrl)}, shortCircuit: true };
-      }
-      if (specifier === '@keystatic/next/route-handler') {
-        return { url: ${JSON.stringify(routeHandlerStubUrl)}, shortCircuit: true };
-      }
-      if (specifier === '../../../../keystatic.config') {
-        return { url: ${JSON.stringify(configStubUrl)}, shortCircuit: true };
-      }
-      return nextResolve(specifier, context);
-    }
-  `),
-  import.meta.url
-);
-
-// Dynamic, not static: the resolve hook above has to be registered before the
-// routes and their imports load, and static imports are hoisted above it.
+// Dynamic, not static: the stubs above have to be in place before the routes
+// and their imports load, and static imports are hoisted above them.
 const { DELETE } = await import('@/app/api/auth/webauthn/credentials/route');
 const { GET, POST } = await import('@/app/api/keystatic/[...params]/route');
 const { NextRequest } = await import('next/server');
 
-function reset(auth: AdminGranted, removeResult?: string): void {
-  Reflect.set(globalThis, '__adminAuth', auth);
-  Reflect.set(globalThis, '__removeResult', removeResult);
-  Reflect.set(globalThis, '__removeCalls', []);
-  Reflect.set(globalThis, '__afterTasks', []);
-  Reflect.set(globalThis, '__innerCalls', []);
-}
-
-function recorded(name: string): unknown[] {
-  return Reflect.get(globalThis, name);
+function reset(
+  auth: AdminGranted,
+  removeResult: typeof store.removeResult = 'removed'
+): void {
+  guard.auth = auth;
+  store.removeResult = removeResult;
+  store.removeCalls.length = 0;
+  afterTasks.length = 0;
+  innerCalls.length = 0;
 }
 
 function deleteReq(id: string): InstanceType<typeof NextRequest> {
@@ -154,8 +76,8 @@ test('DELETE by a passkey session may not remove the last passkey', async () => 
 
   assert.equal(res.status, 409);
   assert.match((await res.json()).error, /KEYSTATIC_ENROLL_TOKEN/);
-  assert.deepEqual(recorded('__removeCalls'), [[CRED_ID, false]]);
-  assert.deepEqual(recorded('__afterTasks'), []);
+  assert.deepEqual(store.removeCalls, [[CRED_ID, false]]);
+  assert.deepEqual(afterTasks, []);
 });
 
 test('DELETE by the enroll token may remove the last passkey', async () => {
@@ -164,7 +86,7 @@ test('DELETE by the enroll token may remove the last passkey', async () => {
   const res = await DELETE(deleteReq(CRED_ID));
 
   assert.equal(res.status, 200);
-  assert.deepEqual(recorded('__removeCalls'), [[CRED_ID, true]]);
+  assert.deepEqual(store.removeCalls, [[CRED_ID, true]]);
 });
 
 test('DELETE that removes a passkey answers 200 and sends the alert after the response', async () => {
@@ -174,7 +96,7 @@ test('DELETE that removes a passkey answers 200 and sends the alert after the re
 
   assert.equal(res.status, 200);
   assert.deepEqual(await res.json(), { ok: true });
-  assert.equal(recorded('__afterTasks').length, 1);
+  assert.equal(afterTasks.length, 1);
 });
 
 test('DELETE of an unknown id answers 404', async () => {
@@ -183,7 +105,7 @@ test('DELETE of an unknown id answers 404', async () => {
   const res = await DELETE(deleteReq(CRED_ID));
 
   assert.equal(res.status, 404);
-  assert.deepEqual(recorded('__afterTasks'), []);
+  assert.deepEqual(afterTasks, []);
 });
 
 // --- gated() in app/api/keystatic/[...params]/route.ts -------------------
@@ -193,7 +115,7 @@ test('a passkey session reaches the inner handler on GET and POST', async () => 
 
   assert.equal((await GET(keystaticReq('GET'))).status, 200);
   assert.equal((await POST(keystaticReq('POST'))).status, 200);
-  assert.deepEqual(recorded('__innerCalls'), ['GET', 'POST']);
+  assert.deepEqual(innerCalls, ['GET', 'POST']);
 });
 
 test('the enroll token does not open the CMS', async () => {
@@ -201,5 +123,5 @@ test('the enroll token does not open the CMS', async () => {
 
   assert.equal((await GET(keystaticReq('GET'))).status, 401);
   assert.equal((await POST(keystaticReq('POST'))).status, 401);
-  assert.deepEqual(recorded('__innerCalls'), []);
+  assert.deepEqual(innerCalls, []);
 });

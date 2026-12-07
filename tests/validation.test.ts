@@ -4,22 +4,13 @@
 // `data` off of without having handled the failure.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { register } from 'node:module';
-
-register(
-  'data:text/javascript,' +
-    encodeURIComponent(
-      `export function resolve(specifier, context, nextResolve) {
-         if (specifier === 'next/server') return nextResolve('next/server.js', context);
-         return nextResolve(specifier, context);
-       }`
-    ),
-  import.meta.url
-);
-
-const { z } = await import('zod');
-const { parseInput, parseJson, credentialIdSchema, whisperBodySchema } =
-  await import('@/lib/validation');
+import { z } from 'zod';
+import {
+  parseInput,
+  parseJson,
+  credentialIdSchema,
+  whisperBodySchema,
+} from '@/lib/validation';
 
 const schema = z.object({ n: z.number() });
 

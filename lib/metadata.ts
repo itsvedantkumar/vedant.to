@@ -1,5 +1,11 @@
 import type { Metadata } from 'next';
-import { SITE_URL, SITE_NAME, TWITTER_HANDLE } from '@/lib/constants';
+import {
+  SITE_URL,
+  SITE_NAME,
+  AUTHOR,
+  TWITTER_HANDLE,
+  SITE_DESCRIPTION,
+} from '@/lib/constants';
 import { assetUrl } from '@/lib/asset-path.mjs';
 
 interface PageMetadataOptions {
@@ -18,14 +24,14 @@ interface PageMetadataOptions {
 /**
  * Feed discovery links, emitted as <link rel="alternate"> in <head>.
  *
- * Exported and reused by app/layout.tsx rather than declared in both:
- * Next merges metadata shallowly per top-level key, so a page that sets
+ * Shared by rootMetadata and createMetadata rather than declared only at the
+ * root: Next merges metadata shallowly per top-level key, so a page that sets
  * `alternates` for its canonical URL replaces the root layout's
  * `alternates` object entirely and silently drops these. Every page here
  * sets a canonical, so declaring the types only at the root meant no page
  * ever emitted them.
  */
-export const FEED_TYPES = {
+const FEED_TYPES = {
   'application/rss+xml': '/rss.xml',
   'application/feed+json': '/feed.json',
 } as const;
@@ -34,6 +40,31 @@ export const FEED_TYPES = {
 export function ogImageUrl(path: string): string {
   return `${SITE_URL}/og${path === '/' ? '' : path}`;
 }
+
+/** The root layout's metadata; every page's own metadata merges into it. */
+export const rootMetadata: Metadata = {
+  metadataBase: new URL(SITE_URL),
+  title: {
+    default: SITE_NAME,
+    template: `%s — ${SITE_NAME}`,
+  },
+  description: SITE_DESCRIPTION,
+  authors: [{ name: AUTHOR, url: SITE_URL }],
+  creator: AUTHOR,
+  alternates: { types: FEED_TYPES },
+  openGraph: {
+    siteName: SITE_NAME,
+    locale: 'en_US',
+    type: 'website',
+    images: [{ url: ogImageUrl('/'), width: 1200, height: 630 }],
+  },
+  twitter: {
+    card: 'summary_large_image',
+    creator: TWITTER_HANDLE,
+    images: [ogImageUrl('/')],
+  },
+  robots: { index: true, follow: true },
+};
 
 /**
  * Absolute URL for a cover image. A CMS upload on the asset host resolves to

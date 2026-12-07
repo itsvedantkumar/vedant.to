@@ -11,30 +11,6 @@
 // I/O, so a handler that answers 400 has proven it never got there.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { register } from 'node:module';
-
-// next/server ships with no package.json "exports" map, so Node's strict ESM
-// resolver refuses the extensionless "next/server" specifier. Same workaround
-// as tests/guard.test.ts and tests/whisper-route.test.ts.
-register(
-  'data:text/javascript,' +
-    encodeURIComponent(
-      `export function resolve(specifier, context, nextResolve) {
-         if (specifier === 'next/server') return nextResolve('next/server.js', context);
-         return nextResolve(specifier, context);
-       }`
-    ),
-  import.meta.url
-);
-
-// Pinned so lib/auth/guard.ts's checkOrigin takes the non-production branch
-// (which accepts the http://localhost:3000 ORIGIN below) regardless of the
-// shell this file runs in — a Vercel build container exports NODE_ENV=
-// production, and every request here would otherwise fail origin checking
-// with 403 before reaching the validation logic under test.
-// (Object.assign, not `process.env.NODE_ENV =`, because @types/node/next
-// declares NODE_ENV readonly and a direct assignment fails tsc.)
-Object.assign(process.env, { NODE_ENV: 'test' });
 
 // Read at module scope by the routes and by lib/auth/guard.ts, so it has to be
 // set before the first import below.
