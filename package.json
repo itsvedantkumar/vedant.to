@@ -21,7 +21,7 @@
     "test:integration": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --experimental-strip-types --import ./tests/setup.mjs --test --test-timeout=60000 tests/integration/*.test.ts",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "fix-images": "node scripts/normalize-images.mjs",
+    "images:sync": "node scripts/sync-images-to-r2.mjs",
     "fix-content": "node scripts/normalize-content.mjs",
     "audit:content:watch": "node scripts/audit-content.mjs --watch",
     "prepare": "git config core.hooksPath .githooks 2>/dev/null || true",
