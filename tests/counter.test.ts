@@ -1,6 +1,5 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { counterAdvances } from '@/lib/webauthn/store';
 
 /**
@@ -8,8 +7,8 @@ import { counterAdvances } from '@/lib/webauthn/store';
  * implementation of the same rule. These tests lock the decision table so a
  * future edit to either has to justify itself.
  *
- * The Lua IS exercised against a real Redis by tests/manual/redis-cas.mjs,
- * including the concurrency case. That one is manual because CI has no Redis.
+ * tests/integration/redis-cas.test.ts runs the Lua against a real Redis over
+ * this table, including the concurrency case (`npm run test:integration`).
  */
 describe('counterAdvances', () => {
   test('normal advance is accepted', () => {
@@ -39,35 +38,5 @@ describe('counterAdvances', () => {
     // Non-zero stored, zero reported: one side maintains a counter and the
     // other does not, which per spec is a regression.
     assert.equal(counterAdvances(7, 0), false);
-  });
-});
-
-describe('BUMP_COUNTER_LUA', () => {
-  const src = readFileSync(new URL('../lib/webauthn/store.ts', import.meta.url), 'utf8');
-  const lua = src.slice(
-    src.indexOf('const BUMP_COUNTER_LUA'),
-    src.indexOf('export function counterAdvances')
-  );
-
-  test('encodes the same comparison as counterAdvances', () => {
-    // If the Lua's condition is edited without updating counterAdvances (and
-    // this test), the two silently disagree and the CAS stops matching spec.
-    assert.match(lua, /\(new > 0 or cur > 0\) and new <= cur/);
-  });
-
-  test('seeds from the record when the counter key is absent', () => {
-    // Without this an existing credential restarts at zero and would accept one
-    // stale counter after deploy.
-    assert.match(lua, /if cur == false then cur = ARGV\[2\] end/);
-  });
-
-  test('writes only on the accepting path', () => {
-    const returnsBeforeWrite = lua.indexOf('return 0');
-    const write = lua.indexOf("redis.call('SET'");
-    assert.ok(returnsBeforeWrite < write, 'must return 0 before any SET');
-  });
-
-  test('refuses rather than guessing on a non-numeric counter', () => {
-    assert.match(lua, /if cur == nil or new == nil then return -1 end/);
   });
 });
