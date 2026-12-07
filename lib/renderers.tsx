@@ -3,9 +3,13 @@ import Link from 'next/link';
 import Image from 'next/image';
 import { highlight } from 'sugar-high';
 import { SITE_URL } from '@/lib/constants';
+import { TEXT_LINK } from '@/lib/styles';
+import { assetUrl } from '@/lib/asset-path.mjs';
 
-const linkClass =
-  'text-blue-500 hover:text-blue-700 dark:text-gray-400 dark:hover:text-gray-300 dark:underline dark:underline-offset-2 dark:decoration-gray-800';
+const SITE_ORIGIN = new URL(SITE_URL).origin;
+
+/** Rendered width of a full-column image: the `max-w-[60ch]` column inside `p-8`. */
+export const BODY_SIZES = '(max-width: 640px) calc(100vw - 4rem), 600px';
 
 type Dims = { width: number; height: number };
 
@@ -75,7 +79,7 @@ const probeImageDims = cache(async (src: string): Promise<Dims | null> => {
     });
     if (!res.ok) return warnProbeFailed(src, `HTTP ${res.status}`);
     const bytes = new Uint8Array(await res.arrayBuffer());
-    // Content pipeline normalizes CDN images to .webp (scripts/normalize-images.mjs);
+    // The build uploads CMS images as .webp (scripts/sync-images-to-r2.mjs);
     // PNG covers stragglers. Anything else falls through to the width-0 fallback.
     return (
       parseWebP(bytes) ??
@@ -92,21 +96,21 @@ const probeImageDims = cache(async (src: string): Promise<Dims | null> => {
  * aspect ratio, so `h-auto` reserves the right space before the file loads and
  * scrolling into an image causes no layout shift. If the probe fails (offline
  * build, non-http src), fall back to width/height 0 — the pre-fix behavior,
- * where CSS alone sizes the image.
+ * where CSS alone sizes the image. A CMS upload is requested from the key the
+ * build uploaded (lib/asset-path.mjs), so a PNG reference loads the WebP.
  */
 async function BodyImage({
-  src,
+  src: ref,
   alt,
   title,
-  sizes,
   className,
 }: {
   src: string;
   alt: string;
   title?: string;
-  sizes: string;
   className: string;
 }) {
+  const src = assetUrl(ref);
   const dims = await probeImageDims(src);
   return (
     <Image
@@ -115,7 +119,7 @@ async function BodyImage({
       title={title}
       width={dims?.width ?? 0}
       height={dims?.height ?? 0}
-      sizes={sizes}
+      sizes={BODY_SIZES}
       className={className}
     />
   );
@@ -135,36 +139,48 @@ export const renderers = {
     // Fallback: image can appear in inline context if inserted inside a paragraph.
     // Render it as a block-style image rather than throwing.
     image: ({ src, alt }: { src: string; alt: string }) => (
-      <BodyImage
-        src={src}
-        alt={alt}
-        sizes="(max-width: 768px) 100vw, 768px"
-        className="max-w-full h-auto rounded-lg"
-      />
+      <BodyImage src={src} alt={alt} className="max-w-full h-auto rounded-lg" />
     ),
+    // Same-site URLs become root-relative client-side links, other http(s)
+    // URLs open in a new tab without an opener, mailto stays in the tab. Any
+    // other scheme (javascript:, data:, vbscript:, ...) is rendered as "#".
     link: ({ href, children }: { href: string; children: React.ReactNode }) => {
-      const SAFE_PROTOCOLS = ['http:', 'https:', 'mailto:'];
-      let safehref = href;
-      try {
-        const parsed = new URL(href, SITE_URL);
-        if (!SAFE_PROTOCOLS.includes(parsed.protocol)) safehref = '#';
-      } catch {
-        safehref = '#';
-      }
-      if (safehref.startsWith('/') || safehref.startsWith('#')) {
+      if (href.startsWith('#')) {
         return (
-          <Link href={safehref} className={linkClass}>
+          <a href={href} className={TEXT_LINK}>
+            {children}
+          </a>
+        );
+      }
+      const url = URL.parse(href, SITE_URL);
+      if (url?.origin === SITE_ORIGIN) {
+        return (
+          <Link href={`${url.pathname}${url.search}${url.hash}`} className={TEXT_LINK}>
             {children}
           </Link>
         );
       }
+      if (url?.protocol === 'mailto:') {
+        return (
+          <a href={url.href} className={TEXT_LINK}>
+            {children}
+          </a>
+        );
+      }
+      if (url?.protocol === 'https:' || url?.protocol === 'http:') {
+        return (
+          <a
+            href={url.href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className={TEXT_LINK}
+          >
+            {children}
+          </a>
+        );
+      }
       return (
-        <a
-          href={safehref}
-          target="_blank"
-          rel="noopener noreferrer"
-          className={linkClass}
-        >
+        <a href="#" className={TEXT_LINK}>
           {children}
         </a>
       );
@@ -237,7 +253,6 @@ export const renderers = {
         src={src}
         alt={alt}
         title={title}
-        sizes="100vw"
         className="w-full h-auto rounded-lg mt-8 mb-8"
       />
     ),

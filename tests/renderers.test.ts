@@ -1,4 +1,6 @@
-// Covers lib/renderers.tsx's `table` block renderer. Keystatic's actual
+// Covers lib/renderers.tsx: the table, link and image renderers.
+//
+// Table: Keystatic's actual
 // contract (@keystatic/core/dist/declarations/src/renderer.d.ts) is a single
 // `block.table` component receiving `{ head?, body }` — arrays of already
 // -rendered cells — not a `children`-based tree walked through separate
@@ -15,7 +17,7 @@
 // This drives the actual DocumentRenderer from @keystatic/core/renderer
 // (not a shape assertion on the renderers object) through react-dom/server's
 // renderToStaticMarkup, and inspects the resulting HTML string.
-import { test, after } from 'node:test';
+import { test, after, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -24,6 +26,8 @@ import ts from 'typescript';
 import { readFileSync, writeFileSync, unlinkSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { register } from 'node:module';
+import { SITE_URL } from '@/lib/constants';
+import { site } from '@/site.config.mjs';
 
 // next/link and next/image, like next/server in tests/guard.test.ts, ship
 // with no "exports" map entry that ESM resolution accepts for their
@@ -225,4 +229,91 @@ test('NEW table renderer ({head, body}) renders real thead/tbody with cells in d
   for (const deadKey of ['table_head', 'table_body', 'table_row', 'table_cell']) {
     assert.ok(!blockKeys.includes(deadKey), `${deadKey} should have been deleted`);
   }
+});
+
+const documentRenderers = renderers as unknown as Parameters<
+  typeof DocumentRenderer
+>[0]['renderers'];
+
+function renderLink(href: string): string {
+  const document = [
+    { type: 'paragraph', children: [{ type: 'link', href, children: [{ text: 'x' }] }] },
+  ] as unknown as Parameters<typeof DocumentRenderer>[0]['document'];
+  return renderToStaticMarkup(
+    React.createElement(DocumentRenderer, { document, renderers: documentRenderers })
+  );
+}
+
+for (const href of [
+  'javascript:alert(1)',
+  'JavaScript:alert(1)',
+  '  javascript:alert(1)',
+  'java\tscript:alert(1)',
+  '\njavascript:alert(1)',
+  'data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==',
+  'DATA:text/html,x',
+  'vbscript:msgbox(1)',
+  ' VBScript:msgbox(1)',
+]) {
+  test(`link ${JSON.stringify(href)} renders href="#"`, () => {
+    const html = renderLink(href);
+    assert.match(html, /<a [^>]*href="#"/);
+    assert.doesNotMatch(html, /script:|data:/i);
+  });
+}
+
+for (const href of ['https://example.com/x', 'http://example.com/x', '//example.com/x']) {
+  test(`external link ${href} opens in a new tab with rel="noopener noreferrer"`, () => {
+    const html = renderLink(href);
+    assert.match(html, /target="_blank"/);
+    assert.match(html, /rel="noopener noreferrer"/);
+    assert.match(html, /href="(https?:)?\/\/example\.com\/x"/);
+  });
+}
+
+test('a same-site absolute link becomes a root-relative link in the same tab', () => {
+  const html = renderLink(`${SITE_URL}/blog/x?a=1#h`);
+  assert.match(html, /href="\/blog\/x\?a=1#h"/);
+  assert.doesNotMatch(html, /target=/);
+});
+
+test('a mailto link stays in the same tab', () => {
+  const html = renderLink('mailto:someone@example.com');
+  assert.match(html, /href="mailto:someone@example.com"/);
+  assert.doesNotMatch(html, /target=/);
+});
+
+test('an in-page anchor keeps its fragment', () => {
+  assert.match(renderLink('#section'), /href="#section"/);
+});
+
+type ImageElement = React.ReactElement<{ src: string }>;
+
+// BodyImage is an async server component, which renderToStaticMarkup cannot
+// render, so call it directly with the props the image renderer gave it.
+async function renderBodyImage(t: TestContext, src: string) {
+  const requested: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request) => {
+    requested.push(String(input));
+    return new Response(null, { status: 404 });
+  });
+  t.mock.method(console, 'warn', () => {});
+  const el = renderers.block.image({ src, alt: '' }) as ImageElement;
+  const body = el.type as (props: { src: string }) => Promise<ImageElement>;
+  const img = await body(el.props);
+  return { src: img.props.src, requested };
+}
+
+test('a .png asset-host body image is probed and rendered as .webp', async (t) => {
+  const { src, requested } = await renderBodyImage(
+    t,
+    `${site.assetsUrl}/i/post/photo.png`
+  );
+  assert.equal(src, `${site.assetsUrl}/i/post/photo.webp`);
+  assert.deepEqual(requested, [`${site.assetsUrl}/i/post/photo.webp`]);
+});
+
+test('an external body image is rendered unchanged', async (t) => {
+  const { src } = await renderBodyImage(t, 'https://example.com/a.png');
+  assert.equal(src, 'https://example.com/a.png');
 });

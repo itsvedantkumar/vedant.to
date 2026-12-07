@@ -31,8 +31,6 @@ import {
   findMdocFiles,
   splitByFencedCode,
 } from './lib/mdoc-utils.mjs';
-import { assetsHost } from '../site.config.mjs';
-import { escapeRegExp } from './regex.mjs';
 
 // ── issue detectors ────────────────────────────────────────────────────────
 
@@ -116,51 +114,11 @@ function detectMultiParaListItems(lines, offset) {
   return issues;
 }
 
-function detectCDNAssetExtensions(lines, offset) {
-  const issues = [];
-  const IMG_RE = /!\[[^\]]*\]\(([^)]+)\)/g;
-  const CDN_RE = new RegExp(`^https://${escapeRegExp(assetsHost)}/`, 'i');
-  for (let i = 0; i < lines.length; i++) {
-    let match;
-    while ((match = IMG_RE.exec(lines[i])) !== null) {
-      const url = match[1];
-      if (CDN_RE.test(url) && /\.(png|jpg|jpeg)$/i.test(url)) {
-        issues.push({
-          line: i + 1 + offset,
-          message: `Image ref has wrong extension (points to ${url.split('/').pop()}). Run \`npm run fix-images\` to rewrite to .webp.`,
-          severity: 'error',
-        });
-      }
-    }
-  }
-  return issues;
-}
-
-function detectFrontmatterCDNAssetExtensions(lines, offset) {
-  const issues = [];
-  const URL_RE = new RegExp(`https://${escapeRegExp(assetsHost)}/\\S+`, 'gi');
-  for (let i = 0; i < lines.length; i++) {
-    let match;
-    while ((match = URL_RE.exec(lines[i])) !== null) {
-      const url = match[0];
-      if (!/\.webp$/i.test(url)) {
-        issues.push({
-          line: i + 1 + offset,
-          message: `Frontmatter ref has wrong extension (points to ${url.split('/').pop()}). Run \`npm run fix-images\` to rewrite to .webp.`,
-          severity: 'error',
-        });
-      }
-    }
-  }
-  return issues;
-}
-
 const DETECTORS = [
   detectLooseLists,
   detectNestedLists,
   detectUnisolatedImages,
   detectMultiParaListItems,
-  detectCDNAssetExtensions,
 ];
 
 // ── audit one file ─────────────────────────────────────────────────────────
@@ -180,8 +138,6 @@ function auditFile(filePath) {
   const fmLines = frontmatter.split('\n').length - 1;
   const segments = splitByFencedCode(body);
   const allIssues = [];
-
-  allIssues.push(...detectFrontmatterCDNAssetExtensions(frontmatter.split('\n'), 0));
 
   for (const seg of segments) {
     if (seg.type === 'code') continue;

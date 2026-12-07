@@ -2,15 +2,16 @@
 /**
  * sync-images-to-r2.mjs
  *
- * Uploads every file under public/images/ to the R2 bucket, converting
- * PNG/JPG/JPEG to WebP (quality 82, max 1600px wide) before uploading.
+ * Uploads every CMS image under public/images/{posts,daily}/ to the R2 assets
+ * bucket, converting PNG/JPG/JPEG to WebP (quality 82, max 1600px wide).
+ * Runs as `npm run images:sync` in the production Vercel build, before
+ * `next build`, so the renderer's dimension probe finds the object.
  *
- * R2 key mapping:
+ * R2 key mapping (lib/asset-path.mjs, shared with the renderer):
  *   public/images/posts/slug/file.png → i/slug/file.webp
- *   public/images/daily/file.png      → i/file.webp
- *   (strip "images/posts/" or "images/daily/" prefix → "i/", always .webp extension)
+ *   public/images/daily/slug/file.gif → i/slug/file.gif
  *
- * Skips unchanged files by comparing content hash against R2 ETag.
+ * Skips unchanged files by comparing content hash against R2 metadata.
  * Sets immutable cache headers — Cloudflare serves from edge.
  *
  * Usage:
@@ -27,39 +28,15 @@ import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { S3Client, PutObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
 import sharp from 'sharp';
+import { IMAGE_DIRS, imageKey, isConverted } from '../lib/asset-path.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.resolve(__dirname, '..');
-const DRY = process.argv.includes('--dry');
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-// Load .env.local in local dev
-const envPath = path.join(ROOT, '.env.local');
-if (fs.existsSync(envPath)) {
-  for (const line of fs.readFileSync(envPath, 'utf8').split('\n')) {
-    const m = line.match(/^([A-Z0-9_]+)=(.+)$/);
-    if (m && !process.env[m[1]]) {
-      let val = m[2].trim();
-      val = val.replace(/^(['"])(.*)\1$/, '$2');
-      process.env[m[1]] = val;
-    }
-  }
-}
-
-const { R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME } =
-  process.env;
-if (!R2_ACCOUNT_ID || !R2_ACCESS_KEY_ID || !R2_SECRET_ACCESS_KEY || !R2_BUCKET_NAME) {
-  console.error('Missing R2 env vars.');
-  process.exit(1);
-}
-
-const s3 = new S3Client({
-  region: 'auto',
-  endpoint: `https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
-  credentials: { accessKeyId: R2_ACCESS_KEY_ID, secretAccessKey: R2_SECRET_ACCESS_KEY },
-});
-
-const IMAGES_DIR = path.join(ROOT, 'public', 'images');
-const COMPRESS = new Set(['.png', '.jpg', '.jpeg']);
+const CONTENT_TYPES = {
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.gif': 'image/gif',
+};
 
 function walk(dir) {
   const r = [];
@@ -71,120 +48,145 @@ function walk(dir) {
   return r;
 }
 
-function md5(buf) {
-  return crypto.createHash('md5').update(buf).digest('hex');
+/** Every upload as { absPath, key }. Missing directories contribute nothing. */
+function findImages(root) {
+  return IMAGE_DIRS.flatMap((dir) => {
+    const base = path.join(root, 'public', 'images', dir);
+    if (!fs.existsSync(base)) return [];
+    return walk(base).map((absPath) => ({
+      absPath,
+      key: imageKey(path.relative(base, absPath).split(path.sep).join('/')),
+    }));
+  });
 }
 
-/** Map local path → R2 key. Converts images/{posts,daily}/ → i/ and forces .webp for compressible images. */
-function toR2Key(absPath) {
-  const rel = path.relative(path.join(ROOT, 'public'), absPath).replace(/\\/g, '/');
-  // Both collections share publicPath (ASSETS_PUBLIC_PATH in keystatic.config.ts),
-  // so both local dirs must flatten to the same i/ prefix.
-  const withPrefix = rel.replace(/^images\/(posts|daily)\//, 'i/');
-  const ext = path.extname(withPrefix).toLowerCase();
-  return COMPRESS.has(ext)
-    ? withPrefix.replace(/\.(png|jpg|jpeg)$/i, '.webp')
-    : withPrefix;
-}
-
-async function existsOnR2(key, contentHash) {
-  try {
-    const res = await s3.send(
-      new HeadObjectCommand({ Bucket: R2_BUCKET_NAME, Key: key })
-    );
-    return res.Metadata?.contenthash === contentHash;
-  } catch {
-    return false;
+/** Copies .env.local values that `env` lacks (local dev only; Vercel has none). */
+function loadEnvLocal(root, env) {
+  const envPath = path.join(root, '.env.local');
+  if (!fs.existsSync(envPath)) return;
+  for (const line of fs.readFileSync(envPath, 'utf8').split('\n')) {
+    const m = line.match(/^([A-Z0-9_]+)=(.+)$/);
+    if (m && !env[m[1]]) env[m[1]] = m[2].trim().replace(/^(['"])(.*)\1$/, '$2');
   }
 }
 
-if (!fs.existsSync(IMAGES_DIR)) {
-  console.log('No public/images directory — nothing to upload.');
-  process.exit(0);
-}
-
-const files = walk(IMAGES_DIR);
-let uploaded = 0,
-  skipped = 0,
-  failed = 0,
-  collisions = 0;
-
-// posts/ and daily/ flatten into the same i/ namespace, so identical basenames
-// across the two dirs would silently overwrite each other. Warn, never clobber.
-const seenKeys = new Map();
-
-for (const absPath of files) {
-  const ext = path.extname(absPath).toLowerCase();
-  const key = toR2Key(absPath);
-
-  const prevPath = seenKeys.get(key);
-  if (prevPath) {
-    console.warn(
-      `⚠ COLLISION: ${key} ← both ${path.relative(ROOT, prevPath)} and ${path.relative(ROOT, absPath)} — keeping first, skipping second`
-    );
-    collisions++;
-    continue;
+/**
+ * Returns the process exit code: 0 when skipped or every upload succeeded,
+ * 1 when R2 credentials are missing or any upload failed.
+ * @param {{ env?: Record<string, string | undefined>, root?: string, dry?: boolean }} [options]
+ */
+export async function main({
+  env = process.env,
+  root = ROOT,
+  dry = process.argv.includes('--dry'),
+} = {}) {
+  if (env.VERCEL && env.VERCEL_ENV !== 'production') {
+    console.log('sync-images-to-r2: skipped (not a production build)');
+    return 0;
   }
-  seenKeys.set(key, absPath);
+  const images = findImages(root);
+  if (images.length === 0) {
+    console.log('sync-images-to-r2: skipped (no images under public/images)');
+    return 0;
+  }
 
-  let buf;
-  let contentType;
-  try {
-    if (COMPRESS.has(ext)) {
-      buf = await sharp(absPath)
-        .resize({ width: 1600, withoutEnlargement: true })
-        .webp({ quality: 82 })
-        .toBuffer();
-      contentType = 'image/webp';
-    } else if (ext === '.webp') {
-      buf = fs.readFileSync(absPath);
-      contentType = 'image/webp';
-    } else if (ext === '.svg') {
-      buf = fs.readFileSync(absPath);
-      contentType = 'image/svg+xml';
-    } else if (ext === '.gif') {
-      buf = fs.readFileSync(absPath);
-      contentType = 'image/gif';
-    } else {
-      buf = fs.readFileSync(absPath);
-      contentType = 'application/octet-stream';
+  loadEnvLocal(root, env);
+  const { R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME } = env;
+  if (!R2_ACCOUNT_ID || !R2_ACCESS_KEY_ID || !R2_SECRET_ACCESS_KEY || !R2_BUCKET_NAME) {
+    console.error(
+      `sync-images-to-r2: ${images.length} image(s) to upload but R2 env vars are missing.`
+    );
+    return 1;
+  }
+
+  const s3 = new S3Client({
+    region: 'auto',
+    endpoint: `https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+    credentials: { accessKeyId: R2_ACCESS_KEY_ID, secretAccessKey: R2_SECRET_ACCESS_KEY },
+  });
+
+  async function existsOnR2(key, contentHash) {
+    try {
+      const res = await s3.send(
+        new HeadObjectCommand({ Bucket: R2_BUCKET_NAME, Key: key })
+      );
+      return res.Metadata?.contenthash === contentHash;
+    } catch {
+      return false;
     }
+  }
 
-    const hash = md5(buf);
+  let uploaded = 0,
+    skipped = 0,
+    failed = 0,
+    collisions = 0;
 
-    if (DRY) {
-      console.log(`would upload: ${key}  (${(buf.length / 1024).toFixed(0)}KB)`);
+  // posts/ and daily/ flatten into the same i/ namespace, so identical paths
+  // across the two dirs would silently overwrite each other. Warn, never clobber.
+  const seenKeys = new Map();
+
+  for (const { absPath, key } of images) {
+    const prevPath = seenKeys.get(key);
+    if (prevPath) {
+      console.warn(
+        `⚠ COLLISION: ${key} ← both ${path.relative(root, prevPath)} and ${path.relative(root, absPath)} — keeping first, skipping second`
+      );
+      collisions++;
+      continue;
+    }
+    seenKeys.set(key, absPath);
+
+    try {
+      const converted = isConverted(absPath);
+      const buf = converted
+        ? await sharp(absPath)
+            .resize({ width: 1600, withoutEnlargement: true })
+            .webp({ quality: 82 })
+            .toBuffer()
+        : fs.readFileSync(absPath);
+      const contentType = converted
+        ? 'image/webp'
+        : (CONTENT_TYPES[path.extname(absPath).toLowerCase()] ??
+          'application/octet-stream');
+      const hash = crypto.createHash('md5').update(buf).digest('hex');
+
+      if (dry) {
+        console.log(`would upload: ${key}  (${(buf.length / 1024).toFixed(0)}KB)`);
+        uploaded++;
+        continue;
+      }
+
+      if (await existsOnR2(key, hash)) {
+        skipped++;
+        continue;
+      }
+
+      await s3.send(
+        new PutObjectCommand({
+          Bucket: R2_BUCKET_NAME,
+          Key: key,
+          Body: buf,
+          ContentType: contentType,
+          CacheControl: 'public, max-age=31536000, immutable',
+          Metadata: { contenthash: hash },
+        })
+      );
+      console.log(`✓ ${key}`);
       uploaded++;
-      continue;
+    } catch (e) {
+      console.error(`✗ ${key}: ${e.message}`);
+      failed++;
     }
-
-    const unchanged = await existsOnR2(key, hash);
-    if (unchanged) {
-      skipped++;
-      continue;
-    }
-
-    await s3.send(
-      new PutObjectCommand({
-        Bucket: R2_BUCKET_NAME,
-        Key: key,
-        Body: buf,
-        ContentType: contentType,
-        CacheControl: 'public, max-age=31536000, immutable',
-        Metadata: { contenthash: hash },
-      })
-    );
-    console.log(`✓ ${key}`);
-    uploaded++;
-  } catch (e) {
-    console.error(`✗ ${key}: ${e.message}`);
-    failed++;
   }
+
+  console.log(
+    `\nDone: ${uploaded} uploaded, ${skipped} skipped (unchanged), ${failed} failed, ${collisions} key collision(s).`
+  );
+  // Collisions warn but don't fail: one clashing filename shouldn't block a
+  // deploy. Fix by renaming the source image.
+  return failed > 0 ? 1 : 0;
 }
 
-console.log(
-  `\nDone: ${uploaded} uploaded, ${skipped} skipped (unchanged), ${failed} failed, ${collisions} key collision(s).`
-);
-// Collisions warn but don't fail: ci.yml runs this on every main push, and one
-// clashing filename shouldn't block a deploy. Fix by renaming the source image.
-process.exit(failed > 0 ? 1 : 0);
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.exitCode = await main();
+}
