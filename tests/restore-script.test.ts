@@ -134,7 +134,8 @@ function restore(file: string, archive: Buffer): Restore {
   }
 }
 
-const top = 'vedant.to-main';
+// codeload names the tarball's top directory <repo>-<ref>; any name works.
+const top = 'site-main';
 const tarBase: Entry[] = [
   { name: `${top}/`, type: 'dir' },
   { name: `${top}/content/`, type: 'dir' },
