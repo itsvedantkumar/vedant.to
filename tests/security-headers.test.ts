@@ -35,3 +35,13 @@ test('the CMS carries the same Permissions-Policy as the public site', async () 
     assert.equal((await headersFor(path)).get('permissions-policy'), policy, path);
   }
 });
+
+test('every page isolates its browsing context from cross-origin openers', async () => {
+  for (const path of ['/', '/blog/x', '/whisper', '/keystatic', '/auth/keystatic']) {
+    assert.equal(
+      (await headersFor(path)).get('cross-origin-opener-policy'),
+      'same-origin',
+      path
+    );
+  }
+});

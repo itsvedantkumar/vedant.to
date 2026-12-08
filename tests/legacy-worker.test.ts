@@ -149,6 +149,7 @@ test('every archive response carries the security headers', async () => {
       url
     );
     assert.equal(headers.get('x-frame-options'), 'DENY', url);
+    assert.equal(headers.get('cross-origin-opener-policy'), 'same-origin', url);
     assert.equal(
       headers.get('permissions-policy'),
       'camera=(), microphone=(), geolocation=()',
