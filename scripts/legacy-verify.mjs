@@ -24,13 +24,12 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { site } from '../site.config.mjs';
+import { stripEdgeInjections } from './lib/legacy-content.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SITE_DIR = join(ROOT, 'legacy/site');
 const ORIGIN = (process.env.LEGACY_ORIGIN ?? site.legacyUrl).replace(/\/$/, '');
 const CONCURRENCY = 8;
-const CF_CHALLENGE =
-  /<script>\(function\(\)\{function c\(\)\{[\s\S]*?__CF\$cv\$params[\s\S]*?<\/script>/;
 
 let failures = 0;
 const fail = (what, detail) => {
@@ -85,9 +84,7 @@ async function checkPages(list) {
     }
     if (res.status !== 200) return (bad++, fail(route, `status ${res.status}`));
     // A stale deploy serves the previous bake; the content test only saw disk.
-    // Cloudflare's bot detection appends one inline challenge <script> at the
-    // edge (blocked by the page CSP); it is not part of the bake.
-    const served = body.toString('utf8').replace(CF_CHALLENGE, '');
+    const served = stripEdgeInjections(body.toString('utf8'));
     if (served !== readFileSync(file, 'utf8')) {
       return (bad++, fail(route, 'served bytes differ from legacy/site'));
     }

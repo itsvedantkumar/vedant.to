@@ -159,6 +159,16 @@ export function fingerprint(content) {
   );
 }
 
+// Cloudflare's bot detection appends this inline challenge script to proxied
+// HTML at the edge (the archive CSP blocks it); it is not part of the bake.
+const CF_CHALLENGE =
+  /<script>\(function\(\)\{function c\(\)\{[\s\S]*?__CF\$cv\$params[\s\S]*?<\/script>/;
+
+/** A served archive page with the edge's own injections removed. */
+export function stripEdgeInjections(html) {
+  return html.replace(CF_CHALLENGE, '');
+}
+
 /** Every page of the archive, as paths relative to `siteDir`, sorted. */
 export function archivePages(siteDir) {
   const out = [];
