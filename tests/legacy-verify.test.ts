@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { stripEdgeInjections } from '../scripts/lib/legacy-content.mjs';
 
-// Captured verbatim from a live old.vedant.to response.
+// Captured verbatim from a live archive response.
 const challenge = readFileSync(
   new URL('./fixtures/cf-challenge.txt', import.meta.url),
   'utf8'
