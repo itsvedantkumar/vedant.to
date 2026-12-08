@@ -153,7 +153,7 @@ aws s3 cp "s3://$R2_BACKUP_BUCKET_NAME/backups/repo-YYYY-MM-DD.tar.gz" . \
 scripts/restore.sh repo-YYYY-MM-DD.tar.gz
 ```
 
-`restore.sh` verifies the archive, refuses absolute or `..` entries, restores `content/` and
+`restore.sh` verifies the archive, refuses absolute, `..`, symlink and hardlink entries, restores `content/` and
 `public/images/`, and moves existing copies aside to `*.bak-<timestamp>`. Objects that exist
 only in R2 are mirrored under `r2-assets/` in the same bucket; copy them back with
 `aws s3 sync s3://$R2_BACKUP_BUCKET_NAME/r2-assets/ s3://$R2_BUCKET_NAME/`.
