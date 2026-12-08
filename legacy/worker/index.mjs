@@ -27,6 +27,8 @@ const IMMUTABLE = 'public, max-age=31536000, immutable';
 const SECURITY_HEADERS = {
   'strict-transport-security': 'max-age=63072000; includeSubDomains',
   'x-frame-options': 'DENY',
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'strict-origin-when-cross-origin',
   'cross-origin-opener-policy': 'same-origin',
   'permissions-policy': 'camera=(), microphone=(), geolocation=()',
 };
@@ -52,11 +54,7 @@ const OTHER_CSP = "frame-ancestors 'none'";
 
 // The archive duplicates writing that also lives on the main site; keep it
 // out of the index rather than compete with it.
-const PAGE_HEADERS = {
-  'x-robots-tag': 'noindex, nofollow',
-  'x-content-type-options': 'nosniff',
-  'referrer-policy': 'strict-origin-when-cross-origin',
-};
+const PAGE_HEADERS = { 'x-robots-tag': 'noindex, nofollow' };
 
 /** A copy of `res` with `extra`, the security headers and the CSP for its type set. */
 function withHeaders(res, extra = {}) {
@@ -178,7 +176,6 @@ async function serveMirror(request, env, ctx, url) {
       'content-type': contentType(key),
       'content-length': String(length),
       'cache-control': IMMUTABLE,
-      'x-content-type-options': 'nosniff',
     },
   });
   if (request.method === 'GET') ctx.waitUntil(cache.put(cacheKey, response.clone()));

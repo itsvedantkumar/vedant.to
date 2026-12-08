@@ -74,9 +74,9 @@ const env = {
   },
 };
 
-async function get(url: string) {
+async function get(url: string, init?: RequestInit) {
   const pending: Promise<unknown>[] = [];
-  const res = await worker.fetch(new Request(url), env, {
+  const res = await worker.fetch(new Request(url, init), env, {
     waitUntil: (p: Promise<unknown>) => pending.push(p),
   });
   await Promise.all(pending);
@@ -132,33 +132,42 @@ test('the archive robots.txt lets crawlers reach the noindex', async () => {
 });
 
 test('every archive response carries the security headers', async () => {
-  const cases = [
-    `${ORIGIN}/robots.txt`,
-    `${ORIGIN}/no-such-page`,
-    `${ORIGIN}/fr-mirr/a.js`,
+  const cases: [string, RequestInit?][] = [
+    [`${ORIGIN}/robots.txt`],
+    [`${ORIGIN}/no-such-page`],
+    [`${ORIGIN}/fr-mirr/a.js`],
     // The same object again is a cache hit, which must carry them too.
-    `${ORIGIN}/fr-mirr/a.js`,
-    `${ORIGIN}/fr-mirr/a.js?range=junk`,
-    'http://archive.test/blog/x',
+    [`${ORIGIN}/fr-mirr/a.js`],
+    [`${ORIGIN}/fr-mirr/a.js?range=junk`],
+    [`${ORIGIN}/fr-mirr/missing.js`],
+    ['http://archive.test/blog/x'],
+    [`${ORIGIN}/`, { method: 'POST' }],
   ];
-  for (const url of cases) {
-    const { headers } = await get(url);
+  for (const [url, init] of cases) {
+    const { headers } = await get(url, init);
+    const label = `${init?.method ?? 'GET'} ${url}`;
     assert.equal(
       headers.get('strict-transport-security'),
       'max-age=63072000; includeSubDomains',
-      url
+      label
     );
-    assert.equal(headers.get('x-frame-options'), 'DENY', url);
-    assert.equal(headers.get('cross-origin-opener-policy'), 'same-origin', url);
+    assert.equal(headers.get('x-frame-options'), 'DENY', label);
+    assert.equal(headers.get('x-content-type-options'), 'nosniff', label);
+    assert.equal(
+      headers.get('referrer-policy'),
+      'strict-origin-when-cross-origin',
+      label
+    );
+    assert.equal(headers.get('cross-origin-opener-policy'), 'same-origin', label);
     assert.equal(
       headers.get('permissions-policy'),
       'camera=(), microphone=(), geolocation=()',
-      url
+      label
     );
     assert.match(
       headers.get('content-security-policy') ?? '',
       /frame-ancestors 'none'/,
-      url
+      label
     );
   }
 });
