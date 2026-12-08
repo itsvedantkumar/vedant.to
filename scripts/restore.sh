@@ -26,16 +26,33 @@ fi
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
 
+# Refuses the archive, before anything is extracted, unless every entry is a plain file or a
+# directory (a symlink or hardlink lets a later entry or the restore itself write outside the
+# tree) and no entry path is absolute or has a `..` segment. $1 is the verbose listing, whose
+# first character per entry is its type; $2 is the entry names, one per line. Backslashes
+# count as separators because unzip turns them into slashes for DOS-made archives.
+refuse_unsafe_entries() {
+  local bad
+  bad="$(
+    {
+      printf '%s\n' "$1" | grep -v -e '^[-d]' -e '^$'
+      printf '%s\n' "$2" | grep -E '^[/\\]|(^|[/\\])\.\.([/\\]|$)'
+    } || true
+  )"
+  if [ -n "$bad" ]; then
+    echo "ERROR: archive has unsafe entries (links, special files, absolute or '..' paths) — aborting:" >&2
+    head -20 <<< "$bad" >&2
+    exit 1
+  fi
+}
+
 case "$ARCHIVE" in
   *.tar.gz | *.tgz)
     echo "Verifying archive..."
     tar tzf "$ARCHIVE" > /dev/null
 
-    echo "Checking archive entries for path traversal..."
-    if tar tzf "$ARCHIVE" | grep -qE '(^/|^\.\./|/\.\./|/\.\.$)'; then
-      echo "ERROR: archive contains absolute or parent-relative paths — aborting." >&2
-      exit 1
-    fi
+    echo "Checking archive entries..."
+    refuse_unsafe_entries "$(tar tvzf "$ARCHIVE")" "$(tar tzf "$ARCHIVE")"
 
     # Codeload tarballs nest everything under one top directory (<repo>-main/). Extract, then
     # lift only the two trees we restore; the rest of the repo is ignored.
@@ -56,10 +73,16 @@ case "$ARCHIVE" in
     echo "Verifying archive..."
     unzip -t -- "$ARCHIVE" > /dev/null
 
-    echo "Checking archive entries for zip-slip..."
-    if unzip -Z1 -- "$ARCHIVE" | grep -qvE '^(content|public/images)/'; then
+    echo "Checking archive entries..."
+    NAMES="$(unzip -Z1 -- "$ARCHIVE")"
+    # zipinfo prints two header lines and one totals line around the entries.
+    refuse_unsafe_entries "$(unzip -Z -- "$ARCHIVE" | sed '1,2d;$d')" "$NAMES"
+    # Matched against the captured list: `unzip | grep -q` lets grep quit early, and the
+    # SIGPIPE that unzip then dies of fails the pipeline under pipefail, skipping this check.
+    OUTSIDE="$(grep -vE '^(content|public/images)/' <<< "$NAMES" || true)"
+    if [ -n "$OUTSIDE" ]; then
       echo "ERROR: archive contains entries outside content/ and public/images/ — aborting." >&2
-      unzip -Z1 -- "$ARCHIVE" | grep -vE '^(content|public/images)/' | head >&2
+      head <<< "$OUTSIDE" >&2
       exit 1
     fi
     unzip -q -- "$ARCHIVE" -d "$TMPDIR"
