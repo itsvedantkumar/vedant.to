@@ -55,6 +55,44 @@ test('cid is truncated to 16 characters, matching the docstring', async () => {
   assert.equal(payload?.cid, 'a'.repeat(16));
 });
 
+test('the session epoch round trips, and is absent unless given', async () => {
+  const token = await signSession({ m: 'passkey', ep: 4 }, SECRET);
+  assert.equal((await verifySession(token, SECRET))?.ep, 4);
+  const legacy = await signSession({ m: 'passkey' }, SECRET);
+  assert.equal((await verifySession(legacy, SECRET))?.ep, undefined);
+});
+
+test('a correctly signed session with a malformed epoch is rejected', async () => {
+  // An `ep` that is not a non-negative integer cannot equal any epoch the
+  // store issues; refusing it here keeps the comparison in the guard simple.
+  const now = Math.floor(Date.now() / 1000);
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(SECRET),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  for (const ep of [-1, 1.5, '0', null]) {
+    const body = bytesToB64Url(
+      new TextEncoder().encode(
+        JSON.stringify({
+          v: 1,
+          sub: 'admin',
+          m: 'passkey',
+          ep,
+          iat: now,
+          exp: now + 3600,
+          jti: 'x',
+        })
+      )
+    );
+    const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(body));
+    const cookie = `${body}.${bytesToB64Url(new Uint8Array(sig))}`;
+    assert.equal(await verifySession(cookie, SECRET), null, `ep ${JSON.stringify(ep)}`);
+  }
+});
+
 test('a tampered payload fails verification', async () => {
   const token = await signSession({ m: 'passkey' }, SECRET);
   const [body, sig] = token.split('.');

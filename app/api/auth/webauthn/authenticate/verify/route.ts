@@ -18,6 +18,7 @@ import { getRelyingParty } from '@/lib/webauthn/config';
 import {
   burnChallenge,
   getCredential,
+  getSessionEpoch,
   isRedisUnavailable,
   updateCredential,
   suspendCredential,
@@ -132,7 +133,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       deviceType: verification.authenticationInfo.credentialDeviceType,
     });
 
-    const token = await signSession({ m: 'passkey', cid: cred.id }, secret);
+    // Minted under the current epoch, so the next logout or passkey removal
+    // revokes it (requireAdmin compares the two).
+    const ep = await getSessionEpoch();
+    const token = await signSession({ m: 'passkey', cid: cred.id, ep }, secret);
     return NextResponse.json(
       { ok: true },
       {

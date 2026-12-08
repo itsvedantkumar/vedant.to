@@ -10,7 +10,9 @@ const inner = makeRouteHandler({ config });
 /**
  * Second gate behind proxy.ts, so a proxy bypass still meets the same rule:
  * only a passkey session reaches Keystatic. The enroll token is for adding a
- * passkey, not for git writes.
+ * passkey, not for git writes. Unlike the proxy, requireAdmin also checks the
+ * session epoch, so a revoked cookie gets the CMS shell at most, never a read
+ * or write through this handler.
  */
 async function gated(
   req: NextRequest,

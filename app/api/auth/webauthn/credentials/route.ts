@@ -6,6 +6,7 @@ import {
   requireAdmin,
 } from '@/lib/auth/guard';
 import { notifySecurityEvent, requestContext } from '@/lib/auth/notify';
+import { clearSessionCookie } from '@/lib/auth/session';
 import {
   isRedisUnavailable,
   listCredentials,
@@ -67,7 +68,13 @@ export async function DELETE(req: NextRequest): Promise<NextResponse> {
     // Sent after the response so mail never delays it.
     const alert = `A passkey was removed from /keystatic.\n\nid: ${id.slice(0, 12)}\n${requestContext(req)}`;
     after(() => notifySecurityEvent('a passkey was removed', alert));
-    return NextResponse.json({ ok: true }, { headers: NO_STORE });
+    // The removal revoked every session, the caller's included (one script in
+    // removeCredential). Clearing the cookie sends this browser back to the
+    // login page instead of leaving it a cookie the page gate still accepts.
+    return NextResponse.json(
+      { ok: true },
+      { headers: { ...NO_STORE, 'Set-Cookie': clearSessionCookie() } }
+    );
   } catch (err) {
     if (isRedisUnavailable(err)) return jsonError(503, 'passkeys unavailable');
     return jsonError(503, 'unavailable');

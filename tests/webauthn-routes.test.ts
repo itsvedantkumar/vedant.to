@@ -1,7 +1,9 @@
-// The four WebAuthn ceremony routes, driven end to end with real cryptography:
+// The four WebAuthn ceremony routes, driven end to end with real cryptography,
+// and the two routes that revoke the sessions they mint:
 //
 //   app/api/auth/webauthn/register/{options,verify}/route.ts
 //   app/api/auth/webauthn/authenticate/{options,verify}/route.ts
+//   app/api/auth/webauthn/credentials/route.ts, app/api/auth/logout/route.ts
 //
 // A software authenticator below (node:crypto, ES256) produces the attestation
 // ('none') and assertion payloads a browser would, so @simplewebauthn/server
@@ -11,12 +13,13 @@
 //
 // The real lib/webauthn/store.ts runs too. Only the Upstash client under it
 // (@/lib/redis) is replaced, by an in-memory fake that JSON round-trips values
-// the way Upstash does and answers GETDEL atomically. The one Lua script these
-// routes reach (the signature-counter CAS) is answered with the store's own
-// counterAdvances(), the specification tests/integration/redis-cas.test.ts locks
-// against the real script on redis-server. A real redis-server is not used here
-// because this file runs in the default suite, including on the Vercel build,
-// where redis-server does not exist.
+// the way Upstash does and answers GETDEL atomically. The two Lua scripts these
+// routes reach are emulated: the signature-counter CAS with the store's own
+// counterAdvances(), and the credential removal by its documented contract.
+// tests/integration/redis-cas.test.ts locks both against the real scripts on
+// redis-server. A real redis-server is not used here because this file runs in
+// the default suite, including on the Vercel build, where redis-server does not
+// exist.
 //
 // @upstash/ratelimit always admits (metering is tests/guard-meter.test.ts's
 // subject), and next/server's after() records the task: the real one throws
@@ -113,9 +116,30 @@ class FakeRedis {
     return tx;
   }
 
-  /** BUMP_COUNTER_LUA's contract: 1 advanced and stored, 0 regressed, -1 non-numeric. */
+  async incr(key: string): Promise<number> {
+    const next = Number(this.strings.get(key) ?? 0) + 1;
+    this.strings.set(key, String(next));
+    return next;
+  }
+
+  /**
+   * BUMP_COUNTER_LUA's contract: 1 advanced and stored, 0 regressed, -1 non-numeric.
+   * REMOVE_CREDENTIAL_LUA's contract: -1 not in the set, 0 refused as the last
+   * one, 1 removed with its keys and the session epoch (the last key) bumped.
+   */
   async eval(_script: string, keys: string[], args: string[]): Promise<number> {
     const [key] = keys;
+    if (key === 'ks:wa:creds') {
+      const [, ...owned] = keys;
+      const set = this.sets.get(key);
+      if (!set?.has(args[0])) return -1;
+      if (args[1] !== '1' && set.size <= 1) return 0;
+      set.delete(args[0]);
+      const epoch = owned.length > 3 ? owned.pop() : undefined;
+      await this.del(...owned);
+      if (epoch) await this.incr(epoch);
+      return 1;
+    }
     if (!key.startsWith('ks:wa:ctr:') || !this.counterAdvances) {
       throw new Error(`fake redis: no script emulation for ${key}`);
     }
@@ -145,6 +169,9 @@ const regOptions = await import('@/app/api/auth/webauthn/register/options/route'
 const regVerify = await import('@/app/api/auth/webauthn/register/verify/route');
 const authOptions = await import('@/app/api/auth/webauthn/authenticate/options/route');
 const authVerify = await import('@/app/api/auth/webauthn/authenticate/verify/route');
+const credentials = await import('@/app/api/auth/webauthn/credentials/route');
+const logoutRoute = await import('@/app/api/auth/logout/route');
+const statusRoute = await import('@/app/api/auth/status/route');
 const store = await import('@/lib/webauthn/store');
 const { signSession } = await import('@/lib/auth/session');
 const { NextRequest } = await import('next/server');
@@ -341,6 +368,47 @@ async function login(a: Authenticator, counter: number): Promise<Response> {
   return loginVerify(assertion(a, challenge, counter), nonce);
 }
 
+/** A privileged read: the device list, as the enroll page fetches it. */
+function listDevices(session: string): Promise<Response> {
+  return credentials.GET(
+    new NextRequest(`${ORIGIN}/api/auth/webauthn/credentials`, {
+      headers: { cookie: `ks_session=${session}` },
+    })
+  );
+}
+
+function removeDevice(a: Authenticator, session: string): Promise<Response> {
+  return credentials.DELETE(
+    new NextRequest(`${ORIGIN}/api/auth/webauthn/credentials?id=${b64u(a.id)}`, {
+      method: 'DELETE',
+      headers: { origin: ORIGIN, cookie: `ks_session=${session}` },
+    })
+  );
+}
+
+function logout(caller: Caller): Promise<Response> {
+  return logoutRoute.POST(post('/api/auth/logout', {}, caller));
+}
+
+/** What the login and enroll pages read to decide whether a session is live. */
+async function sessionActive(session: string): Promise<boolean> {
+  const res = await statusRoute.GET(
+    new NextRequest(`${ORIGIN}/api/auth/status`, {
+      headers: { cookie: `ks_session=${session}` },
+    })
+  );
+  return ((await res.json()) as { sessionActive: boolean }).sessionActive;
+}
+
+/** Logs in and returns the session cookie it set. */
+async function sessionFrom(a: Authenticator, counter: number): Promise<string> {
+  const res = await login(a, counter);
+  assert.equal(res.status, 200, `login refused: ${res.status}`);
+  const session = setCookies(res).get('ks_session');
+  assert.ok(session, 'login set no session');
+  return session;
+}
+
 // --- (1) challenges are single-use ------------------------------------------------
 
 test('an authentication challenge completes one login and is refused the second time', async () => {
@@ -532,4 +600,67 @@ test('enrolling with only the token sets no session cookie at either step', asyn
       'verify did not clear the challenge'
     );
   }
+});
+
+// --- (7) revocation: logout and passkey removal end every session -------------------
+
+test('a session from a real login opens a privileged route', async () => {
+  const device = newAuthenticator(1);
+  await enroll(device);
+  const session = await sessionFrom(device, 2);
+
+  assert.equal((await listDevices(session)).status, 200);
+});
+
+test('a session minted before logout is refused after it; a fresh login works', async () => {
+  const device = newAuthenticator(1);
+  await enroll(device);
+  const session = await sessionFrom(device, 2);
+  assert.equal(await sessionActive(session), true);
+
+  const out = await logout({ session });
+  assert.equal(out.status, 200);
+  assert.equal(setCookies(out).get('ks_session'), '', 'logout did not clear the cookie');
+
+  // The same cookie, replayed from wherever it was copied to.
+  assert.equal(await sessionActive(session), false);
+  assert.equal((await listDevices(session)).status, 401);
+  assert.equal((await registerOptions({ session })).status, 401);
+
+  const fresh = await sessionFrom(device, 3);
+  assert.equal((await listDevices(fresh)).status, 200);
+});
+
+test('a session minted before a passkey removal is refused after it', async () => {
+  const kept = newAuthenticator(1);
+  const lost = newAuthenticator(1);
+  await enroll(kept);
+  await enroll(lost);
+  const session = await sessionFrom(kept, 2);
+
+  const removed = await removeDevice(lost, session);
+  assert.equal(removed.status, 200);
+  assert.equal(
+    setCookies(removed).get('ks_session'),
+    '',
+    'removal left the caller a dead cookie'
+  );
+
+  assert.equal((await listDevices(session)).status, 401);
+
+  const fresh = await sessionFrom(kept, 3);
+  assert.equal((await listDevices(fresh)).status, 200);
+});
+
+// Logout must not be a way for anyone who can send an Origin header to end the
+// owner's session: only a current session revokes.
+test('a logout without a current session revokes nothing', async () => {
+  const device = newAuthenticator(1);
+  await enroll(device);
+  const session = await sessionFrom(device, 2);
+
+  for (const caller of NO_CREDENTIAL.map(([, c]) => c)) {
+    assert.equal((await logout(caller)).status, 200);
+  }
+  assert.equal((await listDevices(session)).status, 200);
 });

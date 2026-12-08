@@ -297,6 +297,29 @@ describe(
         assert.deepEqual(new Set(await Promise.all(removals)), new Set(['last']));
         assert.equal(await store.countCredentials(), 1);
       });
+
+      test('a removal bumps the session epoch in the same script; a refusal does not', async () => {
+        // Removing a passkey revokes every session. Done inside the script, a
+        // removal can never land without its revocation.
+        await store.saveCredential(credential('a'));
+        assert.equal(await store.getSessionEpoch(), 0);
+        assert.equal(await store.removeCredential('z', false), 'missing');
+        assert.equal(await store.removeCredential('a', false), 'last');
+        assert.equal(await store.getSessionEpoch(), 0);
+
+        await store.saveCredential(credential('b'));
+        assert.equal(await store.removeCredential('a', false), 'removed');
+        assert.equal(await store.getSessionEpoch(), 1);
+        assert.equal(await store.removeCredential('b', true), 'removed');
+        assert.equal(await store.getSessionEpoch(), 2);
+      });
+    });
+
+    test('revokeSessions bumps the epoch getSessionEpoch reads, starting from 0', async () => {
+      assert.equal(await store.getSessionEpoch(), 0);
+      await store.revokeSessions();
+      await store.revokeSessions();
+      assert.equal(await store.getSessionEpoch(), 2);
     });
 
     describe('bumpCounter', () => {
