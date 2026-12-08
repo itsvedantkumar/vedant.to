@@ -79,10 +79,17 @@ on any problem and never throws, so a malformed cookie is declined instead of 50
 
 ## Design decisions
 
-**Stateless session cookie, not Redis-backed.** The admin UI is chatty, so a per-request
-Upstash round trip would be slow, and an Upstash outage would become a total lockout. The
-trade-off is that individual sessions cannot be revoked. The revocation primitive is rotating
-`KEYSTATIC_SESSION_SECRET`, which kills every outstanding session at once. TTL is 12 hours.
+**Stateless session cookie, revoked by epoch.** The cookie is signed, not stored, and lives 12
+hours. Each one carries the session epoch it was minted under (`ks:session:epoch` in Redis,
+absent = 0; cookies from before epochs count as 0). Logout and a successful passkey removal
+bump the epoch (the removal inside its Lua script), which revokes every session at once, a
+copied cookie included. `requireAdmin`, and so `/api/keystatic` and every passkey route, refuses
+a cookie from any other epoch; in production an unreadable epoch (no Redis, error, 2 s timeout)
+answers 503, while local dev without Upstash skips the check. Logout revokes only for a current
+session, so nobody without the session can log the owner out. `proxy.ts` stays Redis-free: a
+revoked cookie can load the Keystatic page shell, but every `/api/keystatic` call, the GitHub
+token refresh included, is refused. Not covered: the GitHub access token Keystatic keeps in a
+browser cookie talks to GitHub directly and lives until GitHub expires it.
 
 **`SameSite=Lax`, not `Strict`.** Keystatic's GitHub OAuth callback arrives as a top-level
 cross-site GET. `Strict` would drop the cookie and 401 the handoff.
@@ -144,14 +151,14 @@ replayed even under concurrent requests.
 
 ## Environment variables
 
-| Var                        | Required | Notes                                                                                           |
-| -------------------------- | -------- | ----------------------------------------------------------------------------------------------- |
-| `KEYSTATIC_SESSION_SECRET` | yes      | `openssl rand -hex 32`. Missing means 503 on all `/keystatic`. Rotating it kills every session. |
-| `KEYSTATIC_ENROLL_TOKEN`   | no       | `openssl rand -hex 32`. Set only for first enrollment or recovery, then remove it.              |
-| `KEYSTATIC_RP_ID`          | no       | Overrides the pinned `vedant.to`.                                                               |
-| `KEYSTATIC_ALERT_EMAIL`    | no       | Where credential alerts go. Falls back to `WHISPER_TO_EMAIL`. Needs `RESEND_API_KEY`.           |
-| `UPSTASH_REDIS_REST_URL`   | yes      | Credentials, challenges and the token limiter. WebAuthn routes 503 without it.                  |
-| `UPSTASH_REDIS_REST_TOKEN` | yes      | As above.                                                                                       |
+| Var                        | Required | Notes                                                                                             |
+| -------------------------- | -------- | ------------------------------------------------------------------------------------------------- |
+| `KEYSTATIC_SESSION_SECRET` | yes      | `openssl rand -hex 32`. Missing means 503 on all `/keystatic`. Rotating it kills every session.   |
+| `KEYSTATIC_ENROLL_TOKEN`   | no       | `openssl rand -hex 32`. Set only for first enrollment or recovery, then remove it.                |
+| `KEYSTATIC_RP_ID`          | no       | Overrides the pinned `vedant.to`.                                                                 |
+| `KEYSTATIC_ALERT_EMAIL`    | no       | Where credential alerts go. Falls back to `WHISPER_TO_EMAIL`. Needs `RESEND_API_KEY`.             |
+| `UPSTASH_REDIS_REST_URL`   | yes      | Credentials, challenges, the session epoch and the token limiter. WebAuthn routes 503 without it. |
+| `UPSTASH_REDIS_REST_TOKEN` | yes      | As above.                                                                                         |
 
 ## Enrolling a device
 
@@ -168,7 +175,8 @@ With a passkey: unlock at `/auth/keystatic`, go to `/auth/keystatic/enroll`, add
 4. Remove `KEYSTATIC_ENROLL_TOKEN` from Vercel.
 5. Redeploy again. Until this deploy is live, the token still works.
 
-If you suspect a session cookie leaked, rotate `KEYSTATIC_SESSION_SECRET` and redeploy.
+Logging out revokes every session. If a leaked cookie must die without logging in, rotate
+`KEYSTATIC_SESSION_SECRET` and redeploy.
 
 ## Known limitations
 

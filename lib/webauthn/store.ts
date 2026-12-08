@@ -33,6 +33,12 @@ const ctrKey = (id: string) => `ks:wa:ctr:${id}`;
  * plain SET is already race-free for that.
  */
 const suspKey = (id: string) => `ks:wa:susp:${id}`;
+/**
+ * The session epoch: an integer, absent meaning 0. Every session cookie
+ * carries the epoch it was minted under, and only one minted under the current
+ * epoch is honoured (lib/auth/guard.ts). Bumping it revokes every session.
+ */
+const SESSION_EPOCH = 'ks:session:epoch';
 
 export type StoredCredential = {
   /** base64url credential id */
@@ -224,6 +230,10 @@ export async function bumpCounter(
  * this script atomically, so no reader ever sees the set without the id unless
  * the removal really happened.
  *
+ * A removal also bumps the session epoch in the same script, revoking every
+ * session, including any minted with the removed passkey. Done separately, a
+ * failure between the two would leave a removed device's session alive.
+ *
  * Returns 1 removed, 0 refused as the last credential, -1 not in the set.
  */
 const REMOVE_CREDENTIAL_LUA = `
@@ -231,6 +241,7 @@ if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 0 then return -1 end
 if ARGV[2] ~= '1' and redis.call('SCARD', KEYS[1]) <= 1 then return 0 end
 redis.call('SREM', KEYS[1], ARGV[1])
 redis.call('DEL', KEYS[2], KEYS[3], KEYS[4])
+redis.call('INCR', KEYS[5])
 return 1
 `;
 
@@ -240,12 +251,27 @@ export async function removeCredential(
 ): Promise<'removed' | 'last' | 'missing'> {
   const result = await db().eval(
     REMOVE_CREDENTIAL_LUA,
-    [CREDS_SET, credKey(id), ctrKey(id), suspKey(id)],
+    [CREDS_SET, credKey(id), ctrKey(id), suspKey(id), SESSION_EPOCH],
     [id, allowLast ? '1' : '0']
   );
   if (result === 1) return 'removed';
   if (result === 0) return 'last';
   return 'missing';
+}
+
+/** The current session epoch. Throws on anything but a non-negative integer. */
+export async function getSessionEpoch(): Promise<number> {
+  const raw = await db().get<number | string>(SESSION_EPOCH);
+  const epoch = raw === null ? 0 : Number(raw);
+  if (!Number.isSafeInteger(epoch) || epoch < 0) {
+    throw new Error('session epoch is not a non-negative integer');
+  }
+  return epoch;
+}
+
+/** Revokes every outstanding session. */
+export async function revokeSessions(): Promise<void> {
+  await db().incr(SESSION_EPOCH);
 }
 
 export async function putChallenge(

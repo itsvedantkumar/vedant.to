@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { SESSION_COOKIE, verifySession } from '@/lib/auth/session';
-import { jsonError, sessionSecret } from '@/lib/auth/guard';
+import { jsonError, sessionSecret, sessionStanding } from '@/lib/auth/guard';
 import { isPasskeysAvailable } from '@/lib/webauthn/config';
 import { countCredentials } from '@/lib/webauthn/store';
 import { limitByIP, makeRatelimit } from '@/lib/ratelimit';
@@ -27,7 +27,11 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   }
 
   const secret = sessionSecret();
-  const session = await verifySession(req.cookies.get(SESSION_COOKIE)?.value, secret);
+  const verified = await verifySession(req.cookies.get(SESSION_COOKIE)?.value, secret);
+  // A revoked session, or one whose standing cannot be read, is reported as no
+  // session, so the pages offer the login instead of calls that will 401.
+  const session =
+    verified && (await sessionStanding(verified)) === 'current' ? verified : null;
 
   const passkeysAvailable = isPasskeysAvailable();
   let enrolledCount: number | null = 0;

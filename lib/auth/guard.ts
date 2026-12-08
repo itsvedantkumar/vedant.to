@@ -10,6 +10,7 @@ import { getTrustedIP } from '@/lib/request';
 import { limitStrict, makeRatelimit } from '@/lib/ratelimit';
 import { authEnv, isProduction, runtimeEnv } from '@/lib/env';
 import { SITE_ORIGIN_RE, SITE_URL, escapeRegExp } from '@/lib/constants';
+import { getSessionEpoch } from '@/lib/webauthn/store';
 
 type HeaderBag = { headers: { get(name: string): string | null } };
 type CookieBag = {
@@ -67,6 +68,39 @@ async function limitTokenAttempt(req: HeaderBag): Promise<boolean> {
   }
 }
 
+// A Redis read that never answers must not hold a privileged request open until
+// the platform kills it: past this, the epoch counts as unreadable.
+const EPOCH_TIMEOUT_MS = 2000;
+
+export type SessionStanding = 'current' | 'revoked' | 'unavailable';
+
+/**
+ * Whether a verified session was minted under the current session epoch
+ * (lib/webauthn/store.ts). A cookie without an epoch counts as epoch 0, so the
+ * sessions minted before epochs existed live until the first revocation.
+ *
+ * In production an unreadable epoch (no Redis, an Upstash error, a timeout) is
+ * 'unavailable', which every caller treats as a refusal: a stolen cookie must
+ * not outlive its revocation just because Redis is down. Outside production it
+ * is 'current', so local development keeps working without Upstash, as the
+ * token limiter does.
+ */
+export async function sessionStanding(session: SessionPayload): Promise<SessionStanding> {
+  const timeout = Promise.withResolvers<never>();
+  const timer = setTimeout(
+    () => timeout.reject(new Error('session epoch read timed out')),
+    EPOCH_TIMEOUT_MS
+  );
+  try {
+    const epoch = await Promise.race([getSessionEpoch(), timeout.promise]);
+    return (session.ep ?? 0) === epoch ? 'current' : 'revoked';
+  } catch {
+    return isProduction() ? 'unavailable' : 'current';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function jsonError(status: number, error: string): NextResponse {
   return NextResponse.json({ error }, { status });
 }
@@ -118,8 +152,9 @@ export function checkContentType(req: HeaderBag): boolean {
  * Accepts exactly one credential per request. A sent `x-enroll-token` header
  * is checked INSTEAD of the session cookie, so recovery works from a browser
  * that still holds a session, and a wrong token never falls back to the cookie.
- * The token is metered before it is compared; a cookie never is. Denies by
- * default — including when KEYSTATIC_SESSION_SECRET is missing.
+ * The token is metered before it is compared; a cookie never is, but it must
+ * carry the current session epoch. Denies by default — including when
+ * KEYSTATIC_SESSION_SECRET is missing.
  */
 export async function requireAdmin(req: HeaderBag & CookieBag): Promise<AdminAuth> {
   const secret = sessionSecret();
@@ -130,7 +165,12 @@ export async function requireAdmin(req: HeaderBag & CookieBag): Promise<AdminAut
   const headerToken = req.headers.get('x-enroll-token');
   if (headerToken === null) {
     const session = await verifySession(req.cookies.get(SESSION_COOKIE)?.value, secret);
-    if (session) return { ok: true, via: 'session', session };
+    if (!session) return { ok: false, status: 401, error: 'unauthorized' };
+    const standing = await sessionStanding(session);
+    if (standing === 'current') return { ok: true, via: 'session', session };
+    if (standing === 'unavailable') {
+      return { ok: false, status: 503, error: 'session check unavailable' };
+    }
     return { ok: false, status: 401, error: 'unauthorized' };
   }
 

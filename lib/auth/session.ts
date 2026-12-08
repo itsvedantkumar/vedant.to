@@ -11,8 +11,12 @@
  *
  * Format:  <b64url(payload JSON)>.<b64url(HMAC-SHA256 of part 0)>
  *
- * Sessions are signed, not stored. Revocation = rotate KEYSTATIC_SESSION_SECRET,
- * which invalidates every outstanding session on the next request.
+ * Sessions are signed, not stored. Each one carries the session epoch it was
+ * minted under (`ep`); the privileged routes compare it with the current epoch
+ * in Redis (requireAdmin in lib/auth/guard.ts), and logout or a passkey removal
+ * bumps that epoch, which revokes every outstanding session. This module only
+ * carries the claim; it never reads Redis. Rotating KEYSTATIC_SESSION_SECRET
+ * still invalidates every session too, including for proxy.ts's page gate.
  */
 
 export const SESSION_COOKIE = 'ks_session';
@@ -30,6 +34,11 @@ export type SessionPayload = {
   m: 'passkey';
   /** First 16 chars of the credential id that minted this session. */
   cid?: string;
+  /**
+   * Session epoch at mint time. Absent on cookies minted before epochs existed;
+   * those count as epoch 0, so they live until the first revocation.
+   */
+  ep?: number;
   iat: number;
   exp: number;
   jti: string;
@@ -60,7 +69,7 @@ async function hmacKey(secret: string, usage: KeyUsage[]): Promise<CryptoKey> {
 }
 
 export async function signSession(
-  claims: Pick<SessionPayload, 'm'> & Partial<Pick<SessionPayload, 'cid'>>,
+  claims: Pick<SessionPayload, 'm'> & Partial<Pick<SessionPayload, 'cid' | 'ep'>>,
   secret: string,
   ttlSec: number = SESSION_TTL_SEC
 ): Promise<string> {
@@ -72,6 +81,7 @@ export async function signSession(
     sub: 'admin',
     m: claims.m,
     ...(claims.cid ? { cid: claims.cid.slice(0, 16) } : {}),
+    ...(claims.ep !== undefined ? { ep: claims.ep } : {}),
     iat: now,
     exp: now + ttlSec,
     jti: bytesToB64Url(jtiBytes),
@@ -80,6 +90,10 @@ export async function signSession(
   const key = await hmacKey(secret, ['sign']);
   const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(body));
   return `${body}.${bytesToB64Url(new Uint8Array(sig))}`;
+}
+
+function isEpoch(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
 /**
@@ -120,6 +134,7 @@ export async function verifySession(
     if (payload.m !== 'passkey') return null;
     if (typeof payload.exp !== 'number') return null;
     if (payload.exp <= Math.floor(Date.now() / 1000)) return null;
+    if ('ep' in payload && !isEpoch(payload.ep)) return null;
 
     return payload;
   } catch {
