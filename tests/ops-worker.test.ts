@@ -385,11 +385,22 @@ const SECRET = 'webhook-test-secret';
 const SHA = '0123456789abcdef0123456789abcdef01234567';
 const MAX_BODY = 262144;
 
+// GitHub numbers deployment statuses in increasing order; each event gets a
+// newer id unless a test replays one on purpose.
+let nextStatusId = 100;
+
 function deployEvent(
-  over: { state?: string; environment?: string; repo?: string; sha?: string } = {}
+  over: {
+    state?: string;
+    environment?: string;
+    repo?: string;
+    sha?: string;
+    id?: number;
+  } = {}
 ): string {
   return JSON.stringify({
     deployment_status: {
+      id: over.id ?? ++nextStatusId,
       state: over.state ?? 'failure',
       log_url: 'https://vercel.test/log/1',
       target_url: 'https://vercel.test/target/1',
@@ -428,10 +439,17 @@ async function hook(
   return worker.fetch(req, e);
 }
 
-function storedState(): { failing: boolean; last: string[] } | null {
+function storedState(): {
+  failing: boolean;
+  since: string | null;
+  last: string[];
+  deployStatusId?: number | null;
+} | null {
   const obj = backups.objects.get('health/state.json');
   return obj ? JSON.parse(String(obj.body)) : null;
 }
+
+const DEPLOY_FAILED = 'deploy: latest Production deployment failure (0123456)';
 
 test('the webhook answers 503 and sends nothing when no secret is configured', async () => {
   const res = await hook(hookRequest(deployEvent()), env());
@@ -443,7 +461,19 @@ test('an unsigned webhook is refused', async () => {
   const req = hookRequest(deployEvent());
   req.headers.delete('x-hub-signature-256');
   assert.equal((await hook(req)).status, 401);
+  // JSON is parsed only after the signature is checked.
+  const junk = hookRequest('{not json');
+  junk.headers.delete('x-hub-signature-256');
+  assert.equal((await hook(junk)).status, 401);
   assert.equal(net.mails.length, 0);
+});
+
+test('an unsigned request is refused before its body is read', async () => {
+  const big = new Uint8Array(MAX_BODY + 1).fill(0x20);
+  const req = hookRequest(big, { headers: { 'content-length': '100' } });
+  req.headers.delete('x-hub-signature-256');
+  assert.equal((await hook(req)).status, 401);
+  assert.equal(req.bodyUsed, false);
 });
 
 test('a webhook signed with another secret is refused', async () => {
@@ -488,6 +518,9 @@ test('ping answers 200, other events 202, a bad payload 400', async () => {
   assert.equal((await hook(hookRequest('{"zen":"hi"}', { event: 'ping' }))).status, 200);
   assert.equal((await hook(hookRequest(deployEvent(), { event: 'push' }))).status, 202);
   assert.equal((await hook(hookRequest('{not json'))).status, 400);
+  const noId = JSON.parse(deployEvent());
+  delete noId.deployment_status.id;
+  assert.equal((await hook(hookRequest(JSON.stringify(noId)))).status, 400);
   assert.equal(net.mails.length, 0);
 });
 
@@ -499,7 +532,7 @@ test('any other route still answers 404', async () => {
 });
 
 test('a signed Production failure mails once, a repeat sends nothing', async () => {
-  const res = await hook(hookRequest(deployEvent()));
+  const res = await hook(hookRequest(deployEvent({ id: 7 })));
   assert.equal(res.status, 200);
   assert.equal(net.mails.length, 1);
   assert.equal(net.mails[0].subject, '[site.test] your latest change did not go live');
@@ -514,7 +547,8 @@ test('a signed Production failure mails once, a repeat sends nothing', async () 
   assert.deepEqual(storedState(), {
     failing: true,
     since: '2026-12-07T03:17:00.000Z',
-    last: ['deploy: latest Production deployment failure (0123456)'],
+    last: [DEPLOY_FAILED],
+    deployStatusId: 7,
   });
 
   const again = await hook(hookRequest(deployEvent()));
@@ -529,7 +563,8 @@ test('a signed Production success after a failure sends one recovery mail', asyn
   assert.equal(res.status, 200);
   assert.equal(net.mails.length, 2);
   assert.match(net.mails[1].subject, /recovered/);
-  assert.deepEqual(storedState(), { failing: false, since: null, last: [] });
+  assert.deepEqual(storedState()?.last, []);
+  assert.equal(storedState()?.failing, false);
 
   await hook(hookRequest(deployEvent({ state: 'success' })));
   assert.equal(net.mails.length, 2);
@@ -542,9 +577,117 @@ test('a deploy recovery leaves a failing route failing', async () => {
     last: ['/: HTTP 503', 'deploy: latest Production deployment failure (abcdef1)'],
   });
   backups.seed('health/state.json', stored);
-  const res = await hook(hookRequest(deployEvent({ state: 'success' })));
+  const res = await hook(hookRequest(deployEvent({ state: 'success', id: 9 })));
   assert.equal(res.status, 200);
   assert.equal(net.mails.length, 0);
+  assert.deepEqual(storedState(), {
+    failing: true,
+    since: '2026-12-06T21:20:00.000Z',
+    last: ['/: HTTP 503'],
+    deployStatusId: 9,
+  });
+});
+
+test('a deploy that fails while a route is failing is kept when the routes recover', async () => {
+  net.siteStatus = 503;
+  await run(HEALTH_CRON);
+  assert.equal(net.mails.length, 1);
+  const routeLines = storedState()!.last;
+
+  await hook(hookRequest(deployEvent()));
+  assert.equal(net.mails.length, 2, 'a newly failed deploy mails even while routes fail');
+  assert.match(net.mails[1].subject, /health check failing/);
+  assert.match(net.mails[1].text, /deploy: latest Production deployment failure/);
+  assert.deepEqual(storedState()!.last, [...routeLines, DEPLOY_FAILED]);
+  assert.equal(storedState()!.since, '2026-12-07T03:17:00.000Z');
+
+  // Routes are fine again but GitHub rate-limits the poll: still failing.
+  net.siteStatus = 200;
+  net.deploymentsStatus = 403;
+  await run(HEALTH_CRON);
+  assert.equal(net.mails.length, 2);
+  assert.equal(storedState()!.failing, true);
+  assert.deepEqual(storedState()!.last, [DEPLOY_FAILED]);
+});
+
+test("a route that fails during a failed deploy is not cleared by the deploy's success", async () => {
+  await hook(hookRequest(deployEvent()));
+  assert.equal(net.mails.length, 1);
+
+  net.siteStatus = 503;
+  net.deploymentsStatus = 403;
+  await run(HEALTH_CRON);
+  assert.equal(net.mails.length, 1);
+
+  await hook(hookRequest(deployEvent({ state: 'success' })));
+  assert.equal(net.mails.length, 1, 'no recovery while the site is down');
+  assert.equal(storedState()!.failing, true);
+  assert.ok(storedState()!.last.length > 0);
+  assert.ok(storedState()!.last.every((line) => !line.startsWith('deploy: ')));
+});
+
+test('each newly failed deploy mails once', async () => {
+  await hook(hookRequest(deployEvent({ sha: SHA })));
+  assert.equal(net.mails.length, 1);
+  const other = 'fedcba9876543210fedcba9876543210fedcba98';
+  assert.equal((await hook(hookRequest(deployEvent({ sha: other })))).status, 200);
+  assert.equal(net.mails.length, 2);
+  assert.match(net.mails[1].subject, /did not go live/);
+  assert.match(net.mails[1].text, new RegExp(`/commit/${other}$`, 'm'));
+  assert.equal(storedState()!.since, '2026-12-07T03:17:00.000Z');
+  assert.deepEqual(storedState()!.last, [
+    'deploy: latest Production deployment failure (fedcba9)',
+  ]);
+
+  await hook(hookRequest(deployEvent({ sha: other })));
+  assert.equal(net.mails.length, 2);
+});
+
+test('an old success replayed after a newer failure changes nothing', async () => {
+  const oldSuccess = deployEvent({ state: 'success', id: 5 });
+  assert.equal((await hook(hookRequest(oldSuccess))).status, 200);
+  await hook(hookRequest(deployEvent({ id: 6 })));
+  assert.equal(net.mails.length, 1);
+
+  const replay = await hook(hookRequest(oldSuccess));
+  assert.equal(replay.status, 202);
+  assert.equal(net.mails.length, 1);
+  assert.equal(storedState()!.failing, true);
+  assert.equal(storedState()!.deployStatusId, 6);
+});
+
+test('alternating replays of two old deliveries send no mail', async () => {
+  const failure = deployEvent({ id: 10 });
+  const success = deployEvent({ state: 'success', id: 11 });
+  await hook(hookRequest(failure));
+  await hook(hookRequest(success));
+  assert.equal(net.mails.length, 2);
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await hook(hookRequest(failure))).status, 202);
+    assert.equal((await hook(hookRequest(success))).status, 202);
+  }
+  assert.equal(net.mails.length, 2);
+  assert.equal(storedState()!.failing, false);
+});
+
+test('a health run keeps the newest applied delivery id', async () => {
+  backups.seed(
+    'health/state.json',
+    JSON.stringify({
+      failing: true,
+      since: '2026-12-06T21:20:00.000Z',
+      last: [DEPLOY_FAILED],
+      deployStatusId: 10,
+    })
+  );
+  await run(HEALTH_CRON);
+  assert.equal(net.mails.length, 1);
+  assert.match(net.mails[0].subject, /recovered/);
+  assert.equal(storedState()!.deployStatusId, 10);
+
+  const replay = await hook(hookRequest(deployEvent({ id: 10 })));
+  assert.equal(replay.status, 202);
+  assert.equal(net.mails.length, 1);
 });
 
 test('Preview failures and pending states send nothing', async () => {
@@ -558,14 +701,15 @@ test('Preview failures and pending states send nothing', async () => {
 
 test('an undelivered webhook alert answers 500 and keeps the stored state', async () => {
   net.resendStatus = 500;
-  const res = await hook(hookRequest(deployEvent()));
+  const body = deployEvent({ id: 20 });
+  const res = await hook(hookRequest(body));
   assert.equal(res.status, 500);
   assert.equal(net.mails.length, 1);
   assert.ok(!backups.puts.includes('health/state.json'));
 
-  // GitHub's redelivery then succeeds.
+  // A redelivery of the same delivery then succeeds.
   net.resendStatus = 200;
-  assert.equal((await hook(hookRequest(deployEvent()))).status, 200);
+  assert.equal((await hook(hookRequest(body))).status, 200);
   assert.equal(net.mails.length, 2);
   assert.equal(storedState()?.failing, true);
 });

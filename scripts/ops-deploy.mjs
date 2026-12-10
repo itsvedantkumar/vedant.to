@@ -40,6 +40,8 @@ const config = {
   // workers.dev gives one with no zone or route to manage; the Worker verifies
   // each delivery's signature and answers 404 to everything else.
   workers_dev: true,
+  // Version and preview URLs would expose other uploaded versions, with the same secrets.
+  preview_urls: false,
   observability: { enabled: true },
   triggers: { crons: ['17 3 * * *', '20 */6 * * *'] },
   r2_buckets: [
