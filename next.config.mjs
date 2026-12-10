@@ -1,5 +1,6 @@
 import { readdirSync } from 'node:fs';
 
+import { contentRedirects } from './lib/legacy-redirects.mjs';
 import { escapeRegExp } from './scripts/regex.mjs';
 import { assetsHost, site, siteHost } from './site.config.mjs';
 
@@ -33,58 +34,10 @@ const PUBLIC_CSP = [
 const PERMISSIONS_POLICY =
   'camera=(), microphone=(), geolocation=(), interest-cohort=(), browsing-topics=(), payment=(), usb=()';
 
-// Framer slug -> the slug its post was migrated under.
-const LEGACY_RENAMES = {
-  'indian-food-chai-soft-power': 'indian-food-chai-and-soft-power',
-  'religion-socially-accepted-cult-with-prolonged-brainwashing-imposition':
-    'religion-socially-accepted-cult-with-prolonged-brainwashing-and-imposition',
-};
-
 const slugsIn = (dir, ext) =>
   readdirSync(new URL(dir, import.meta.url))
     .filter((f) => f.endsWith(ext))
     .map((f) => f.slice(0, -ext.length));
-
-// path-to-regexp syntax, which a `source` must carry as literal text.
-const literal = (path) => path.replace(/[()*+?:{}\\]/g, '\\$&');
-// encodeURIComponent keeps ( ), which a destination would compile as a group.
-const encodeSegment = (s) =>
-  encodeURIComponent(s).replace(
-    /[!'()*]/g,
-    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
-  );
-
-// Old Framer blog URLs. A post migrated under its old slug serves itself; a
-// renamed one 308s to its new slug; every other one 307s to the archive, so
-// the next build that finds it migrated drops the redirect.
-function legacyRedirects() {
-  const live = new Set(slugsIn('./content/posts/', '.mdoc'));
-  const archived = slugsIn('./legacy/site/blog/', '.html').filter(
-    (s) => !live.has(s) && !(s in LEGACY_RENAMES)
-  );
-  return [
-    ...Object.entries(LEGACY_RENAMES).map(([from, to]) => ({
-      source: `/blog/${from}`,
-      destination: `/blog/${to}`,
-      permanent: true,
-    })),
-    // Browsers send a non-ASCII slug percent-encoded; the decoded form covers
-    // a router that matches after decoding. ASCII slugs have one form.
-    ...archived.flatMap((s) =>
-      [...new Set([encodeURIComponent(s), s])].map((form) => ({
-        source: `/blog/${literal(form)}`,
-        destination: `${site.legacyUrl}/blog/${encodeSegment(s)}`,
-        permanent: false,
-      }))
-    ),
-    { source: '/poetry', destination: `${site.legacyUrl}/poetry`, permanent: false },
-    {
-      source: '/poetry/:slug',
-      destination: `${site.legacyUrl}/poetry/:slug`,
-      permanent: false,
-    },
-  ];
-}
 
 /** @type {import('next').NextConfig} */
 export default {
@@ -122,12 +75,12 @@ export default {
         destination: 'https://calendar.app.google/nB6tr8kyTD2mwkCa8',
         permanent: false,
       },
-      {
-        source: '/daily/7th-august-2026',
-        destination: '/daily/7-august-2026',
-        permanent: true,
-      },
-      ...legacyRedirects(),
+      ...contentRedirects({
+        posts: new Set(slugsIn('./content/posts/', '.mdoc')),
+        daily: new Set(slugsIn('./content/daily/', '.mdoc')),
+        legacyPosts: slugsIn('./legacy/site/blog/', '.html'),
+        legacyUrl: site.legacyUrl,
+      }),
     ];
   },
   // PostHog reverse proxy. instrumentation-client.ts sends to /ingest, which

@@ -2,12 +2,14 @@
 // matches them: every URL of the archived Framer blog either still reaches its
 // post or lands on the archive, no redirect hides a live page, and production
 // answers on one host only. Run against the real content/ and legacy/ trees,
-// so migrating a post or adding one keeps being checked.
+// so migrating a post or adding one keeps being checked, and against fixture
+// slug lists for content the CMS could create, rename or delete.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { readdirSync } from 'node:fs';
 import nextConfig from '../next.config.mjs';
+import { contentRedirects, LEGACY_RENAMES } from '../lib/legacy-redirects.mjs';
 import { LEGACY_URL, SITE_HOST, SITE_URL } from '@/lib/constants';
 
 const require = createRequire(import.meta.url);
@@ -35,7 +37,7 @@ const slugs = (dir: string, ext: string) =>
 const legacySlugs = slugs('legacy/site/blog', '.html');
 const postSlugs = new Set(slugs('content/posts', '.mdoc'));
 
-async function loadRedirects(vercelEnv?: string): Promise<Route[]> {
+async function loadRedirects(vercelEnv?: string, config = nextConfig): Promise<Route[]> {
   if (vercelEnv) process.env.VERCEL_ENV = vercelEnv;
   else delete process.env.VERCEL_ENV;
   const exit = process.exit;
@@ -44,7 +46,7 @@ async function loadRedirects(vercelEnv?: string): Promise<Route[]> {
     throw new Error('next.config.mjs redirects failed Next route validation');
   }) as typeof process.exit;
   try {
-    const { redirects } = await loadCustomRoutes({ ...nextConfig });
+    const { redirects } = await loadCustomRoutes({ ...config });
     return redirects.map((r: object) => buildCustomRoute('redirect', r, '', false));
   } finally {
     process.exit = exit;
@@ -77,12 +79,18 @@ function resolve(routes: Route[], pathname: string, host = SITE_HOST) {
 const wirePath = (prefix: string, slug: string) =>
   new URL(`${prefix}/${slug}`, SITE_URL).pathname;
 
-test('a renamed legacy post 308s to the slug it was migrated under', async () => {
+test('a rename whose target is live and source is not 308s to the target', async () => {
   const routes = await loadRedirects();
-  assert.deepEqual(resolve(routes, '/blog/indian-food-chai-soft-power'), {
-    status: 308,
-    location: '/blog/indian-food-chai-and-soft-power',
-  });
+  const live = { blog: postSlugs, daily: new Set(slugs('content/daily', '.mdoc')) };
+  for (const section of ['blog', 'daily'] as const) {
+    for (const [from, to] of Object.entries(LEGACY_RENAMES[section])) {
+      if (!live[section].has(to) || live[section].has(from)) continue;
+      assert.deepEqual(resolve(routes, `/${section}/${from}`), {
+        status: 308,
+        location: `/${section}/${to}`,
+      });
+    }
+  }
 });
 
 test('every legacy post without a live post redirects; renames point at a live post', async () => {
@@ -158,4 +166,59 @@ test('preview and local builds serve every host', async () => {
     const routes = await loadRedirects(env);
     assert.equal(resolve(routes, '/blog/x', 'site-abc123.vercel.app'), null, String(env));
   }
+});
+
+// ── content the CMS can change ─────────────────────────────────────────────
+
+type Slugs = { posts?: string[]; daily?: string[]; legacyPosts?: string[] };
+
+/** The redirects Next builds from contentRedirects over fixture slug lists. */
+function loadFixture({ posts = [], daily = [], legacyPosts = [] }: Slugs) {
+  const list = contentRedirects({
+    posts: new Set(posts),
+    daily: new Set(daily),
+    legacyPosts,
+    legacyUrl: LEGACY_URL,
+  });
+  return loadRedirects(undefined, { ...nextConfig, redirects: async () => list });
+}
+
+const [[renamedFrom, renamedTo]] = Object.entries(LEGACY_RENAMES.blog);
+const [[dailyFrom, dailyTo]] = Object.entries(LEGACY_RENAMES.daily);
+
+test('a renamed post 308s to its new slug while the new slug is live', async () => {
+  const routes = await loadFixture({ posts: [renamedTo], legacyPosts: [renamedFrom] });
+  assert.deepEqual(resolve(routes, `/blog/${renamedFrom}`), {
+    status: 308,
+    location: `/blog/${renamedTo}`,
+  });
+});
+
+test('a rename whose target is not live answers 307 to the archive', async () => {
+  const routes = await loadFixture({ legacyPosts: [renamedFrom] });
+  assert.deepEqual(resolve(routes, `/blog/${renamedFrom}`), {
+    status: 307,
+    location: `${LEGACY_URL}/blog/${renamedFrom}`,
+  });
+  assert.equal(resolve(routes, `/blog/${renamedTo}`), null);
+});
+
+test('a live post whose slug is a rename source has no redirect', async () => {
+  const routes = await loadFixture({
+    posts: [renamedFrom, renamedTo],
+    legacyPosts: [renamedFrom],
+  });
+  assert.equal(resolve(routes, `/blog/${renamedFrom}`), null);
+  assert.equal(resolve(routes, `/blog/${renamedTo}`), null);
+});
+
+test('the daily rename exists only while its target is live and its source is not', async () => {
+  const targetLive = await loadFixture({ daily: [dailyTo] });
+  assert.deepEqual(resolve(targetLive, `/daily/${dailyFrom}`), {
+    status: 308,
+    location: `/daily/${dailyTo}`,
+  });
+  const bothLive = await loadFixture({ daily: [dailyFrom, dailyTo] });
+  assert.equal(resolve(bothLive, `/daily/${dailyFrom}`), null);
+  assert.equal(resolve(await loadFixture({}), `/daily/${dailyFrom}`), null);
 });
