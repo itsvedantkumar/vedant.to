@@ -75,7 +75,9 @@ Where they run:
 - **Vercel build** (`vercel.json`):
   `npm run verify && npm run images:sync && npm run build && npm run e2e`. A failing step
   stops the deploy and the previous deployment keeps serving. This build is the `Vercel`
-  status check every pull request runs.
+  status check every pull request runs. Since 2026-12-10 branch protection makes it a
+  required check on `main`; `enforce_admins` is off, so admins and the CMS's direct commits
+  to `main` are not held by it.
 
 `npm run e2e` (`tests/e2e/site.test.ts`) starts `next start` on `127.0.0.1` and drives
 headless Chromium through the home page, a blog post with its images and the `/keystatic`
