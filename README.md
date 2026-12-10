@@ -66,12 +66,14 @@ Where they run:
   `git push --no-verify`.
 - **Vercel build** (`vercel.json`):
   `npm run verify && npm run images:sync && npm run build && npm run e2e`. A failing step
-  stops the deploy and the previous deployment keeps serving. On a pull request this build
-  is the `Vercel` status check, which `main` requires before a merge.
+  stops the deploy and the previous deployment keeps serving. This build is the `Vercel`
+  status check every pull request runs.
 
 `npm run e2e` (`tests/e2e/site.test.ts`) starts `next start` on `127.0.0.1` and drives
 headless Chromium through the home page, a blog post with its images and the `/keystatic`
-login gate. It fails on any page error, console error or image that does not load.
+login gate. It fails on any page error, console error or image of the oldest post with
+asset-host images that does not load; the newest post is checked without its images,
+since a pull request may add one the preview build does not upload.
 Analytics and third-party hosts are answered with an empty response, so it sends nothing
 out. Locally it uses Google Chrome; the Vercel build uses `@sparticuz/chromium`.
 Production builds skip it, so a CMS save is never held back by a browser hiccup; every
