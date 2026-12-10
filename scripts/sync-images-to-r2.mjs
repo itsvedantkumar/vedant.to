@@ -17,8 +17,12 @@
  *   public/images/posts/slug/file.png → i/slug/file.webp
  *   public/images/daily/slug/file.gif → i/slug/file.gif
  *
- * Skips unchanged files: an object whose contenthash metadata or ETag equals
- * the md5 of what would be uploaded is left alone.
+ * Skips unchanged files without R2 credentials first: an object the public
+ * asset host serves with an ETag equal to the md5 of what would be uploaded
+ * is left alone, so a save that adds no image never needs the R2 key (a dead
+ * key cannot block it). Only the rest go to R2, where an object whose
+ * contenthash metadata or ETag matches is skipped too. Credentials are
+ * required only when something needs uploading.
  * Sets immutable cache headers — Cloudflare serves from edge.
  *
  * Usage:
@@ -35,7 +39,13 @@ import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { S3Client, PutObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
 import sharp from 'sharp';
-import { IMAGE_DIRS, imageKey, imageProblem, isConverted } from '../lib/asset-path.mjs';
+import {
+  IMAGE_DIRS,
+  imageKey,
+  imageProblem,
+  isConverted,
+  keyUrl,
+} from '../lib/asset-path.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -44,6 +54,9 @@ const CONTENT_TYPES = {
   '.webp': 'image/webp',
   '.gif': 'image/gif',
 };
+
+/** How long the public check of one image may take before R2 decides. */
+const PUBLIC_HEAD_TIMEOUT_MS = 10_000;
 
 /** Files under `dir`, skipping names that start with "." (.DS_Store and the like). */
 function walk(dir) {
@@ -80,21 +93,46 @@ function loadEnvLocal(root, env) {
 }
 
 /**
- * Returns the process exit code: 0 when skipped or every upload succeeded,
- * 1 when a file cannot be published, R2 credentials are missing (outside a
- * preview build) or any upload failed.
+ * True when the public asset host already serves `key` with these bytes: its
+ * ETag (R2's md5 of a single-part upload) equals `hash`. Any error or other
+ * answer is false, so the authenticated check decides; this check never fails
+ * the build by itself.
+ * @param {typeof fetch} fetchImpl
+ * @param {string} key
+ * @param {string} hash
+ */
+async function servedPublicly(fetchImpl, key, hash) {
+  try {
+    const res = await fetchImpl(keyUrl(key), {
+      method: 'HEAD',
+      signal: AbortSignal.timeout(PUBLIC_HEAD_TIMEOUT_MS),
+    });
+    return res.status === 200 && res.headers.get('etag')?.replaceAll('"', '') === hash;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Returns the process exit code: 0 when skipped or every image is on the
+ * asset host, 1 when a file cannot be published, an image needs uploading but
+ * R2 credentials are missing (outside a preview build), or any conversion or
+ * upload failed.
  * @param {{
  *   env?: Record<string, string | undefined>,
  *   root?: string,
  *   dry?: boolean,
  *   client?: { send(command: unknown): Promise<any> },
- * }} [options] `client` replaces the R2 client (tests).
+ *   fetch?: typeof fetch,
+ * }} [options] `client` replaces the R2 client and `fetch` the public
+ *   asset-host check (tests).
  */
 export async function main({
   env = process.env,
   root = ROOT,
   dry = process.argv.includes('--dry'),
   client,
+  fetch: fetchImpl = globalThis.fetch,
 } = {}) {
   const images = findImages(root).map((image) => ({
     ...image,
@@ -119,41 +157,12 @@ export async function main({
 
   loadEnvLocal(root, env);
   const { R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME } = env;
-  if (!R2_ACCOUNT_ID || !R2_ACCESS_KEY_ID || !R2_SECRET_ACCESS_KEY || !R2_BUCKET_NAME) {
-    if (env.VERCEL && env.VERCEL_ENV !== 'production') {
-      console.log('sync-images-to-r2: dry run (preview build without R2 credentials)');
-      dry = true;
-    } else {
-      console.error(
-        `sync-images-to-r2: ${images.length} image(s) to upload but R2 env vars are missing.`
-      );
-      return 1;
-    }
-  }
-
-  const s3 = dry
-    ? null
-    : (client ??
-      new S3Client({
-        region: 'auto',
-        endpoint: `https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
-        credentials: {
-          accessKeyId: R2_ACCESS_KEY_ID,
-          secretAccessKey: R2_SECRET_ACCESS_KEY,
-        },
-      }));
-
-  async function existsOnR2(key, contentHash) {
-    try {
-      const res = await s3.send(
-        new HeadObjectCommand({ Bucket: R2_BUCKET_NAME, Key: key })
-      );
-      // R2's ETag of a single-part upload is the md5 of its bytes, which
-      // covers objects put without our contenthash metadata.
-      return res.Metadata?.contenthash === contentHash || res.ETag === `"${contentHash}"`;
-    } catch {
-      return false;
-    }
+  const hasCredentials = Boolean(
+    R2_ACCOUNT_ID && R2_ACCESS_KEY_ID && R2_SECRET_ACCESS_KEY && R2_BUCKET_NAME
+  );
+  if (!hasCredentials && env.VERCEL && env.VERCEL_ENV !== 'production') {
+    console.log('sync-images-to-r2: dry run (preview build without R2 credentials)');
+    dry = true;
   }
 
   let uploaded = 0,
@@ -164,6 +173,8 @@ export async function main({
   // posts/ and daily/ flatten into the same i/ namespace, so identical paths
   // across the two dirs would silently overwrite each other. Warn, never clobber.
   const seenKeys = new Map();
+  /** Converted images the asset host does not serve yet: only these need R2. */
+  const pending = [];
 
   for (const { absPath, key, bytes } of images) {
     const prevPath = seenKeys.get(key);
@@ -198,27 +209,73 @@ export async function main({
         uploaded++;
         continue;
       }
-
-      if (await existsOnR2(key, hash)) {
+      if (await servedPublicly(fetchImpl, key, hash)) {
         skipped++;
         continue;
       }
-
-      await s3.send(
-        new PutObjectCommand({
-          Bucket: R2_BUCKET_NAME,
-          Key: key,
-          Body: buf,
-          ContentType: contentType,
-          CacheControl: 'public, max-age=31536000, immutable',
-          Metadata: { contenthash: hash },
-        })
-      );
-      console.log(`✓ ${key}`);
-      uploaded++;
+      pending.push({ key, buf, contentType, hash });
     } catch (e) {
       console.error(`✗ ${key}: ${e.message}`);
       failed++;
+    }
+  }
+
+  if (pending.length > 0 && !hasCredentials) {
+    console.error(
+      `sync-images-to-r2: ${pending.length} image(s) to upload but R2 env vars are missing.`
+    );
+    return 1;
+  }
+
+  if (pending.length > 0) {
+    const s3 =
+      client ??
+      new S3Client({
+        region: 'auto',
+        endpoint: `https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+        credentials: {
+          accessKeyId: R2_ACCESS_KEY_ID,
+          secretAccessKey: R2_SECRET_ACCESS_KEY,
+        },
+      });
+
+    const existsOnR2 = async (key, contentHash) => {
+      try {
+        const res = await s3.send(
+          new HeadObjectCommand({ Bucket: R2_BUCKET_NAME, Key: key })
+        );
+        // R2's ETag of a single-part upload is the md5 of its bytes, which
+        // covers objects put without our contenthash metadata.
+        return (
+          res.Metadata?.contenthash === contentHash || res.ETag === `"${contentHash}"`
+        );
+      } catch {
+        return false;
+      }
+    };
+
+    for (const { key, buf, contentType, hash } of pending) {
+      try {
+        if (await existsOnR2(key, hash)) {
+          skipped++;
+          continue;
+        }
+        await s3.send(
+          new PutObjectCommand({
+            Bucket: R2_BUCKET_NAME,
+            Key: key,
+            Body: buf,
+            ContentType: contentType,
+            CacheControl: 'public, max-age=31536000, immutable',
+            Metadata: { contenthash: hash },
+          })
+        );
+        console.log(`✓ ${key}`);
+        uploaded++;
+      } catch (e) {
+        console.error(`✗ ${key}: ${e.message}`);
+        failed++;
+      }
     }
   }
 

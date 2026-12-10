@@ -75,7 +75,9 @@ Where they run:
 - **Vercel build** (`vercel.json`):
   `npm run verify && npm run images:sync && npm run build && npm run e2e`. A failing step
   stops the deploy and the previous deployment keeps serving. This build is the `Vercel`
-  status check every pull request runs.
+  status check every pull request runs. Since 2026-12-10 branch protection makes it a
+  required check on `main`; `enforce_admins` is off, so admins and the CMS's direct commits
+  to `main` are not held by it.
 
 `npm run e2e` (`tests/e2e/site.test.ts`) starts `next start` on `127.0.0.1` and drives
 headless Chromium through the home page, a blog post with its images and the `/keystatic`
@@ -134,8 +136,10 @@ the CMS's rule (`imageProblem` in `lib/asset-path.mjs`), then converts PNG and J
 upright WebP and uploads to R2 (`npm run images:sync`, mapping in `lib/asset-path.mjs`); the
 renderer serves `.png`, `.jpg` and `.jpeg` references as `.webp`. Preview builds without
 `R2_*` credentials do a dry run: they check and convert every image and upload nothing, so a
-broken image fails the pull request instead of the production deploy. Running it locally
-needs the `R2_*` variables. The originals stay in the repo even after they are on the asset
+broken image fails the pull request instead of the production deploy. An image the asset
+host already serves unchanged (its public `ETag` equals the md5 of the converted file) is
+skipped before any R2 call, so a save that adds no image never needs the R2 key. Uploading
+locally needs the `R2_*` variables. The originals stay in the repo even after they are on the asset
 host: the CMS needs them to reopen a post, and replaces any image whose file is missing with
 the text "Missing image" on the next save.
 
