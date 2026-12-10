@@ -8,7 +8,8 @@
 // reader as surely as a literal misleads the build.
 //
 // Allowlisted paths are prose or the owner's content, not code that a fork
-// runs: README, docs, LICENSE, SECURITY.md, content/ and package metadata.
+// runs: README, docs, LICENSE, SECURITY.md, content/, CMS uploads in
+// public/images/ and package metadata.
 import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import { site, siteHost, assetsHost } from '../site.config.mjs';
@@ -30,6 +31,9 @@ const ALLOW = [
   // exempt so `vercel deploy` reaches the same gate a git push does.
   /^vercel\.json$/,
   /^public\/.*\.(png|jpg|jpeg|webp|ico|svg)$/,
+  // CMS uploads are the owner's content, like content/: any file type, any
+  // metadata (a photo's artist field may carry the owner's name).
+  /^public\/images\//,
 ];
 
 // Every distinct string a fork must change. Case-insensitive, so the name in
