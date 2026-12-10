@@ -5,9 +5,10 @@
  * The content gate. Reads every entry of every collection in
  * keystatic.config.ts with Keystatic's own reader, drafts included, so an
  * entry passes exactly when the build (and the CMS) can read it back. Also
- * fails a CMS image reference whose original is missing from public/images/:
- * the CMS replaces such an image with the text "Missing image" the next time
- * the entry is saved.
+ * fails Markdoc code in a body (`{% $name %}`, `{% fn() %}`), which reads back
+ * as an object the page render crashes on, and any image the CMS would
+ * replace with the text "Missing image" the next time the entry is saved: one
+ * that is not a CMS upload, or whose original is missing from public/images/.
  *
  * Usage:
  *   node scripts/audit-content.mjs                    # audit the repo
@@ -107,14 +108,32 @@ export async function auditContent(root) {
       }
 
       const srcs = assetKeys.map((key) => entry[key]);
+      let markdocCode = false;
       for (const node of nodes(body)) {
         if (node.type === 'image') srcs.push(node.src);
+        // A Markdoc variable or function reads back as an object, not text,
+        // and the page render crashes on it.
+        if (!Array.isArray(node.children) && typeof node.text !== 'string')
+          markdocCode = true;
+      }
+      if (markdocCode) {
+        fail(
+          'Text like {% $name %} or {% fn() %} is Markdoc code, which the page cannot show, ' +
+            'so the build would fail. Remove it, or put it in a code block.'
+        );
       }
       const folders = dirs.map((d) => `${d}/${slug}/`).join(' or ');
       for (const src of srcs) {
         if (typeof src !== 'string') continue;
         const rel = cmsImagePath(src);
-        if (rel === null) continue;
+        if (rel === null) {
+          fail(
+            `Image ${src} is not a CMS upload: the CMS keeps only images added through it, ` +
+              'so it would replace this one with the text "Missing image" on the next save. ' +
+              'Add the image in the CMS instead.'
+          );
+          continue;
+        }
         // The CMS loads an entry's images from <dir>/<entry slug>/ only.
         if (!rel.startsWith(`${slug}/`)) {
           fail(

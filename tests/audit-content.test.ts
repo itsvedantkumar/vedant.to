@@ -166,6 +166,28 @@ test('an entry whose slug contains $& is reported under its own file name', () =
   assert.ok(res.stdout.includes('content/posts/cash-$&-x.mdoc'), res.stdout);
 });
 
+// Keystatic reads a Markdoc variable or function back as an object instead of
+// text, and the page render then crashes in prerender with a stack trace.
+test('Markdoc code in the body fails with a readable message', () => {
+  for (const code of ['{% $name %}', '{% fn() %}']) {
+    const res = audit({
+      'content/posts/code.mdoc': dated() + `\nHello ${code}, welcome\n`,
+    });
+    assert.equal(res.status, 1, code);
+    assert.match(res.stdout, /Markdoc code/, code);
+  }
+});
+
+// The CMS can keep only images uploaded through it: it replaces any other
+// image with the text "Missing image" on the next save.
+test('a body image outside the CMS prefix fails', () => {
+  const res = audit({
+    'content/posts/linked.mdoc': dated() + '\n![diagram](https://example.com/d.png)\n',
+  });
+  assert.equal(res.status, 1);
+  assert.match(res.stdout, /https:\/\/example\.com\/d\.png is not a CMS upload/);
+});
+
 test('only body failures are fixable and carry the fix-content hint', async () => {
   const root = fixture({
     'content/posts/loose.mdoc': dated() + '\n- one\n\n- two\n',
