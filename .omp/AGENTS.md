@@ -13,10 +13,14 @@ older training data: read `node_modules/next/dist/docs/` before using a Next API
 - `npm run test:file -- tests/<name>.test.ts`: one test file. `npm test`: all unit tests.
 - `npm run test:integration`: Redis tests; needs `redis-server` on `PATH`.
 - `npm run lint` · `npm run typecheck` · `npm run format`.
-- `npm run check`: content audit + identity check + `eslint . --quiet` + unit tests. Vercel
-  runs `npm run check && npm run images:sync && npm run build`; a red step blocks the deploy.
+- `npm run check`: content audit + identity check + `eslint . --quiet` + unit tests.
 - `npm run verify`: `tsc --noEmit` + `check` + `prettier --check .`. The pre-push hook runs
-  it, then `gitleaks` and `osv-scanner` when installed. There is no other CI.
+  it, then `gitleaks` and `osv-scanner` when installed.
+- `npm run e2e`: browser test of the built site (`tests/e2e/site.test.ts`); needs
+  `npm run build` first and Google Chrome installed locally.
+- Vercel runs `npm run verify && npm run images:sync && npm run build && npm run e2e`; a
+  red step blocks the deploy. On a pull request that build is the `Vercel` status check,
+  the only CI (GitHub Actions is locked by billing). Production builds skip `e2e`.
 
 ## Rules
 

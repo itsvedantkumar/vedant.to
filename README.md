@@ -53,6 +53,7 @@ local mode and writes straight to `content/`; no GitHub credentials are needed.
 | `npm run test:file -- <f>` | One test file                                                 |
 | `npm run test:integration` | Redis integration tests; needs `redis-server` on `PATH`       |
 | `npm run lighthouse`       | Build, then Lighthouse on 4 pages; fails below 0.9 (manual)   |
+| `npm run e2e`              | Browser test of the build; needs `npm run build` and Chrome   |
 | `npm run lint`             | ESLint (next + security), warnings included                   |
 | `npm run typecheck`        | `tsc --noEmit`                                                |
 | `npm run format`           | Prettier over the repo                                        |
@@ -63,17 +64,28 @@ Where they run:
 - **pre-push** (`.githooks/pre-push`): `npm run verify`, then `gitleaks` over the pushed
   commits and `osv-scanner` on the lockfile when they are installed. Skip once with
   `git push --no-verify`.
-- **Vercel build** (`vercel.json`): `npm run check && npm run images:sync && npm run build`.
-  A failing step stops the deploy and the previous deployment keeps serving.
+- **Vercel build** (`vercel.json`):
+  `npm run verify && npm run images:sync && npm run build && npm run e2e`. A failing step
+  stops the deploy and the previous deployment keeps serving. On a pull request this build
+  is the `Vercel` status check, which `main` requires before a merge.
 
-There is no other CI. GitHub Actions is not used.
+`npm run e2e` (`tests/e2e/site.test.ts`) starts `next start` on `127.0.0.1` and drives
+headless Chromium through the home page, a blog post with its images and the `/keystatic`
+login gate. It fails on any page error, console error or image that does not load.
+Analytics and third-party hosts are answered with an empty response, so it sends nothing
+out. Locally it uses Google Chrome; the Vercel build uses `@sparticuz/chromium`.
+Production builds skip it, so a CMS save is never held back by a browser hiccup; every
+pull request runs it on its preview build.
+
+There is no other CI. GitHub Actions is not used while the GitHub account is locked by a
+billing issue (every job stops before it starts).
 
 ## Publishing
 
 1. Write in `/keystatic` on the live site. In production Keystatic commits to `main` on
    GitHub.
-2. Vercel builds the commit: `check`, then `images:sync`, then `next build`. `postbuild`
-   pings IndexNow on production builds.
+2. Vercel builds the commit: `verify`, then `images:sync`, then `next build`. `postbuild`
+   pings IndexNow on production builds; the browser test runs only on preview builds.
 3. If the build fails, the site stays on the previous deploy. The ops Worker's health check
    reads the latest Production deployment status and emails when it failed.
 
