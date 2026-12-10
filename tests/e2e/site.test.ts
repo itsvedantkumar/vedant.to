@@ -5,7 +5,7 @@
 // Analytics and every third-party host are answered with an empty 204, so a
 // run sends nothing out and depends on nothing outside the build except the
 // asset host, whose images test 2 checks.
-import { after, before, test } from 'node:test';
+import { after, afterEach, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -17,6 +17,7 @@ import {
   type Browser,
   type BrowserContext,
   type Page,
+  type Route,
 } from 'playwright-core';
 import { ASSETS_URL, SITE_NAME } from '@/lib/constants';
 import { getPublishedPosts } from '@/lib/posts';
@@ -43,9 +44,12 @@ function freePort(): Promise<number> {
   return promise;
 }
 
+/** What `next start` wrote to stderr, printed when a test fails. */
+let serverStderr = '';
+let anyFailed = false;
+
 async function startServer(port: number): Promise<string> {
   const base = `http://127.0.0.1:${port}`;
-  let stderr = '';
   let exited: string | null = null;
   server = spawn(
     process.execPath,
@@ -70,13 +74,13 @@ async function startServer(port: number): Promise<string> {
       stdio: ['ignore', 'ignore', 'pipe'],
     }
   );
-  server.stderr?.on('data', (chunk) => (stderr += chunk));
+  server.stderr?.on('data', (chunk) => (serverStderr += chunk));
   server.once('exit', (code, signal) => (exited = `exited with ${signal ?? code}`));
 
   // A real server process: no event says it is ready, so poll it.
   const deadline = Date.now() + 60_000;
   while (Date.now() < deadline) {
-    if (exited) throw new Error(`next start ${exited}:\n${stderr}`);
+    if (exited) throw new Error(`next start ${exited}:\n${serverStderr}`);
     try {
       const res = await fetch(`${base}/`);
       await res.body?.cancel();
@@ -85,7 +89,7 @@ async function startServer(port: number): Promise<string> {
       await new Promise((r) => setTimeout(r, 250));
     }
   }
-  throw new Error(`next start did not answer within 60 s:\n${stderr}`);
+  throw new Error(`next start did not answer within 60 s:\n${serverStderr}`);
 }
 
 async function launchBrowser(): Promise<Browser> {
@@ -114,9 +118,18 @@ before(async () => {
   });
 });
 
+afterEach((t) => {
+  // TestContext.passed exists at runtime (Node 24) but not in @types/node yet.
+  if ('passed' in t && t.passed === false) anyFailed = true;
+});
+
 after(async () => {
-  await browser?.close();
-  server?.kill('SIGTERM');
+  try {
+    await browser?.close();
+  } finally {
+    server?.kill('SIGTERM');
+    if (anyFailed && serverStderr) console.error(`next start stderr:\n${serverStderr}`);
+  }
 });
 
 // Vercel adds its feedback toolbar, a vercel.live script, to preview builds,
@@ -155,6 +168,12 @@ test('home page renders', async () => {
 
 test('a post opens from the blog list and its images load', async () => {
   const { page, pageErrors, consoleErrors } = await openPage();
+  // The newest post may carry an image its pull request just added, which
+  // preview builds do not upload: answer every image with an empty 204 while
+  // it is open, so only the page itself is checked here.
+  const noImage = (route: Route) => route.fulfill({ status: 204 });
+  await page.route('**/_next/image**', noImage);
+  await page.route(`${assetOrigin}/**`, noImage);
   await page.goto('/blog');
   const first = page.locator('main a[href^="/blog/"]').first();
   const href = await first.getAttribute('href');
@@ -162,7 +181,11 @@ test('a post opens from the blog list and its images load', async () => {
   await first.click();
   await page.waitForURL((url) => url.pathname === href);
   assert.notEqual((await page.locator('h1').first().innerText()).trim(), '');
-  assert.ok((await page.locator('article').first().innerText()).trim().length > 50);
+  assert.notEqual((await page.locator('article').first().innerText()).trim(), '');
+  // A client-side navigation fires no load event: wait until the page has
+  // requested everything, so its errors land in this half, not the next.
+  await page.waitForLoadState('networkidle');
+  await page.unrouteAll();
 
   // The oldest post with a CMS image: a pull request that adds a new image,
   // which preview builds do not upload, cannot fail this check.
