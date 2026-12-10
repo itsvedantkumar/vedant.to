@@ -2,7 +2,8 @@
 // public/images/ is the owner's content, so metadata naming the owner (a
 // camera's artist field, a GIF comment) must not fail the build, while the
 // same bytes in code still do. The script runs in a temp directory that is not
-// a git repo, so it walks the tree.
+// a git repo, so it walks the tree. GIT_* variables are dropped: a git hook
+// sets GIT_DIR, which would point `git ls-files` back at this repo.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -19,12 +20,15 @@ const bytes = Buffer.concat([
   Buffer.from(`\nArtist: ${site.author}\n`),
 ]);
 
+const env = { ...process.env };
+for (const key of Object.keys(env)) if (key.startsWith('GIT_')) delete env[key];
+
 function checkIdentity(rel: string): number | null {
   const cwd = mkdtempSync(join(tmpdir(), 'check-identity-'));
   try {
     mkdirSync(dirname(join(cwd, rel)), { recursive: true });
     writeFileSync(join(cwd, rel), bytes);
-    return spawnSync(process.execPath, [script], { cwd, encoding: 'utf8' }).status;
+    return spawnSync(process.execPath, [script], { cwd, env, encoding: 'utf8' }).status;
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
