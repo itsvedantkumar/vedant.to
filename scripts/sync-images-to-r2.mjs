@@ -103,7 +103,10 @@ function loadEnvLocal(root, env) {
  */
 async function servedPublicly(fetchImpl, key, hash) {
   try {
-    const res = await fetchImpl(keyUrl(key), {
+    // A unique query string misses Cloudflare's cache, so the answer is R2's own:
+    // a stale cached copy cannot hide a replaced or deleted object, and no
+    // cached 404 is left on the URL the build's image probe reads next.
+    const res = await fetchImpl(`${keyUrl(key)}?sync=${crypto.randomUUID()}`, {
       method: 'HEAD',
       signal: AbortSignal.timeout(PUBLIC_HEAD_TIMEOUT_MS),
     });
