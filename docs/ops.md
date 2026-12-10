@@ -73,7 +73,8 @@ repo settings works too, while redelivering an older one is ignored.
 When every failing line is a deploy line, the mail is written for the site owner rather
 than an operator: subject `[<host>] your latest change did not go live`, a sentence saying
 the live site still shows the previous version, the failed commit's link, the build log
-when GitHub has one, and what to do (forward the mail to a coding agent, or undo the last
+when GitHub has one and it is an https link on `vercel.com` or a `*.vercel.app` host (any
+other URL in the payload is left out), and what to do (forward the mail to a coding agent, or undo the last
 CMS change and save again). A failed deploy together with a failing route keeps the
 `health check failing` wording with every line listed.
 
