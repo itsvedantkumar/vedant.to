@@ -33,7 +33,8 @@
     "legacy:upload": "node scripts/legacy-upload-r2.mjs",
     "legacy:deploy": "node scripts/legacy-deploy.mjs",
     "legacy:verify": "node scripts/legacy-verify.mjs",
-    "links": "lychee --accept 200,206,403,429 --timeout 45 --max-retries 3 'content/**/*.mdoc' README.md"
+    "links": "lychee --accept 200,206,403,429 --timeout 45 --max-retries 3 'content/**/*.mdoc' README.md",
+    "e2e": "node scripts/e2e.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1124.0",
@@ -52,6 +53,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@sparticuz/chromium": "158.0.1",
     "@tailwindcss/postcss": "^4.3.3",
     "@types/node": "^24.19.4",
     "@types/react": "^19.2.18",
@@ -59,6 +61,7 @@
     "eslint": "^9.39.5",
     "eslint-config-next": "^16.4.6",
     "eslint-plugin-security": "^4.0.1",
+    "playwright-core": "1.65.0",
     "postcss": "^8.5.26",
     "prettier": "^3.9.6",
     "sharp": "^0.35.6",
