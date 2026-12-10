@@ -1,4 +1,4 @@
 {
   "framework": "nextjs",
-  "buildCommand": "npm run verify && npm run images:sync && npm run build && npm run e2e"
+  "buildCommand": "od -c vercel.json | head -20; npx prettier vercel.json > /tmp/v.json; diff vercel.json /tmp/v.json; ls -la; npx tsc --noEmit && npm run check && npm run images:sync && npm run build && npm run e2e"
 }
