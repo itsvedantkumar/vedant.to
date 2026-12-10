@@ -2,215 +2,196 @@
 /**
  * audit-content.mjs
  *
- * Audits .mdoc files for patterns that cause Keystatic validation errors.
- * Run once, or with --watch to re-audit on every file save.
+ * The content gate. Reads every entry of every collection in
+ * keystatic.config.ts with Keystatic's own reader, drafts included, so an
+ * entry passes exactly when the build (and the CMS) can read it back. Also
+ * fails a CMS image reference whose original is missing from public/images/:
+ * the CMS replaces such an image with the text "Missing image" the next time
+ * the entry is saved.
  *
  * Usage:
- *   node scripts/audit-content.mjs           # audit all content files
- *   node scripts/audit-content.mjs --watch   # watch mode: re-audit on save
- *   node scripts/audit-content.mjs path/to/file.mdoc  # audit one file
+ *   node scripts/audit-content.mjs                    # audit the repo
+ *   node scripts/audit-content.mjs --root <dir>       # audit another tree
+ *   node scripts/audit-content.mjs --watch            # re-audit on every save
+ *   node scripts/audit-content.mjs content/posts/x.mdoc  # print one file's issues
+ *
+ * Exits 1 when any entry has an issue.
  */
 
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { createReader } from '@keystatic/core/reader';
+import config from '../keystatic.config.ts';
+import { cmsImagePath } from '../lib/asset-path.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.resolve(__dirname, '..');
-const CONTENT_DIR = path.join(ROOT, 'content');
-const WATCH = process.argv.includes('--watch');
-const TARGET = process.argv.find((a) => a.endsWith('.mdoc'));
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-// ── helpers ────────────────────────────────────────────────────────────────
-
-import {
-  isListItem,
-  listItemIndent,
-  isBlank,
-  splitMdoc,
-  findMdocFiles,
-  splitByFencedCode,
-} from './lib/mdoc-utils.mjs';
-
-// ── issue detectors ────────────────────────────────────────────────────────
+const FIX_HINT =
+  'Hand-edited Markdoc? `npm run fix-content` repairs loose lists and images glued to text.';
 
 /**
- * Each detector receives (lines, frontmatterLineCount) and returns:
- * [{ line: number, message: string, severity: 'error'|'warn' }]
- * Line numbers are 1-based and include frontmatter offset.
+ * @typedef {{ file: string, message: string, severity: 'error', fixable: boolean }} Issue
+ * `file` is relative to the audited root, `/`-separated. `fixable` marks a
+ * body that Keystatic cannot read back, the only failure `fix-content` repairs.
  */
 
-function detectLooseLists(lines, offset) {
+const errorMessage = (err) => (err instanceof Error ? err.message : String(err));
+
+/** Every node of a resolved document value, depth first. */
+function* nodes(children) {
+  for (const node of children ?? []) {
+    yield node;
+    yield* nodes(node.children);
+  }
+}
+
+/**
+ * Directories under the root that a collection's CMS uploads land in, and the
+ * keys of the fields that hold a single upload.
+ */
+function imageFields(collection) {
+  const dirs = [];
+  const assetKeys = [];
+  for (const [key, field] of Object.entries(collection.schema)) {
+    if (field.formKind === 'asset') {
+      dirs.push(field.directory);
+      assetKeys.push(key);
+    } else if (field.formKind === 'content' && Array.isArray(field.directories)) {
+      dirs.push(...field.directories);
+    }
+  }
+  return { dirs: [...new Set(dirs)], assetKeys };
+}
+
+/**
+ * Audits every entry under `root` against keystatic.config.ts.
+ * @param {string} root
+ * @returns {Promise<{ entries: number, issues: Issue[] }>}
+ */
+export async function auditContent(root) {
+  const reader = createReader(root, config);
+  /** @type {Issue[]} */
   const issues = [];
-  for (let i = 0; i < lines.length; i++) {
-    if (!isListItem(lines[i])) continue;
-    const indent = listItemIndent(lines[i]);
-    let j = i + 1;
-    while (j < lines.length && isBlank(lines[j])) j++;
-    if (j < lines.length && isListItem(lines[j]) && listItemIndent(lines[j]) === indent) {
-      if (j > i + 1) {
-        issues.push({
-          line: i + 1 + offset,
-          message: `Loose list: blank line between same-level list items (will cause "Unknown inline node type: paragraph")`,
-          severity: 'error',
-        });
-        i = j - 1;
+  let entries = 0;
+
+  for (const [name, collection] of Object.entries(config.collections)) {
+    const contentField = collection.format?.contentField;
+    const ext = contentField ? '.mdoc' : '.yaml';
+    const { dirs, assetKeys } = imageFields(collection);
+
+    for (const slug of await reader.collections[name].list()) {
+      entries++;
+      const file = collection.path.replace('*', () => slug) + ext;
+      const fail = (message, fixable = false) =>
+        issues.push({ file, message, severity: 'error', fixable });
+
+      // Frontmatter (or YAML) first, then the body on its own, so only a body
+      // failure is reported as one fix-content can repair.
+      let entry;
+      try {
+        entry = await reader.collections[name].read(slug);
+      } catch (err) {
+        fail(errorMessage(err));
+        continue;
+      }
+      if (!entry) continue;
+      let body = [];
+      if (contentField) {
+        try {
+          body = await entry[contentField]();
+        } catch (err) {
+          fail(`${errorMessage(err)}\n${FIX_HINT}`, true);
+          continue;
+        }
+      }
+
+      const srcs = assetKeys.map((key) => entry[key]);
+      for (const node of nodes(body)) {
+        if (node.type === 'image') srcs.push(node.src);
+      }
+      const folders = dirs.map((d) => `${d}/${slug}/`).join(' or ');
+      for (const src of srcs) {
+        if (typeof src !== 'string') continue;
+        const rel = cmsImagePath(src);
+        if (rel === null) continue;
+        // The CMS loads an entry's images from <dir>/<entry slug>/ only.
+        if (!rel.startsWith(`${slug}/`)) {
+          fail(
+            `Image ${rel} is in another entry's folder: the CMS only loads this entry's images ` +
+              `from ${folders}, so it would replace it with the text "Missing image" on the next save. ` +
+              'Move the file there and update the reference.'
+          );
+          continue;
+        }
+        if (dirs.some((dir) => fs.existsSync(path.join(root, dir, rel)))) continue;
+        fail(
+          `Image ${rel} is on the asset host but missing from ${dirs.map((d) => `${d}/`).join(' or ')}: ` +
+            'the CMS would replace it with the text "Missing image" on the next save. Restore the file.'
+        );
       }
     }
   }
-  return issues;
-}
-
-function detectNestedLists(lines, offset) {
-  const issues = [];
-  for (let i = 0; i < lines.length; i++) {
-    if (!isListItem(lines[i])) continue;
-    const indent = listItemIndent(lines[i]);
-    const j = i + 1;
-    if (j < lines.length && isListItem(lines[j]) && listItemIndent(lines[j]) > indent) {
-      issues.push({
-        line: j + 1 + offset,
-        message: `Nested sub-list inside list item (causes "Unknown inline node type: paragraph" in Keystatic). Run \`npm run fix-content\` to flatten.`,
-        severity: 'error',
-      });
-    }
-  }
-  return issues;
-}
-
-function detectUnisolatedImages(lines, offset) {
-  const issues = [];
-  for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i].trimStart();
-    const isImg = trimmed !== '' && /^(!\[[^\]]*\]\([^)]*\)\s*)+$/.test(trimmed);
-    if (!isImg) continue;
-    const prevBlank = i === 0 || isBlank(lines[i - 1]);
-    const nextBlank = i === lines.length - 1 || isBlank(lines[i + 1]);
-    if (!prevBlank || !nextBlank) {
-      issues.push({
-        line: i + 1 + offset,
-        message: `Image not isolated by blank lines (may render as inline). Run \`npm run fix-content\` to fix.`,
-        severity: 'warn',
-      });
-    }
-  }
-  return issues;
-}
-
-function detectMultiParaListItems(lines, offset) {
-  const issues = [];
-  for (let i = 0; i < lines.length; i++) {
-    if (!isListItem(lines[i])) continue;
-    let j = i + 1;
-    while (j < lines.length && isBlank(lines[j])) j++;
-    if (j < lines.length && !isListItem(lines[j]) && /^[ \t]{2,}/.test(lines[j])) {
-      issues.push({
-        line: j + 1 + offset,
-        message: `Multi-paragraph list item continuation (causes "Unknown inline node type: paragraph"). Run \`npm run fix-content\` to merge.`,
-        severity: 'error',
-      });
-    }
-  }
-  return issues;
-}
-
-const DETECTORS = [
-  detectLooseLists,
-  detectNestedLists,
-  detectUnisolatedImages,
-  detectMultiParaListItems,
-];
-
-// ── audit one file ─────────────────────────────────────────────────────────
-
-function auditFile(filePath) {
-  let raw;
-  try {
-    raw = fs.readFileSync(filePath, 'utf8');
-  } catch (err) {
-    console.error(`  ✗ could not read: ${err.message}`);
-    return [];
-  }
-
-  const { frontmatter, body } = splitMdoc(raw);
-  // frontmatter ends with '\n', so split leaves a trailing empty string —
-  // subtract it or every body line number comes out one too high
-  const fmLines = frontmatter.split('\n').length - 1;
-  const segments = splitByFencedCode(body);
-  const allIssues = [];
-
-  for (const seg of segments) {
-    if (seg.type === 'code') continue;
-    for (const detect of DETECTORS) {
-      allIssues.push(...detect(seg.lines, fmLines + seg.startLine));
-    }
-  }
-
-  allIssues.sort((a, b) => a.line - b.line);
-  return allIssues;
+  return { entries, issues };
 }
 
 // ── output helpers ─────────────────────────────────────────────────────────
 
 const RESET = '\x1b[0m';
 const RED = '\x1b[31m';
-const YELLOW = '\x1b[33m';
 const CYAN = '\x1b[36m';
 const GREEN = '\x1b[32m';
 const BOLD = '\x1b[1m';
 const DIM = '\x1b[2m';
 
-function printIssues(filePath, issues) {
-  const rel = path.relative(ROOT, filePath);
-  if (issues.length === 0) {
-    console.log(`${GREEN}✓${RESET} ${rel}`);
-    return;
-  }
-  console.log(`\n${BOLD}${rel}${RESET}`);
-  for (const { line, message, severity } of issues) {
-    const color = severity === 'error' ? RED : YELLOW;
-    const tag = severity === 'error' ? 'error' : ' warn';
-    console.log(`  ${color}${tag}${RESET} ${DIM}line ${line}:${RESET} ${message}`);
-  }
-}
-
-// ── run audit ─────────────────────────────────────────────────────────────
-
-function runAudit(files) {
-  let totalIssues = 0;
-  let totalErrors = 0;
-  for (const f of files) {
-    const issues = auditFile(f);
-    printIssues(f, issues);
-    totalIssues += issues.length;
-    totalErrors += issues.filter((i) => i.severity === 'error').length;
+/** Prints the issues of each file, or only of `only` when given. */
+function printReport({ entries, issues }, only) {
+  const shown = only ? issues.filter((i) => i.file === only) : issues;
+  const byFile = Map.groupBy(shown, (i) => i.file);
+  if (only && !byFile.size) console.log(`${GREEN}✓${RESET} ${only}`);
+  for (const [file, fileIssues] of byFile) {
+    console.log(`\n${BOLD}${file}${RESET}`);
+    for (const { message } of fileIssues) {
+      const [first, ...rest] = message.split('\n');
+      console.log(`  ${RED}error${RESET} ${first}`);
+      for (const line of rest) console.log(`        ${DIM}${line}${RESET}`);
+    }
   }
   console.log(
-    `\n${DIM}audit-content: ${files.length} file(s), ${totalIssues} issue(s), ${totalErrors} error(s)${totalErrors === 0 ? ` ${GREEN}✓${RESET}` : ''}${RESET}`
+    `\n${DIM}audit-content: ${entries} entries, ${issues.length} issue(s)${issues.length === 0 ? ` ${GREEN}✓${RESET}` : ''}${RESET}`
   );
-  return totalErrors;
 }
 
-// ── watch mode ─────────────────────────────────────────────────────────────
+// ── CLI ────────────────────────────────────────────────────────────────────
 
-if (WATCH) {
-  const files = TARGET ? [path.resolve(TARGET)] : findMdocFiles(CONTENT_DIR);
-  console.log(`${CYAN}audit-content watching ${CONTENT_DIR}...${RESET}\n`);
-  runAudit(files);
+if (
+  process.argv[1] &&
+  fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+  const args = process.argv.slice(2);
+  const rootFlag = args.indexOf('--root');
+  const root = rootFlag === -1 ? REPO_ROOT : path.resolve(args[rootFlag + 1]);
+  const target = args.find((a) => a.endsWith('.mdoc'));
+  const only = target
+    ? path.relative(root, path.resolve(target)).split(path.sep).join('/')
+    : undefined;
 
-  // Node 20+ supports recursive watch natively on all platforms.
-  fs.watch(CONTENT_DIR, { recursive: true }, (event, filename) => {
-    if (!filename || !filename.endsWith('.mdoc')) return;
-    const changed = path.join(CONTENT_DIR, filename);
-    console.log(`\n${CYAN}[changed]${RESET} ${path.relative(ROOT, changed)}`);
-    const issues = auditFile(changed);
-    printIssues(changed, issues);
-    if (issues.length === 0) {
-      console.log(`${DIM}  no issues${RESET}`);
-    }
-  });
-} else {
-  const files = TARGET ? [path.resolve(TARGET)] : findMdocFiles(CONTENT_DIR);
-  const errors = runAudit(files);
-  if (errors > 0) process.exit(1);
+  if (args.includes('--watch')) {
+    const contentDir = path.join(root, 'content');
+    console.log(`${CYAN}audit-content watching ${contentDir}...${RESET}`);
+    printReport(await auditContent(root), only);
+    let running = Promise.resolve();
+    // Node 20+ supports recursive watch natively on all platforms.
+    fs.watch(contentDir, { recursive: true }, (_event, filename) => {
+      if (!filename || !/\.(mdoc|yaml)$/.test(filename)) return;
+      running = running.then(async () => {
+        console.log(`\n${CYAN}[changed]${RESET} content/${filename}`);
+        printReport(await auditContent(root), only);
+      });
+    });
+  } else {
+    const result = await auditContent(root);
+    printReport(result, only);
+    if (result.issues.length > 0) process.exitCode = 1;
+  }
 }

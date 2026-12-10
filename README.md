@@ -59,6 +59,10 @@ local mode and writes straight to `content/`; no GitHub credentials are needed.
 | `npm run format`           | Prettier over the repo                                        |
 | `npm run links`            | lychee link check over content and README (manual)            |
 
+The content audit (`scripts/audit-content.mjs`) is the gate for what the CMS saves: it fails
+on any entry Keystatic cannot read back and on a CMS image whose file is missing from
+`public/images/`. Details under [Publishing](#publishing).
+
 Where they run:
 
 - **pre-push** (`.githooks/pre-push`): `npm run verify`, then `gitleaks` over the pushed
@@ -98,23 +102,31 @@ Content rules:
   `lib/daily.ts` (`getPublishedPosts`, `getPublishedPost`, and the daily equivalents); pages,
   feeds, sitemap and OG cards read those lists.
 - A post without an excerpt gets the first 30 words of its body as its description.
-- `npm run check` fails on Markdoc that Keystatic cannot parse back (loose, nested or
-  multi-paragraph lists). `npm run fix-content` rewrites them;
-  `npm run audit:content:watch` re-runs the audit on every save.
+- The content audit in `npm run check` reads every entry, drafts included, with Keystatic's
+  own reader and fails on any entry Keystatic cannot read back (a loose list, an image glued
+  to a line of text, a missing required field), and on a CMS image whose original file is
+  missing from `public/images/<dir>/<entry slug>/`. Everything the CMS writes passes, nested
+  lists and soft breaks included. `npm run fix-content` repairs hand-edited Markdoc and only
+  touches files whose body the audit rejects; `npm run audit:content:watch` re-runs the
+  audit on every save.
+- Redirects for renamed and archived posts (`lib/legacy-redirects.mjs`) follow the live
+  slugs, so creating, renaming or deleting an entry never breaks the build.
 - Quotes have no draft flag. Everything in `content/quotes/` is public.
 
 Images: Keystatic stores uploads under `public/images/{posts,daily}/` and references them on
 the asset host as `/i/<path>`. The production build converts each to WebP and uploads it to
 R2 (`npm run images:sync`, mapping in `lib/asset-path.mjs`); the renderer serves `.png`,
 `.jpg` and `.jpeg` references as `.webp`. Preview builds skip the upload. Running it locally
-needs the `R2_*` variables.
+needs the `R2_*` variables. The originals stay in the repo even after they are on the asset
+host: the CMS needs them to reopen a post, and replaces any image whose file is missing with
+the text "Missing image" on the next save.
 
 ## Feeds and SEO
 
 `/rss.xml`, `/feed.json` and `/sitemap.xml` are static route handlers sharing
 `lib/feed-utils.ts`. `robots.txt` comes from `app/robots.ts`. OG cards are static files
 built at deploy; there is no runtime image endpoint. Old Framer URLs redirect to the new
-slug or to the archive (`next.config.mjs`). Production answers on the site host only.
+slug or to the archive (`lib/legacy-redirects.mjs`). Production answers on the site host only.
 
 ## /keystatic auth
 
