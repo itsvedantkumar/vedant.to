@@ -22,7 +22,7 @@ Cloudflare Workers for scheduled jobs and the old site's archive.
 | `lib/`                       | Content readers, feeds, SEO, env (`lib/env.ts`), input validation  |
 | `content/`                   | Keystatic collections: `posts/`, `daily/` (`.mdoc`), `quotes/`     |
 | `scripts/`                   | Content audit, identity check, image sync, deploy helpers, restore |
-| `ops/worker/`                | Ops Worker: backup and health checks                               |
+| `ops/worker/`                | Ops Worker: backup, health checks, deploy-failure alert            |
 | `legacy/`                    | The archived Framer site and the Worker that serves it             |
 | `tests/`                     | `node:test` suite; `tests/integration/` needs a local Redis        |
 | `site.config.mjs`            | The only home of the name, domains, handles and emails             |
@@ -88,8 +88,9 @@ billing issue (every job stops before it starts).
    GitHub.
 2. Vercel builds the commit: `verify`, then `images:sync`, then `next build`. `postbuild`
    pings IndexNow on production builds; the browser test runs only on preview builds.
-3. If the build fails, the site stays on the previous deploy. The ops Worker's health check
-   reads the latest Production deployment status and emails when it failed.
+3. If the build fails, the site stays on the previous deploy. GitHub's `deployment_status`
+   webhook tells the ops Worker, which emails within a minute that the change did not go
+   live, with the commit and build log; the health check's deploy poll is the backstop.
 
 Content rules:
 
@@ -136,7 +137,8 @@ Two Cloudflare Workers, both documented in [docs/ops.md](docs/ops.md):
 
 - **Ops Worker** (`npm run ops:deploy`): daily backup of the repo tarball to a private R2
   bucket, mirror of the public assets bucket, health checks four times a day including the
-  latest Production deployment, alert mail through Resend.
+  latest Production deployment, a signed GitHub webhook that mails within a minute when a
+  Production deploy fails, alert mail through Resend.
 - **Legacy Worker** (`npm run legacy:deploy`): serves the old site's archive on its own host.
 
 ## Recovery
@@ -155,8 +157,8 @@ npx --yes vercel@59.11.0 redeploy <production deployment url>
 ```
 
 For a value you already have, pipe it in with `printf '%s' "$VALUE"` instead of `openssl`.
-The new value takes effect with the redeploy. The ops Worker's own secret is
-`RESEND_API_KEY` ([docs/ops.md](docs/ops.md#deploy)).
+The new value takes effect with the redeploy. The ops Worker's own secrets are
+`RESEND_API_KEY` and `GITHUB_WEBHOOK_SECRET` ([docs/ops.md](docs/ops.md#deploy)).
 
 **Restore content from a backup.** Daily snapshots are `backups/repo-YYYY-MM-DD.tar.gz` in
 the private backup bucket, kept 30 days (never fewer than 7).
