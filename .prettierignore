@@ -9,3 +9,6 @@ public
 *.mdoc
 .audit/
 legacy/site
+# The Vercel build checks out vercel.json rewritten as one line of JSON, so
+# `prettier --check` there would fail on it.
+vercel.json

@@ -1,0 +1,234 @@
+// Browser test of the production build: `npm run e2e` (scripts/e2e.mjs).
+//
+// Starts `next start` on 127.0.0.1 with throwaway secrets, then drives a
+// headless browser through the home page, a blog post and the CMS login gate.
+// Analytics and every third-party host are answered with an empty 204, so a
+// run sends nothing out and depends on nothing outside the build except the
+// asset host, whose images test 2 checks.
+import { after, afterEach, before, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { join } from 'node:path';
+import {
+  chromium as playwright,
+  type Browser,
+  type BrowserContext,
+  type Page,
+  type Route,
+} from 'playwright-core';
+import { ASSETS_URL, SITE_NAME } from '@/lib/constants';
+import { getPublishedPosts } from '@/lib/posts';
+
+const root = process.cwd();
+const assetOrigin = new URL(ASSETS_URL).origin;
+
+let server: ChildProcess | undefined;
+let browser: Browser | undefined;
+let context: BrowserContext;
+
+function freePort(): Promise<number> {
+  const { promise, resolve, reject } = Promise.withResolvers<number>();
+  const probe = createServer();
+  probe.once('error', reject);
+  probe.listen(0, '127.0.0.1', () => {
+    const address = probe.address();
+    probe.close(() =>
+      typeof address === 'object' && address
+        ? resolve(address.port)
+        : reject(new Error('no port'))
+    );
+  });
+  return promise;
+}
+
+/** What `next start` wrote to stderr, printed when a test fails. */
+let serverStderr = '';
+let anyFailed = false;
+
+async function startServer(port: number): Promise<string> {
+  const base = `http://127.0.0.1:${port}`;
+  let exited: string | null = null;
+  server = spawn(
+    process.execPath,
+    [
+      join(root, 'node_modules/next/dist/bin/next'),
+      'start',
+      '-H',
+      '127.0.0.1',
+      '-p',
+      String(port),
+    ],
+    {
+      cwd: root,
+      env: {
+        ...process.env,
+        NODE_ENV: 'production',
+        KEYSTATIC_SESSION_SECRET: randomBytes(32).toString('hex'),
+        KEYSTATIC_GITHUB_CLIENT_ID: 'e2e',
+        KEYSTATIC_GITHUB_CLIENT_SECRET: 'e2e',
+        KEYSTATIC_SECRET: randomBytes(32).toString('hex'),
+      },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    }
+  );
+  server.stderr?.on('data', (chunk) => (serverStderr += chunk));
+  server.once('exit', (code, signal) => (exited = `exited with ${signal ?? code}`));
+
+  // A real server process: no event says it is ready, so poll it.
+  const deadline = Date.now() + 60_000;
+  while (Date.now() < deadline) {
+    if (exited) throw new Error(`next start ${exited}:\n${serverStderr}`);
+    try {
+      const res = await fetch(`${base}/`);
+      await res.body?.cancel();
+      return base;
+    } catch {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+  throw new Error(`next start did not answer within 60 s:\n${serverStderr}`);
+}
+
+async function launchBrowser(): Promise<Browser> {
+  if (!process.env.VERCEL) return playwright.launch({ channel: 'chrome' });
+  // Imported only in the Vercel build: loading it rewrites LD_LIBRARY_PATH and
+  // HOME for the Amazon Linux build image, which a local run must not get.
+  const { default: chromium } = await import('@sparticuz/chromium');
+  return playwright.launch({
+    args: chromium.args,
+    executablePath: await chromium.executablePath(),
+  });
+}
+
+before(async () => {
+  const port = await freePort();
+  const base = await startServer(port);
+  browser = await launchBrowser();
+  context = await browser.newContext({ baseURL: base });
+  const siteHost = `127.0.0.1:${port}`;
+  await context.route('**/*', (route) => {
+    const url = new URL(route.request().url());
+    const local = url.host === siteHost && !url.pathname.startsWith('/ingest/');
+    return local || url.origin === assetOrigin
+      ? route.continue()
+      : route.fulfill({ status: 204 });
+  });
+});
+
+afterEach((t) => {
+  // TestContext.passed exists at runtime (Node 24) but not in @types/node yet.
+  if ('passed' in t && t.passed === false) anyFailed = true;
+});
+
+after(async () => {
+  try {
+    await browser?.close();
+  } finally {
+    server?.kill('SIGTERM');
+    if (anyFailed && serverStderr) console.error(`next start stderr:\n${serverStderr}`);
+  }
+});
+
+// Vercel adds its feedback toolbar, a vercel.live script, to preview builds,
+// and the site's CSP blocks it there. Production builds have no toolbar.
+const PREVIEW_TOOLBAR_BLOCKED =
+  /^Loading the script 'https:\/\/vercel\.live\/[^']*' violates the following Content Security Policy directive/;
+
+/** A fresh page that records uncaught errors and console errors. */
+async function openPage(): Promise<{
+  page: Page;
+  pageErrors: string[];
+  consoleErrors: string[];
+}> {
+  const page = await context.newPage();
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(String(err)));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error' && !PREVIEW_TOOLBAR_BLOCKED.test(msg.text()))
+      consoleErrors.push(msg.text());
+  });
+  return { page, pageErrors, consoleErrors };
+}
+
+test('home page renders', async () => {
+  const { page, pageErrors, consoleErrors } = await openPage();
+  const res = await page.goto('/');
+  assert.equal(res?.status(), 200);
+  await page.getByRole('heading', { level: 1, name: SITE_NAME, exact: true }).waitFor();
+  await page.getByRole('heading', { name: 'Recent Posts' }).waitFor();
+  assert.ok((await page.locator('a[href^="/blog/"]').count()) > 0, 'no post links');
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+  await page.close();
+});
+
+test('a post opens from the blog list and its images load', async () => {
+  const { page, pageErrors, consoleErrors } = await openPage();
+  // The newest post may carry an image its pull request just added, which
+  // preview builds do not upload: answer every image with an empty 204 while
+  // it is open, so only the page itself is checked here.
+  const noImage = (route: Route) => route.fulfill({ status: 204 });
+  await page.route('**/_next/image**', noImage);
+  await page.route(`${assetOrigin}/**`, noImage);
+  await page.goto('/blog');
+  const first = page.locator('main a[href^="/blog/"]').first();
+  const href = await first.getAttribute('href');
+  assert.ok(href, 'the blog list links no post');
+  await first.click();
+  await page.waitForURL((url) => url.pathname === href);
+  assert.notEqual((await page.locator('h1').first().innerText()).trim(), '');
+  assert.notEqual((await page.locator('article').first().innerText()).trim(), '');
+  // A client-side navigation fires no load event: wait until the page has
+  // requested everything, so its errors land in this half, not the next.
+  await page.waitForLoadState('networkidle');
+  await page.unrouteAll();
+
+  // The oldest post with a CMS image: a pull request that adds a new image,
+  // which preview builds do not upload, cannot fail this check.
+  const imagePrefix = `](${ASSETS_URL}/i/`;
+  const withImage = (await getPublishedPosts())
+    .reverse()
+    .find(({ slug }) =>
+      readFileSync(join(root, 'content/posts', `${slug}.mdoc`), 'utf8').includes(
+        imagePrefix
+      )
+    );
+  if (withImage) {
+    await page.goto(`/blog/${withImage.slug}`);
+    const images = page.locator('article img');
+    const count = await images.count();
+    assert.ok(count > 0, `/blog/${withImage.slug} shows no image`);
+    for (let i = 0; i < count; i++) {
+      const image = images.nth(i);
+      await image.scrollIntoViewIfNeeded();
+      const loaded = await image.evaluate((el: HTMLImageElement) => {
+        if (el.complete) return el.naturalWidth > 0;
+        const { promise, resolve } = Promise.withResolvers<boolean>();
+        el.addEventListener('load', () => resolve(el.naturalWidth > 0), { once: true });
+        el.addEventListener('error', () => resolve(false), { once: true });
+        return promise;
+      });
+      assert.ok(loaded, `image did not load: ${await image.getAttribute('src')}`);
+    }
+  }
+
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+  await page.close();
+});
+
+test('the CMS is behind the login page', async () => {
+  const { page, pageErrors } = await openPage();
+  await page.goto('/keystatic');
+  const url = new URL(page.url());
+  assert.equal(url.pathname, '/auth/keystatic');
+  assert.equal(url.searchParams.get('next'), '/keystatic');
+  await page.getByRole('heading', { name: 'unlock keystatic' }).waitFor();
+  await page.getByRole('link', { name: 'manage devices' }).waitFor();
+  assert.deepEqual(pageErrors, []);
+  await page.close();
+});

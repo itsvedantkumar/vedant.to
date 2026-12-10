@@ -22,7 +22,7 @@ Cloudflare Workers for scheduled jobs and the old site's archive.
 | `lib/`                       | Content readers, feeds, SEO, env (`lib/env.ts`), input validation  |
 | `content/`                   | Keystatic collections: `posts/`, `daily/` (`.mdoc`), `quotes/`     |
 | `scripts/`                   | Content audit, identity check, image sync, deploy helpers, restore |
-| `ops/worker/`                | Ops Worker: backup and health checks                               |
+| `ops/worker/`                | Ops Worker: backup, health checks, deploy-failure alert            |
 | `legacy/`                    | The archived Framer site and the Worker that serves it             |
 | `tests/`                     | `node:test` suite; `tests/integration/` needs a local Redis        |
 | `site.config.mjs`            | The only home of the name, domains, handles and emails             |
@@ -53,6 +53,7 @@ local mode and writes straight to `content/`; no GitHub credentials are needed.
 | `npm run test:file -- <f>` | One test file                                                 |
 | `npm run test:integration` | Redis integration tests; needs `redis-server` on `PATH`       |
 | `npm run lighthouse`       | Build, then Lighthouse on 4 pages; fails below 0.9 (manual)   |
+| `npm run e2e`              | Browser test of the build; needs `npm run build` and Chrome   |
 | `npm run lint`             | ESLint (next + security), warnings included                   |
 | `npm run typecheck`        | `tsc --noEmit`                                                |
 | `npm run format`           | Prettier over the repo                                        |
@@ -71,19 +72,33 @@ Where they run:
 - **pre-push** (`.githooks/pre-push`): `npm run verify`, then `gitleaks` over the pushed
   commits and `osv-scanner` on the lockfile when they are installed. Skip once with
   `git push --no-verify`.
-- **Vercel build** (`vercel.json`): `npm run check && npm run images:sync && npm run build`.
-  A failing step stops the deploy and the previous deployment keeps serving.
+- **Vercel build** (`vercel.json`):
+  `npm run verify && npm run images:sync && npm run build && npm run e2e`. A failing step
+  stops the deploy and the previous deployment keeps serving. This build is the `Vercel`
+  status check every pull request runs.
 
-There is no other CI. GitHub Actions is not used.
+`npm run e2e` (`tests/e2e/site.test.ts`) starts `next start` on `127.0.0.1` and drives
+headless Chromium through the home page, a blog post with its images and the `/keystatic`
+login gate. It fails on any page error, console error or image of the oldest post with
+asset-host images that does not load; the newest post is checked without its images,
+since a pull request may add one the preview build does not upload.
+Analytics and third-party hosts are answered with an empty response, so it sends nothing
+out. Locally it uses Google Chrome; the Vercel build uses `@sparticuz/chromium`.
+Production builds skip it, so a CMS save is never held back by a browser hiccup; every
+pull request runs it on its preview build.
+
+There is no other CI. GitHub Actions is not used while the GitHub account is locked by a
+billing issue (every job stops before it starts).
 
 ## Publishing
 
 1. Write in `/keystatic` on the live site. In production Keystatic commits to `main` on
    GitHub.
-2. Vercel builds the commit: `check`, then `images:sync`, then `next build`. `postbuild`
-   pings IndexNow on production builds.
-3. If the build fails, the site stays on the previous deploy. The ops Worker's health check
-   reads the latest Production deployment status and emails when it failed.
+2. Vercel builds the commit: `verify`, then `images:sync`, then `next build`. `postbuild`
+   pings IndexNow on production builds; the browser test runs only on preview builds.
+3. If the build fails, the site stays on the previous deploy. GitHub's `deployment_status`
+   webhook tells the ops Worker, which emails within a minute that the change did not go
+   live, with the commit and build log; the health check's deploy poll is the backstop.
 
 Content rules:
 
@@ -152,7 +167,8 @@ Two Cloudflare Workers, both documented in [docs/ops.md](docs/ops.md):
 
 - **Ops Worker** (`npm run ops:deploy`): daily backup of the repo tarball to a private R2
   bucket, mirror of the public assets bucket, health checks four times a day including the
-  latest Production deployment, alert mail through Resend.
+  latest Production deployment, a signed GitHub webhook that mails within a minute when a
+  Production deploy fails, alert mail through Resend.
 - **Legacy Worker** (`npm run legacy:deploy`): serves the old site's archive on its own host.
 
 ## Recovery
@@ -171,8 +187,8 @@ npx --yes vercel@59.11.0 redeploy <production deployment url>
 ```
 
 For a value you already have, pipe it in with `printf '%s' "$VALUE"` instead of `openssl`.
-The new value takes effect with the redeploy. The ops Worker's own secret is
-`RESEND_API_KEY` ([docs/ops.md](docs/ops.md#deploy)).
+The new value takes effect with the redeploy. The ops Worker's own secrets are
+`RESEND_API_KEY` and `GITHUB_WEBHOOK_SECRET` ([docs/ops.md](docs/ops.md#deploy)).
 
 **Restore content from a backup.** Daily snapshots are `backups/repo-YYYY-MM-DD.tar.gz` in
 the private backup bucket, kept 30 days (never fewer than 7).

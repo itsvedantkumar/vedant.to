@@ -9,10 +9,15 @@
 //                        deployment on GitHub; email once when it starts
 //                        failing and once when it recovers.
 //
+// One route, `POST /github`, takes GitHub's `deployment_status` webhook so a
+// failed Production deploy emails within a minute instead of at the next
+// health run. It shares the health state, so the two never mail twice for the
+// same failure. Every other request answers 404.
+//
 // No identity lives here. `scripts/ops-deploy.mjs` derives every var from
 // site.config.mjs and the R2 bucket names from the environment, then deploys
-// with a generated wrangler config. The one secret, RESEND_API_KEY, is set
-// once with `wrangler secret put`.
+// with a generated wrangler config. The two secrets, RESEND_API_KEY and
+// GITHUB_WEBHOOK_SECRET, are set once with `wrangler secret put`.
 //
 // Free-plan limits shape the code: 50 subrequests and 10 ms CPU per run.
 // Every fetch and every R2 call is a subrequest, so the backup run counts
@@ -36,6 +41,10 @@ const KEEP_DAYS = 30;
 const KEEP_MIN = 7; // snapshots that survive pruning however old they are
 const SUBREQUEST_LIMIT = 50;
 const MAX_TARBALL_BYTES = 100 * 1024 * 1024;
+const WEBHOOK_PATH = '/github';
+// A deployment_status payload is a few KB. The cap bounds the CPU an
+// unauthenticated caller can spend: the body is read and hashed only below it.
+const MAX_WEBHOOK_BYTES = 262144;
 
 export default {
   async scheduled(event, env, ctx) {
@@ -48,9 +57,15 @@ export default {
     }
   },
 
-  // The Worker has no route, so this only answers `wrangler dev --test-scheduled`.
-  async fetch() {
-    return new Response('ops worker: cron only', { status: 404 });
+  /**
+   * @param {Request} request
+   * @param {Env} env
+   */
+  async fetch(request, env) {
+    if (request.method === 'POST' && new URL(request.url).pathname === WEBHOOK_PATH) {
+      return handleGitHubWebhook(request, env);
+    }
+    return reply(404, 'not found');
   },
 };
 
@@ -212,50 +227,260 @@ async function runHealth(env) {
   for (const c of checks) if (c) failures.push(c);
   const deploy = await checkDeploy(env);
   const prev = await readState(env);
+  let failedDeploy;
   // A skipped check knows nothing new: carry the last run's deploy verdict so
   // an unreachable GitHub neither raises nor clears the alert.
   if (deploy === DEPLOY_SKIPPED) {
     for (const line of prev.last) if (line.startsWith(DEPLOY_LINE)) failures.push(line);
   } else if (deploy) {
-    failures.push(deploy);
+    failedDeploy = deploy;
+    failures.push(deployLine(deploy));
   }
 
   const now = new Date().toISOString();
-  const failing = failures.length > 0;
-  console.log(JSON.stringify({ job: 'health', failing, failures, at: now }));
-  if (failing === prev.failing) return;
+  console.log(
+    JSON.stringify({ job: 'health', failing: failures.length > 0, failures, at: now })
+  );
+  await settle(env, prev, failures, now, { deploy: failedDeploy });
+}
 
-  const delivered = failing
-    ? await sendAlert(
-        env,
-        `[${env.SITE_HOST}] health check failing`,
-        `${failures.join('\n')}\n\nChecked at ${now}`
-      )
-    : await sendAlert(
-        env,
-        `[${env.SITE_HOST}] health check recovered`,
-        `All checks pass again at ${now}.\nFailing since ${prev.since ?? 'unknown'}.`
+/**
+ * Compare `failures` with the stored state. Mails when the site starts
+ * failing, when it recovers, and when a deploy fails that the stored lines
+ * do not already name (by sha), so each failed deploy is announced once even
+ * while something else is failing. Any other change to the lines is stored
+ * silently, so the poll and the webhook each see the other's latest half.
+ * Returns false only when a needed alert was not delivered: the old state is
+ * then kept so the next run or redelivery tries again.
+ *
+ * @param {Env} env
+ * @param {State} prev
+ * @param {string[]} failures
+ * @param {string} now
+ * @param {{ deploy?: Deploy, deployStatusId?: number }} [applied]
+ *   the failed deploy behind a deploy line, when known, and the webhook
+ *   delivery being applied
+ */
+async function settle(env, prev, failures, now, { deploy, deployStatusId } = {}) {
+  const failing = failures.length > 0;
+  const deploySha = (/** @type {string} */ line) => line.slice(line.lastIndexOf('('));
+  const knownDeploys = new Set(
+    prev.last.filter((line) => line.startsWith(DEPLOY_LINE)).map(deploySha)
+  );
+  const newDeploy = failures.some(
+    (line) => line.startsWith(DEPLOY_LINE) && !knownDeploys.has(deploySha(line))
+  );
+
+  if (failing !== prev.failing || newDeploy) {
+    let subject;
+    let text;
+    if (!failing) {
+      subject = `[${env.SITE_HOST}] health check recovered`;
+      text = `All checks pass again at ${now}.\nFailing since ${prev.since ?? 'unknown'}.`;
+    } else if (failures.every((line) => line.startsWith(DEPLOY_LINE))) {
+      // Written for the owner, not an operator: the live site is fine.
+      subject = `[${env.SITE_HOST}] your latest change did not go live`;
+      const lines = [
+        `The newest version of the site failed to build, so ${env.SITE_HOST} is still showing the previous version. Visitors see nothing broken.`,
+        '',
+      ];
+      if (deploy)
+        lines.push(`Failed commit: https://github.com/${env.REPO}/commit/${deploy.sha}`);
+      if (deploy?.logUrl) lines.push(`Build log: ${deploy.logUrl}`);
+      lines.push(
+        '',
+        'What to do: forward this email to your coding agent, or undo your last change in the CMS and save again.',
+        '',
+        `Checked at ${now}`
       );
-  // An alert that never arrived must not be recorded as sent: keep the old
-  // state so the next run tries again.
-  if (!delivered) return;
-  const next = failing
-    ? { failing: true, since: now, last: failures }
-    : { failing: false, since: null, last: [] };
+      text = lines.join('\n');
+    } else {
+      subject = `[${env.SITE_HOST}] health check failing`;
+      text = `${failures.join('\n')}\n\nChecked at ${now}`;
+    }
+    if (!(await sendAlert(env, subject, text))) return false;
+  }
+
+  /** @type {State} */
+  const next = {
+    failing,
+    since: failing ? (prev.failing ? prev.since : now) : null,
+    last: failures,
+    deployStatusId: deployStatusId ?? prev.deployStatusId,
+  };
+  if (JSON.stringify(next) === JSON.stringify(prev)) return true;
   await env.BACKUPS.put(STATE_KEY, JSON.stringify(next), {
     httpMetadata: { contentType: 'application/json' },
   });
+  return true;
+}
+
+/**
+ * GitHub `deployment_status` webhook. Only a correctly signed event for this
+ * repo's Production environment touches the state; everything else is
+ * refused or acknowledged without effect. GitHub's signature covers only the
+ * body, so a captured delivery stays valid forever: the state keeps the id of
+ * the newest status applied, and a delivery whose id is not newer (a replay,
+ * or one that arrives out of order) is ignored.
+ *
+ * @param {Request} request
+ * @param {Env} env
+ */
+async function handleGitHubWebhook(request, env) {
+  if (!env.GITHUB_WEBHOOK_SECRET) return reply(503, 'webhook secret not configured');
+  // Checked before the body is read, so an unsigned request costs nothing.
+  const signature = /^sha256=([0-9a-f]{64})$/.exec(
+    request.headers.get('x-hub-signature-256') ?? ''
+  );
+  if (!signature) return reply(401, 'bad signature');
+  const declared = Number(request.headers.get('content-length'));
+  if (!(declared > 0 && declared <= MAX_WEBHOOK_BYTES))
+    return reply(413, 'payload too large');
+  const body = await readCapped(request, MAX_WEBHOOK_BYTES);
+  if (!body) return reply(413, 'payload too large');
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(env.GITHUB_WEBHOOK_SECRET),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['verify']
+  );
+  const expected = Uint8Array.from(signature[1].match(/../g) ?? [], (h) =>
+    parseInt(h, 16)
+  );
+  // verify() compares in constant time.
+  if (!(await crypto.subtle.verify('HMAC', key, expected, body))) {
+    return reply(401, 'bad signature');
+  }
+
+  const event = request.headers.get('x-github-event');
+  if (event === 'ping') return reply(200, 'pong');
+  if (event !== 'deployment_status') return reply(202, 'ignored');
+  let payload;
+  try {
+    payload = JSON.parse(new TextDecoder().decode(body));
+  } catch {
+    return reply(400, 'invalid JSON');
+  }
+  if (
+    payload?.repository?.full_name !== env.REPO ||
+    payload?.deployment?.environment !== 'Production'
+  ) {
+    return reply(202, 'ignored');
+  }
+  const status = payload.deployment_status;
+  const state = status?.state;
+  if (state !== 'failure' && state !== 'error' && state !== 'success') {
+    return reply(202, 'ignored');
+  }
+  const sha = payload.deployment.sha;
+  if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) {
+    return reply(400, 'invalid deployment sha');
+  }
+  if (!Number.isSafeInteger(status.id) || status.id <= 0) {
+    return reply(400, 'invalid deployment status id');
+  }
+  const logUrl = status.log_url || status.target_url;
+  const outcome = await recordDeploy(env, status.id, {
+    sha,
+    state,
+    logUrl: typeof logUrl === 'string' ? logUrl : null,
+  });
+  if (outcome === 'stale')
+    return reply(202, 'ignored: not newer than the last applied status');
+  return outcome === 'delivered' ? reply(200, 'ok') : reply(500, 'alert not delivered');
+}
+
+/**
+ * Apply one Production deploy result to the stored health state: replace the
+ * deploy line, keep any failing route lines. A status id not newer than the
+ * stored one is `stale` and changes nothing.
+ *
+ * @param {Env} env
+ * @param {number} statusId
+ * @param {Deploy} deploy
+ * @returns {Promise<'stale' | 'delivered' | 'undelivered'>}
+ */
+async function recordDeploy(env, statusId, deploy) {
+  const prev = await readState(env);
+  if (prev.deployStatusId !== null && statusId <= prev.deployStatusId) return 'stale';
+  const failing = deploy.state === 'failure' || deploy.state === 'error';
+  const failures = prev.last.filter((line) => !line.startsWith(DEPLOY_LINE));
+  if (failing) failures.push(deployLine(deploy));
+  const now = new Date().toISOString();
+  console.log(
+    JSON.stringify({
+      job: 'deploy-webhook',
+      state: deploy.state,
+      sha: deploy.sha,
+      at: now,
+    })
+  );
+  const delivered = await settle(env, prev, failures, now, {
+    deploy: failing ? deploy : undefined,
+    deployStatusId: statusId,
+  });
+  return delivered ? 'delivered' : 'undelivered';
+}
+
+/**
+ * The body as bytes, or null once it grows past `limit`, whatever
+ * content-length claimed.
+ *
+ * @param {Request} request
+ * @param {number} limit
+ */
+async function readCapped(request, limit) {
+  if (!request.body) return new Uint8Array(0);
+  const reader = request.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+/** @param {number} status @param {string} text */
+function reply(status, text) {
+  return new Response(text, { status });
 }
 
 const DEPLOY_LINE = 'deploy: ';
 const DEPLOY_SKIPPED = Symbol('deploy check skipped');
 
 /**
- * The latest Production deployment on GitHub, as a failing line when its
- * newest status is `failure` or `error`, else null. A failed build leaves the
+ * The stored failing line for a deploy. Its format is part of the stored
+ * state, so a change here must keep old lines recognisable by DEPLOY_LINE.
+ *
+ * @param {Deploy} deploy
+ */
+function deployLine(deploy) {
+  return `${DEPLOY_LINE}latest Production deployment ${deploy.state} (${deploy.sha.slice(0, 7)})`;
+}
+
+/**
+ * The latest Production deployment on GitHub, as a Deploy when its newest
+ * status is `failure` or `error`, else null. A failed build leaves the
  * previous deploy serving, so the route probes cannot see it. Anything but a
  * 200 from GitHub returns DEPLOY_SKIPPED: its rate limit is not the site
  * failing, and not proof the deploy recovered either.
+ *
+ * @param {Env} env
+ * @returns {Promise<Deploy | null | typeof DEPLOY_SKIPPED>}
  */
 async function checkDeploy(env) {
   const api = `https://api.github.com/repos/${env.REPO}`;
@@ -281,17 +506,31 @@ async function checkDeploy(env) {
     if (res.status !== 200) throw new Error(`statuses ${res.status}`);
     const [status] = await res.json();
     if (status?.state !== 'failure' && status?.state !== 'error') return null;
-    return `${DEPLOY_LINE}latest Production deployment ${status.state} (${String(deployment.sha).slice(0, 7)})`;
+    const logUrl = status.log_url || status.target_url;
+    return {
+      sha: String(deployment.sha),
+      state: status.state,
+      logUrl: typeof logUrl === 'string' ? logUrl : null,
+    };
   } catch (err) {
     console.warn(`deploy check skipped: ${message(err)}`);
     return DEPLOY_SKIPPED;
   }
 }
 
+/**
+ * The stored health state, normalised. Key order matches what `settle`
+ * builds, so the two compare as JSON.
+ *
+ * @param {Env} env
+ * @returns {Promise<State>}
+ */
 async function readState(env) {
+  /** @type {State} */
+  const empty = { failing: false, since: null, last: [], deployStatusId: null };
   try {
     const obj = await env.BACKUPS.get(STATE_KEY);
-    if (!obj) return { failing: false, since: null, last: [] };
+    if (!obj) return empty;
     const parsed = await obj.json();
     return {
       failing: Boolean(parsed.failing),
@@ -299,9 +538,12 @@ async function readState(env) {
       last: Array.isArray(parsed.last)
         ? parsed.last.filter((line) => typeof line === 'string')
         : [],
+      deployStatusId: Number.isSafeInteger(parsed.deployStatusId)
+        ? parsed.deployStatusId
+        : null,
     };
   } catch {
-    return { failing: false, since: null, last: [] };
+    return empty;
   }
 }
 
@@ -347,4 +589,21 @@ function message(err) {
  * @property {string} ALERT_FROM verified Resend sender
  * @property {string} ALERT_TO   securityContact from site.config
  * @property {string} [RESEND_API_KEY] secret
+ * @property {string} [GITHUB_WEBHOOK_SECRET] secret, shared with the repo's
+ *   `deployment_status` webhook; without it `POST /github` answers 503
+ */
+
+/**
+ * @typedef {object} Deploy
+ * @property {string} sha       full commit sha
+ * @property {string} state     `failure`, `error` or `success`
+ * @property {string | null} logUrl build log, when GitHub has one
+ */
+
+/**
+ * @typedef {object} State  `health/state.json` in the backup bucket
+ * @property {boolean} failing
+ * @property {string | null} since  when the current failure started
+ * @property {string[]} last        the failing lines, route and deploy
+ * @property {number | null} deployStatusId newest webhook status applied
  */
