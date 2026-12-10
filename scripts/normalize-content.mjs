@@ -2,8 +2,10 @@
 /**
  * normalize-content.mjs
  *
- * Fixes Markdown patterns in .mdoc files that cause Keystatic's
- * "Unknown inline node type: paragraph" validation error:
+ * Repairs hand-edited .mdoc files that Keystatic cannot read back (the ones
+ * `scripts/audit-content.mjs` rejects). Files the audit accepts are never
+ * touched, so Markdoc the CMS wrote (nested lists, soft breaks) stays as is.
+ * In a failing file:
  *
  * 1. Loose lists (blank lines between same-level list items) → tightened
  * 2. Multi-paragraph list items (indented continuations) → merged into one line
@@ -11,27 +13,25 @@
  * 4. Nested sub-lists inside list items → merged into parent with " — " separator
  *
  * Usage:
- *   node scripts/normalize-content.mjs          # mutate files in place
- *   node scripts/normalize-content.mjs --dry    # report only, no writes
+ *   node scripts/normalize-content.mjs                # mutate failing files in place
+ *   node scripts/normalize-content.mjs --dry          # report only, no writes
+ *   node scripts/normalize-content.mjs --root <dir>   # another tree
  */
 
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.resolve(__dirname, '..');
-const DRY = process.argv.includes('--dry');
-const CONTENT_DIR = path.join(ROOT, 'content');
-
 import {
   isListItem,
   listItemIndent,
   isBlank,
   splitMdoc,
-  findMdocFiles,
   splitByFencedCode,
 } from './lib/mdoc-utils.mjs';
+import { auditContent } from './audit-content.mjs';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 /**
  * Fix loose lists and multi-paragraph list items.
@@ -183,37 +183,50 @@ function normalizeBody(body) {
 
 // ── main ───────────────────────────────────────────────────────────────────
 
-const files = findMdocFiles(CONTENT_DIR);
-let checked = 0;
-let fixed = 0;
-let errors = 0;
+/**
+ * Rewrites the .mdoc files under `root` that the content audit rejects.
+ * Returns the process exit code: 1 when a file could not be processed.
+ * @param {{ root?: string, dry?: boolean }} [options]
+ */
+export async function main({
+  root = REPO_ROOT,
+  dry = process.argv.includes('--dry'),
+} = {}) {
+  const { issues } = await auditContent(root);
+  const failing = [...new Set(issues.map((i) => i.file))].filter((f) =>
+    f.endsWith('.mdoc')
+  );
+  let fixed = 0;
+  let errors = 0;
 
-for (const file of files) {
-  checked++;
-  try {
-    const raw = fs.readFileSync(file, 'utf8');
-    const { frontmatter, body } = splitMdoc(raw);
-    const normalizedBody = normalizeBody(body);
-
-    if (normalizedBody === body) continue;
-
-    fixed++;
-    const rel = path.relative(ROOT, file);
-
-    if (DRY) {
-      console.log(`[dry] would fix: ${rel}`);
-    } else {
-      fs.writeFileSync(file, frontmatter + normalizedBody, 'utf8');
-      console.log(`fixed: ${rel}`);
+  for (const rel of failing) {
+    const file = path.join(root, rel);
+    try {
+      const { frontmatter, body } = splitMdoc(fs.readFileSync(file, 'utf8'));
+      const normalizedBody = normalizeBody(body);
+      if (normalizedBody === body) continue;
+      fixed++;
+      if (dry) {
+        console.log(`[dry] would fix: ${rel}`);
+      } else {
+        fs.writeFileSync(file, frontmatter + normalizedBody, 'utf8');
+        console.log(`fixed: ${rel}`);
+      }
+    } catch (err) {
+      errors++;
+      console.error(`error processing ${rel}: ${err.message}`);
     }
-  } catch (err) {
-    errors++;
-    console.error(`error processing ${path.relative(ROOT, file)}: ${err.message}`);
   }
+
+  console.log(
+    `normalize-content: ${failing.length} failing file(s), fixed ${fixed}${errors ? `, ${errors} error(s)` : ''}`
+  );
+  return errors > 0 ? 1 : 0;
 }
 
-console.log(
-  `normalize-content: checked ${checked} file(s), fixed ${fixed}${errors ? `, ${errors} error(s)` : ''}`
-);
-
-if (errors > 0) process.exit(1);
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const rootFlag = process.argv.indexOf('--root');
+  process.exitCode = await main(
+    rootFlag === -1 ? {} : { root: path.resolve(process.argv[rootFlag + 1]) }
+  );
+}
