@@ -31,7 +31,14 @@ const config = [
   // touch the posts and daily collections (their getPublished* helpers filter
   // drafts and undated entries), and only lib/reader.ts builds a reader.
   {
-    ignores: ['lib/posts.ts', 'lib/daily.ts', 'lib/reader.ts'],
+    // scripts/audit-content.mjs is the content gate: it reads every entry,
+    // drafts included, with its own reader over any root it is given.
+    ignores: [
+      'lib/posts.ts',
+      'lib/daily.ts',
+      'lib/reader.ts',
+      'scripts/audit-content.mjs',
+    ],
     rules: {
       'no-restricted-syntax': [
         'error',
