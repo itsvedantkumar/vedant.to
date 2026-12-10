@@ -46,20 +46,29 @@ still building counts as recovered.
 The same deploy line arrives within a minute through GitHub's `deployment_status` webhook,
 which posts to `https://<worker>.<account subdomain>.workers.dev/github`. The Worker answers:
 
-| Request                                                                               | Answer |
-| ------------------------------------------------------------------------------------- | ------ |
-| `GITHUB_WEBHOOK_SECRET` not set                                                       | 503    |
-| `content-length` missing, zero or over 262,144 bytes, or a body longer than that      | 413    |
-| `x-hub-signature-256` missing or not the HMAC-SHA256 of the body with the secret      | 401    |
-| `ping`                                                                                | 200    |
-| any other event, another repo, a non-`Production` environment, a pending/queued state | 202    |
-| `failure`, `error` or `success` of a `Production` deployment of this repo             | 200    |
-| the alert that change needed was not accepted by Resend                               | 500    |
+| Request                                                                                         | Answer |
+| ----------------------------------------------------------------------------------------------- | ------ |
+| `GITHUB_WEBHOOK_SECRET` not set                                                                 | 503    |
+| `x-hub-signature-256` missing or malformed (checked before the body is read)                    | 401    |
+| `content-length` missing, zero or over 262,144 bytes, or a body longer than that                | 413    |
+| signature is not the HMAC-SHA256 of the body with the secret                                    | 401    |
+| `ping`                                                                                          | 200    |
+| any other event, another repo, a non-`Production` environment, a pending/queued state           | 202    |
+| body is not JSON                                                                                | 400    |
+| deployment sha is not 40 hex characters, or `deployment_status.id` is not a positive integer    | 400    |
+| `deployment_status.id` not newer than the newest one applied (a replay or out-of-order arrival) | 202    |
+| `failure`, `error` or `success` of a `Production` deployment of this repo                       | 200    |
+| the alert that change needed was not accepted by Resend                                         | 500    |
 
-The 6-hourly poll stays as the backstop when a delivery is lost; the two share
-`health/state.json`, so a failure is mailed once whichever sees it first, and a repeated
-delivery sends nothing. GitHub does not retry a failed delivery on its own: after a 500,
-redeliver it from the webhook's page in the repo settings.
+The 6-hourly poll stays as the backstop when a delivery is lost. The two share
+`health/state.json`: every change to the failing lines is stored, mails go out when the site
+starts failing, when it recovers, and once for each newly failed deploy (by commit), so a
+failure is mailed once whichever sees it first and a repeated delivery sends nothing. The
+state also keeps `deployStatusId`, the newest `deployment_status.id` applied; GitHub's
+signature covers only the body, so an old signed delivery replayed later, or one arriving
+out of order, is answered 202 and changes nothing. After a 500 nothing is stored, so the next
+health run retries the alert; redelivering that same delivery from the webhook's page in the
+repo settings works too, while redelivering an older one is ignored.
 
 When every failing line is a deploy line, the mail is written for the site owner rather
 than an operator: subject `[<host>] your latest change did not go live`, a sentence saying
