@@ -60,7 +60,9 @@ local mode and writes straight to `content/`; no GitHub credentials are needed.
 
 The content audit (`scripts/audit-content.mjs`) is the gate for what the CMS saves: it fails
 on any entry Keystatic cannot read back and on a CMS image whose file is missing from
-`public/images/`. Details under [Publishing](#publishing).
+`public/images/`. `images:sync` fails on any image the site cannot show. The CMS fields apply
+the same rules on Save, and `tests/cms-contract.test.ts` proves the two agree. Details under
+[Publishing](#publishing).
 
 Where they run:
 
@@ -97,11 +99,20 @@ Content rules:
 - Redirects for renamed and archived posts (`lib/legacy-redirects.mjs`) follow the live
   slugs, so creating, renaming or deleting an entry never breaks the build.
 - Quotes have no draft flag. Everything in `content/quotes/` is public.
+- The CMS refuses to save what the build could not publish, with a message under the field
+  (`lib/cms-fields.mjs`): an image that is not PNG, JPEG, WebP or GIF (by extension and by
+  content, so a renamed HEIC is caught), an image whose file name Keystatic cannot write back
+  (such as `photo (1).png`), and a body Keystatic cannot read back after saving (a list item
+  that starts with `-`, `+` or a number and a dot like `1986.`, or text like `{% x %}`).
 
 Images: Keystatic stores uploads under `public/images/{posts,daily}/` and references them on
-the asset host as `/i/<path>`. The production build converts each to WebP and uploads it to
-R2 (`npm run images:sync`, mapping in `lib/asset-path.mjs`); the renderer serves `.png`,
-`.jpg` and `.jpeg` references as `.webp`. Preview builds skip the upload. Running it locally
+the asset host as `/i/<path>`. Accepted formats are PNG, JPEG, WebP and GIF; HEIC, AVIF,
+TIFF, BMP and SVG are refused (export them as JPEG or PNG). Every build checks each file with
+the CMS's rule (`imageProblem` in `lib/asset-path.mjs`), then converts PNG and JPEG to
+upright WebP and uploads to R2 (`npm run images:sync`, mapping in `lib/asset-path.mjs`); the
+renderer serves `.png`, `.jpg` and `.jpeg` references as `.webp`. Preview builds without
+`R2_*` credentials do a dry run: they check and convert every image and upload nothing, so a
+broken image fails the pull request instead of the production deploy. Running it locally
 needs the `R2_*` variables. The originals stay in the repo even after they are on the asset
 host: the CMS needs them to reopen a post, and replaces any image whose file is missing with
 the text "Missing image" on the next save.

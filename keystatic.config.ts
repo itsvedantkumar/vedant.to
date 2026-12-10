@@ -1,5 +1,6 @@
 import { config, fields, collection } from '@keystatic/core';
 import { site } from './site.config.mjs';
+import { publishableDocument, publishableImage } from './lib/cms-fields.mjs';
 
 // Derived from site.assetsUrl; both posts and daily collections share this publicPath.
 const ASSETS_PUBLIC_PATH = `${site.assetsUrl}/i/`;
@@ -10,21 +11,25 @@ const draftField = fields.checkbox({
   defaultValue: false,
 });
 
+// The body and cover refuse, on Save, anything the build could not publish
+// (lib/cms-fields.mjs), so a CMS save cannot break the deploy.
 function makeDocumentField(imageDir: string) {
-  return fields.document({
-    label: 'Content',
-    formatting: {
-      headingLevels: [2, 3, 4],
-      inlineMarks: true,
-      listTypes: true,
-      blockTypes: true,
-      alignment: true,
-      softBreaks: true,
-    },
-    dividers: true,
-    links: true,
-    images: { directory: imageDir, publicPath: ASSETS_PUBLIC_PATH },
-  });
+  return publishableDocument(
+    fields.document({
+      label: 'Content',
+      formatting: {
+        headingLevels: [2, 3, 4],
+        inlineMarks: true,
+        listTypes: true,
+        blockTypes: true,
+        alignment: true,
+        softBreaks: true,
+      },
+      dividers: true,
+      links: true,
+      images: { directory: imageDir, publicPath: ASSETS_PUBLIC_PATH },
+    })
+  );
 }
 
 export default config({
@@ -82,11 +87,13 @@ export default config({
           label: 'Excerpt',
           multiline: true,
         }),
-        coverImage: fields.image({
-          label: 'Cover Image',
-          directory: 'public/images/posts',
-          publicPath: ASSETS_PUBLIC_PATH,
-        }),
+        coverImage: publishableImage(
+          fields.image({
+            label: 'Cover Image',
+            directory: 'public/images/posts',
+            publicPath: ASSETS_PUBLIC_PATH,
+          })
+        ),
         content: makeDocumentField('public/images/posts'),
       },
     }),
