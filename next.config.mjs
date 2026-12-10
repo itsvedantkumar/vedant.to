@@ -1,6 +1,4 @@
-import { readdirSync } from 'node:fs';
-
-import { contentRedirects } from './lib/legacy-redirects.mjs';
+import { contentRedirectsIn } from './lib/legacy-redirects.mjs';
 import { escapeRegExp } from './scripts/regex.mjs';
 import { assetsHost, site, siteHost } from './site.config.mjs';
 
@@ -33,11 +31,6 @@ const PUBLIC_CSP = [
 // Same on the public site and the CMS: neither uses any of these features.
 const PERMISSIONS_POLICY =
   'camera=(), microphone=(), geolocation=(), interest-cohort=(), browsing-topics=(), payment=(), usb=()';
-
-const slugsIn = (dir, ext) =>
-  readdirSync(new URL(dir, import.meta.url))
-    .filter((f) => f.endsWith(ext))
-    .map((f) => f.slice(0, -ext.length));
 
 /** @type {import('next').NextConfig} */
 export default {
@@ -75,12 +68,7 @@ export default {
         destination: 'https://calendar.app.google/nB6tr8kyTD2mwkCa8',
         permanent: false,
       },
-      ...contentRedirects({
-        posts: new Set(slugsIn('./content/posts/', '.mdoc')),
-        daily: new Set(slugsIn('./content/daily/', '.mdoc')),
-        legacyPosts: slugsIn('./legacy/site/blog/', '.html'),
-        legacyUrl: site.legacyUrl,
-      }),
+      ...contentRedirectsIn(new URL('./', import.meta.url), site.legacyUrl),
     ];
   },
   // PostHog reverse proxy. instrumentation-client.ts sends to /ingest, which

@@ -1,15 +1,24 @@
 // Covers the redirects in next.config.mjs as Next itself loads, validates and
 // matches them: every URL of the archived Framer blog either still reaches its
 // post or lands on the archive, no redirect hides a live page, and production
-// answers on one host only. Run against the real content/ and legacy/ trees,
-// so migrating a post or adding one keeps being checked, and against fixture
-// slug lists for content the CMS could create, rename or delete.
-import { test } from 'node:test';
+// answers on one host only. The tree checks run against the real content/ and
+// legacy/ trees, so migrating a post or adding one keeps being checked, and
+// against a fixture tree the CMS could produce (a post migrated under a slug
+// with ’, every daily entry deleted). Fixture slug lists cover renames.
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { readdirSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import nextConfig from '../next.config.mjs';
-import { contentRedirects, LEGACY_RENAMES } from '../lib/legacy-redirects.mjs';
+import {
+  contentRedirects,
+  contentRedirectsIn,
+  LEGACY_RENAMES,
+  slugsIn,
+} from '../lib/legacy-redirects.mjs';
 import { LEGACY_URL, SITE_HOST, SITE_URL } from '@/lib/constants';
 
 const require = createRequire(import.meta.url);
@@ -29,13 +38,44 @@ type Route = {
   match: (pathname: string) => false | Record<string, string>;
 };
 
-const slugs = (dir: string, ext: string) =>
-  readdirSync(new URL(`../${dir}/`, import.meta.url))
-    .filter((f) => f.endsWith(ext))
-    .map((f) => f.slice(0, -ext.length));
+/** The legacy, post and daily slugs of the tree under `root`. */
+function treeSlugs(root: URL) {
+  return {
+    legacy: slugsIn(new URL('legacy/site/blog/', root), '.html'),
+    posts: new Set(slugsIn(new URL('content/posts/', root), '.mdoc')),
+    daily: new Set(slugsIn(new URL('content/daily/', root), '.mdoc')),
+  };
+}
 
-const legacySlugs = slugs('legacy/site/blog', '.html');
-const postSlugs = new Set(slugs('content/posts', '.mdoc'));
+const repo = treeSlugs(new URL('../', import.meta.url));
+
+// The archived blog's slugs, one post migrated under a slug with ’ plus the
+// first rename target, and no content/daily/ (git drops an empty directory
+// once the CMS deletes the last daily entry).
+const fixtureRoot = pathToFileURL(mkdtempSync(join(tmpdir(), 'redirects-tree-')) + '/');
+after(() => rmSync(fixtureRoot, { recursive: true, force: true }));
+const apostropheSlug = repo.legacy.find((s) => s.includes('’'));
+assert.ok(apostropheSlug, 'fixture: a legacy slug with ’ exists');
+mkdirSync(new URL('legacy/site/blog/', fixtureRoot), { recursive: true });
+mkdirSync(new URL('content/posts/', fixtureRoot), { recursive: true });
+for (const slug of repo.legacy) {
+  writeFileSync(join(fileURLToPath(fixtureRoot), 'legacy/site/blog', `${slug}.html`), '');
+}
+for (const slug of [apostropheSlug, Object.values(LEGACY_RENAMES.blog)[0]]) {
+  writeFileSync(join(fileURLToPath(fixtureRoot), 'content/posts', `${slug}.mdoc`), '');
+}
+
+const trees = [
+  { name: 'repo', root: new URL('../', import.meta.url), config: nextConfig },
+  {
+    name: 'fixture: ’ post live, no content/daily/',
+    root: fixtureRoot,
+    config: {
+      ...nextConfig,
+      redirects: async () => contentRedirectsIn(fixtureRoot, LEGACY_URL),
+    },
+  },
+];
 
 async function loadRedirects(vercelEnv?: string, config = nextConfig): Promise<Route[]> {
   if (vercelEnv) process.env.VERCEL_ENV = vercelEnv;
@@ -79,51 +119,63 @@ function resolve(routes: Route[], pathname: string, host = SITE_HOST) {
 const wirePath = (prefix: string, slug: string) =>
   new URL(`${prefix}/${slug}`, SITE_URL).pathname;
 
-test('a rename whose target is live and source is not 308s to the target', async () => {
-  const routes = await loadRedirects();
-  const live = { blog: postSlugs, daily: new Set(slugs('content/daily', '.mdoc')) };
-  for (const section of ['blog', 'daily'] as const) {
-    for (const [from, to] of Object.entries(LEGACY_RENAMES[section])) {
-      if (!live[section].has(to) || live[section].has(from)) continue;
-      assert.deepEqual(resolve(routes, `/${section}/${from}`), {
-        status: 308,
-        location: `/${section}/${to}`,
-      });
+for (const tree of trees) {
+  test(`a rename whose target is live and source is not 308s to the target (${tree.name})`, async () => {
+    const routes = await loadRedirects(undefined, tree.config);
+    const { posts, daily } = treeSlugs(tree.root);
+    const live = { blog: posts, daily };
+    for (const section of ['blog', 'daily'] as const) {
+      for (const [from, to] of Object.entries(LEGACY_RENAMES[section])) {
+        if (!live[section].has(to) || live[section].has(from)) continue;
+        assert.deepEqual(resolve(routes, `/${section}/${from}`), {
+          status: 308,
+          location: `/${section}/${to}`,
+        });
+      }
     }
-  }
-});
+  });
 
-test('every legacy post without a live post redirects; renames point at a live post', async () => {
-  const routes = await loadRedirects();
-  assert.ok(
-    legacySlugs.some((s) => s.includes('’')),
-    'fixture: a slug with ’ exists'
-  );
-  assert.ok(
-    legacySlugs.some((s) => s.includes('(')),
-    'fixture: a slug with ( exists'
-  );
-  for (const slug of legacySlugs.filter((s) => !postSlugs.has(s))) {
-    const res = resolve(routes, wirePath('/blog', slug));
-    assert.ok(res, `/blog/${slug} has no redirect`);
-    if (res.status === 308) {
-      const target = res.location.replace(/^\/blog\//, '');
-      assert.ok(postSlugs.has(target), `/blog/${slug} renames to missing post ${target}`);
-      continue;
+  test(`every legacy post without a live post redirects; renames point at a live post (${tree.name})`, async () => {
+    const routes = await loadRedirects(undefined, tree.config);
+    const { legacy, posts } = treeSlugs(tree.root);
+    assert.ok(
+      legacy.some((s) => s.includes('(')),
+      'fixture: a slug with ( exists'
+    );
+    for (const slug of legacy.filter((s) => !posts.has(s))) {
+      const res = resolve(routes, wirePath('/blog', slug));
+      assert.ok(res, `/blog/${slug} has no redirect`);
+      if (res.status === 308) {
+        const target = res.location.replace(/^\/blog\//, '');
+        assert.ok(posts.has(target), `/blog/${slug} renames to missing post ${target}`);
+        continue;
+      }
+      assert.equal(res.status, 307, `/blog/${slug}`);
+      const url = new URL(res.location);
+      assert.equal(url.origin, LEGACY_URL, `/blog/${slug}`);
+      assert.equal(decodeURIComponent(url.pathname), `/blog/${slug}`);
     }
-    assert.equal(res.status, 307, `/blog/${slug}`);
-    const url = new URL(res.location);
-    assert.equal(url.origin, LEGACY_URL, `/blog/${slug}`);
-    assert.equal(decodeURIComponent(url.pathname), `/blog/${slug}`);
-  }
-});
+  });
 
-test('a slug with ’ also redirects when the router sees the decoded path', async () => {
-  const routes = await loadRedirects();
-  for (const slug of legacySlugs.filter((s) => s.includes('’'))) {
-    assert.equal(resolve(routes, `/blog/${slug}`)?.status, 307, slug);
-  }
-});
+  test(`a slug with ’ also redirects when the router sees the decoded path (${tree.name})`, async () => {
+    const routes = await loadRedirects(undefined, tree.config);
+    const { legacy, posts } = treeSlugs(tree.root);
+    for (const slug of legacy.filter((s) => s.includes('’') && !posts.has(s))) {
+      assert.equal(resolve(routes, `/blog/${slug}`)?.status, 307, slug);
+    }
+  });
+
+  test(`no redirect shadows a live post or daily entry (${tree.name})`, async () => {
+    const routes = await loadRedirects(undefined, tree.config);
+    const { posts, daily } = treeSlugs(tree.root);
+    for (const slug of posts) {
+      assert.equal(resolve(routes, wirePath('/blog', slug)), null, `/blog/${slug}`);
+    }
+    for (const slug of daily) {
+      assert.equal(resolve(routes, wirePath('/daily', slug)), null, `/daily/${slug}`);
+    }
+  });
+}
 
 test('poetry, index and poems, 307s to the archive', async () => {
   const routes = await loadRedirects();
@@ -135,16 +187,6 @@ test('poetry, index and poems, 307s to the archive', async () => {
     status: 307,
     location: `${LEGACY_URL}/poetry/the-mask`,
   });
-});
-
-test('no redirect shadows a live post or daily entry', async () => {
-  const routes = await loadRedirects();
-  for (const slug of postSlugs) {
-    assert.equal(resolve(routes, wirePath('/blog', slug)), null, `/blog/${slug}`);
-  }
-  for (const slug of slugs('content/daily', '.mdoc')) {
-    assert.equal(resolve(routes, wirePath('/daily', slug)), null, `/daily/${slug}`);
-  }
 });
 
 test('production 308s any other host to the canonical host, path kept', async () => {
