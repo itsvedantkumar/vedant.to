@@ -36,8 +36,13 @@ function checkIdentity(rel: string): number | null {
 
 test('a CMS upload whose metadata names the owner passes', () => {
   assert.equal(checkIdentity('public/images/posts/a/photo.gif'), 0);
+  assert.equal(checkIdentity('public/images/daily/a/photo.gif'), 0);
 });
 
 test('the same bytes in code fail', () => {
   assert.equal(checkIdentity('lib/leak.ts'), 1);
+});
+
+test('a text file under public/images outside the CMS directories fails', () => {
+  assert.equal(checkIdentity('public/images/other/leak.txt'), 1);
 });
