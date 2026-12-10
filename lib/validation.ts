@@ -18,6 +18,7 @@ import type {
   AuthenticationResponseJSON,
   RegistrationResponseJSON,
 } from '@simplewebauthn/server';
+import { isCalendarDay } from '@/lib/diary/day';
 
 // --- result type -------------------------------------------------------------
 
@@ -245,4 +246,75 @@ export const whisperBodySchema = z.object({
   token: z.string().max(1024).optional(),
   quizAnswer: z.string().max(1024).optional(),
   quizOnly: z.boolean().optional(),
+});
+
+// --- diary -------------------------------------------------------------------
+
+/**
+ * Everything the diary stores is ciphertext made in the browser
+ * (lib/diary/crypto.mjs), so the server can check shape and size only. Exact
+ * lengths where the plaintext is fixed: a 12-byte IV is 16 base64url
+ * characters, a wrapped 32-byte key with its tag 64, a P-256 point 87.
+ */
+const B64U = /^[A-Za-z0-9_-]*$/;
+const b64uExact = (n: number) => z.string().length(n).regex(B64U);
+const b64uUpTo = (max: number) => z.string().min(1).max(max).regex(B64U);
+const epochMs = z.number().int().min(0).max(8.64e15);
+
+/** Base64url ciphertext of one page; ~1 MB of editor JSON. */
+export const DIARY_ENTRY_CT_MAX = 1_400_000;
+/** Bytes a diary request body may carry: one page plus its preview and framing. */
+export const DIARY_BODY_MAX = 1_500_000;
+
+export const diaryKeyWrapSchema = z.object({
+  v: z.literal(1),
+  iv: b64uExact(16),
+  ct: b64uExact(64),
+  at: epochMs,
+});
+
+export const diaryRecoverySchema = z.object({
+  v: z.literal(1),
+  kid: b64uExact(16),
+  epk: b64uExact(87),
+  iv: b64uExact(16),
+  ct: b64uExact(64),
+  at: epochMs,
+});
+
+export const diarySealedSchema = (max: number) =>
+  z.object({ iv: b64uExact(16), ct: b64uUpTo(max) });
+
+export const diaryInitBodySchema = z.object({
+  wrap: diaryKeyWrapSchema,
+  recovery: diaryRecoverySchema,
+});
+
+export const diaryKeyBodySchema = z.object({ wrap: diaryKeyWrapSchema });
+
+export const diaryEntryBodySchema = z.object({
+  /** The revision this save was based on; 0 for a page never saved. */
+  base: z
+    .number()
+    .int()
+    .min(0)
+    .max(2 ** 31 - 1),
+  iv: b64uExact(16),
+  ct: b64uUpTo(DIARY_ENTRY_CT_MAX),
+  preview: diarySealedSchema(1024),
+});
+
+export const diaryDaySchema = z.string().refine(isCalendarDay, 'not a calendar day');
+
+/** One row of the days index: revision, last save (ms), sealed preview. */
+export const diaryIndexEntrySchema = z.object({
+  n: z.number().int().min(1),
+  u: epochMs,
+  p: diarySealedSchema(1024),
+});
+
+export const diaryStoredBodySchema = z.object({
+  v: z.literal(1),
+  iv: b64uExact(16),
+  ct: b64uUpTo(DIARY_ENTRY_CT_MAX),
 });

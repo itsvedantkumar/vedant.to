@@ -1,11 +1,14 @@
 /**
- * Relying-party identity + capability checks for the /keystatic passkey gate.
- * Node runtime only (imported by app/api/auth/**).
+ * Relying-party identity + capability checks for the /keystatic passkey gate
+ * and the diary unlock. Node runtime only (imported by app/api/auth/** and
+ * app/api/diary/**).
  */
 
 import { redis } from '@/lib/redis';
 import { authEnv, runtimeEnv } from '@/lib/env';
 import { SITE_HOST, SITE_NAME } from '@/lib/constants';
+import { DIARY_DEV_HOST } from '@/lib/diary/headers.mjs';
+import { diaryOrigin } from '@/lib/diary/host';
 
 const PROD_RP_ID = authEnv().KEYSTATIC_RP_ID || SITE_HOST;
 
@@ -55,6 +58,22 @@ export function getRelyingParty(req: {
     rpName,
     origins: ['http://localhost:3000', 'http://localhost:3001'],
   };
+}
+
+/**
+ * The diary's relying party: the same rpID as the CMS in production, so the
+ * owner's existing passkeys work, but the diary origin is the ONLY expected
+ * origin. An assertion made on the site origin is refused here, and one made
+ * on the diary origin is refused by getRelyingParty. Null off the diary host.
+ * Outside production the diary is diary.localhost, its own rpID there.
+ */
+export function getDiaryRelyingParty(req: {
+  headers: { get(name: string): string | null };
+}): RelyingParty | null {
+  const origin = diaryOrigin(req);
+  if (!origin) return null;
+  const rpID = runtimeEnv().VERCEL_ENV === 'production' ? PROD_RP_ID : DIARY_DEV_HOST;
+  return { rpID, rpName: SITE_NAME, origins: [origin] };
 }
 
 /** Passkeys need Redis for credential + challenge storage. */
