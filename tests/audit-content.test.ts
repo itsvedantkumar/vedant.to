@@ -6,24 +6,34 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { site } from '@/site.config.mjs';
+import { auditContent } from '../scripts/audit-content.mjs';
 
 const script = fileURLToPath(new URL('../scripts/audit-content.mjs', import.meta.url));
 
-/** Runs the audit over a temp root holding `files` (path relative to root → content). */
-function audit(files: Record<string, string>): { status: number | null; stdout: string } {
+/** Writes `files` (path relative to root → content) into a new temp root. */
+function fixture(files: Record<string, string>): string {
   const root = mkdtempSync(join(tmpdir(), 'audit-content-'));
+  for (const [rel, content] of Object.entries(files)) {
+    const file = join(root, rel);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, content);
+  }
+  return root;
+}
+
+/** Runs the audit script (`scriptPath`) over a temp root holding `files`. */
+function audit(
+  files: Record<string, string>,
+  scriptPath = script
+): { status: number | null; stdout: string } {
+  const root = fixture(files);
   try {
-    for (const [rel, content] of Object.entries(files)) {
-      const file = join(root, rel);
-      mkdirSync(dirname(file), { recursive: true });
-      writeFileSync(file, content);
-    }
-    const res = spawnSync(process.execPath, [script, '--root', root], {
+    const res = spawnSync(process.execPath, [scriptPath, '--root', root], {
       encoding: 'utf8',
     });
     return { status: res.status, stdout: res.stdout + res.stderr };
@@ -125,4 +135,75 @@ test('a missing cover original fails', () => {
   });
   assert.equal(res.status, 1);
   assert.match(res.stdout, /pics\/cover\.gif/);
+});
+
+// Keystatic's editor loads a post's images from <dir>/<entry slug>/ only; a
+// file under another entry's folder (a post renamed by hand) is "Missing image".
+test("a body image in another entry's folder fails", () => {
+  const res = audit({
+    'content/posts/new-slug.mdoc':
+      dated() + `\n![](${site.assetsUrl}/i/old-slug/a.png)\n`,
+    'public/images/posts/old-slug/a.png': 'x',
+  });
+  assert.equal(res.status, 1);
+  assert.match(res.stdout, /old-slug\/a\.png/);
+  assert.match(res.stdout, /another entry's folder/);
+});
+
+test("a cover in another entry's folder fails", () => {
+  const res = audit({
+    'content/posts/new-slug.mdoc':
+      dated(`coverImage: ${site.assetsUrl}/i/old-slug/cover.png\n`) + '\nBody.\n',
+    'public/images/posts/old-slug/cover.png': 'x',
+  });
+  assert.equal(res.status, 1);
+  assert.match(res.stdout, /another entry's folder/);
+});
+
+test('an entry whose slug contains $& is reported under its own file name', () => {
+  const res = audit({ 'content/posts/cash-$&-x.mdoc': dated() + '\n- one\n\n- two\n' });
+  assert.equal(res.status, 1);
+  assert.ok(res.stdout.includes('content/posts/cash-$&-x.mdoc'), res.stdout);
+});
+
+test('only body failures are fixable and carry the fix-content hint', async () => {
+  const root = fixture({
+    'content/posts/loose.mdoc': dated() + '\n- one\n\n- two\n',
+    'content/posts/undated.mdoc': frontmatter('') + '\n- a\n  - b\n',
+    'content/posts/missing.mdoc': dated() + `\n![](${site.assetsUrl}/i/missing/a.png)\n`,
+  });
+  try {
+    const byFile = Object.fromEntries(
+      (await auditContent(root)).issues.map((i) => [i.file, i])
+    );
+    assert.deepEqual(Object.keys(byFile).sort(), [
+      'content/posts/loose.mdoc',
+      'content/posts/missing.mdoc',
+      'content/posts/undated.mdoc',
+    ]);
+    assert.equal(byFile['content/posts/loose.mdoc'].fixable, true);
+    assert.match(byFile['content/posts/loose.mdoc'].message, /npm run fix-content/);
+    for (const file of ['content/posts/undated.mdoc', 'content/posts/missing.mdoc']) {
+      assert.equal(byFile[file].fixable, false, file);
+      assert.doesNotMatch(byFile[file].message, /fix-content/, file);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the CLI runs when started through a symlinked path', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'audit-link-'));
+  try {
+    const link = join(dir, 'audit-content.mjs');
+    symlinkSync(script, link);
+    const res = audit(
+      { 'content/posts/loose.mdoc': dated() + '\n- one\n\n- two\n' },
+      link
+    );
+    assert.equal(res.status, 1, res.stdout);
+    assert.match(res.stdout, /loose\.mdoc/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

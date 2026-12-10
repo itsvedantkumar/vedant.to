@@ -31,9 +31,12 @@ const FIX_HINT =
   'Hand-edited Markdoc? `npm run fix-content` repairs loose lists and images glued to text.';
 
 /**
- * @typedef {{ file: string, message: string, severity: 'error' }} Issue
- * `file` is relative to the audited root, `/`-separated.
+ * @typedef {{ file: string, message: string, severity: 'error', fixable: boolean }} Issue
+ * `file` is relative to the audited root, `/`-separated. `fixable` marks a
+ * body that Keystatic cannot read back, the only failure `fix-content` repairs.
  */
+
+const errorMessage = (err) => (err instanceof Error ? err.message : String(err));
 
 /** Every node of a resolved document value, depth first. */
 function* nodes(children) {
@@ -79,39 +82,53 @@ export async function auditContent(root) {
 
     for (const slug of await reader.collections[name].list()) {
       entries++;
-      const file = collection.path.replace('*', slug) + ext;
+      const file = collection.path.replace('*', () => slug) + ext;
+      const fail = (message, fixable = false) =>
+        issues.push({ file, message, severity: 'error', fixable });
+
+      // Frontmatter (or YAML) first, then the body on its own, so only a body
+      // failure is reported as one fix-content can repair.
       let entry;
       try {
-        entry = await reader.collections[name].read(slug, { resolveLinkedFiles: true });
+        entry = await reader.collections[name].read(slug);
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        issues.push({
-          file,
-          message: ext === '.mdoc' ? `${message}\n${FIX_HINT}` : message,
-          severity: 'error',
-        });
+        fail(errorMessage(err));
         continue;
       }
       if (!entry) continue;
-
-      const srcs = assetKeys.map((key) => entry[key]);
+      let body = [];
       if (contentField) {
-        for (const node of nodes(entry[contentField])) {
-          if (node.type === 'image') srcs.push(node.src);
+        try {
+          body = await entry[contentField]();
+        } catch (err) {
+          fail(`${errorMessage(err)}\n${FIX_HINT}`, true);
+          continue;
         }
       }
+
+      const srcs = assetKeys.map((key) => entry[key]);
+      for (const node of nodes(body)) {
+        if (node.type === 'image') srcs.push(node.src);
+      }
+      const folders = dirs.map((d) => `${d}/${slug}/`).join(' or ');
       for (const src of srcs) {
         if (typeof src !== 'string') continue;
         const rel = cmsImagePath(src);
         if (rel === null) continue;
+        // The CMS loads an entry's images from <dir>/<entry slug>/ only.
+        if (!rel.startsWith(`${slug}/`)) {
+          fail(
+            `Image ${rel} is in another entry's folder: the CMS only loads this entry's images ` +
+              `from ${folders}, so it would replace it with the text "Missing image" on the next save. ` +
+              'Move the file there and update the reference.'
+          );
+          continue;
+        }
         if (dirs.some((dir) => fs.existsSync(path.join(root, dir, rel)))) continue;
-        issues.push({
-          file,
-          message:
-            `Image ${rel} is on the asset host but missing from ${dirs.map((d) => `${d}/`).join(' or ')}: ` +
-            'the CMS would replace it with the text "Missing image" on the next save. Restore the file.',
-          severity: 'error',
-        });
+        fail(
+          `Image ${rel} is on the asset host but missing from ${dirs.map((d) => `${d}/`).join(' or ')}: ` +
+            'the CMS would replace it with the text "Missing image" on the next save. Restore the file.'
+        );
       }
     }
   }
@@ -147,7 +164,10 @@ function printReport({ entries, issues }, only) {
 
 // ── CLI ────────────────────────────────────────────────────────────────────
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (
+  process.argv[1] &&
+  fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
   const args = process.argv.slice(2);
   const rootFlag = args.indexOf('--root');
   const root = rootFlag === -1 ? REPO_ROOT : path.resolve(args[rootFlag + 1]);

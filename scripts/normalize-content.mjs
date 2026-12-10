@@ -2,9 +2,9 @@
 /**
  * normalize-content.mjs
  *
- * Repairs hand-edited .mdoc files that Keystatic cannot read back (the ones
- * `scripts/audit-content.mjs` rejects). Files the audit accepts are never
- * touched, so Markdoc the CMS wrote (nested lists, soft breaks) stays as is.
+ * Repairs hand-edited .mdoc files whose body Keystatic cannot read back (the
+ * issues `scripts/audit-content.mjs` marks fixable). Every other file is left
+ * as is, so Markdoc the CMS wrote (nested lists, soft breaks) is never touched.
  * In a failing file:
  *
  * 1. Loose lists (blank lines between same-level list items) → tightened
@@ -184,8 +184,10 @@ function normalizeBody(body) {
 // ── main ───────────────────────────────────────────────────────────────────
 
 /**
- * Rewrites the .mdoc files under `root` that the content audit rejects.
- * Returns the process exit code: 1 when a file could not be processed.
+ * Rewrites the .mdoc files under `root` whose body the content audit cannot
+ * read back. Files rejected for anything else (frontmatter, a missing image
+ * original) are left alone. Returns the process exit code: 1 when a file
+ * could not be processed.
  * @param {{ root?: string, dry?: boolean }} [options]
  */
 export async function main({
@@ -193,9 +195,7 @@ export async function main({
   dry = process.argv.includes('--dry'),
 } = {}) {
   const { issues } = await auditContent(root);
-  const failing = [...new Set(issues.map((i) => i.file))].filter((f) =>
-    f.endsWith('.mdoc')
-  );
+  const failing = [...new Set(issues.filter((i) => i.fixable).map((i) => i.file))];
   let fixed = 0;
   let errors = 0;
 
@@ -224,7 +224,10 @@ export async function main({
   return errors > 0 ? 1 : 0;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (
+  process.argv[1] &&
+  fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
   const rootFlag = process.argv.indexOf('--root');
   process.exitCode = await main(
     rootFlag === -1 ? {} : { root: path.resolve(process.argv[rootFlag + 1]) }

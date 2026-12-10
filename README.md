@@ -90,9 +90,10 @@ Content rules:
 - The content audit in `npm run check` reads every entry, drafts included, with Keystatic's
   own reader and fails on any entry Keystatic cannot read back (a loose list, an image glued
   to a line of text, a missing required field), and on a CMS image whose original file is
-  missing from `public/images/`. Everything the CMS writes passes, nested lists and soft
-  breaks included. `npm run fix-content` repairs hand-edited Markdoc and only touches files
-  the audit rejects; `npm run audit:content:watch` re-runs the audit on every save.
+  missing from `public/images/<dir>/<entry slug>/`. Everything the CMS writes passes, nested
+  lists and soft breaks included. `npm run fix-content` repairs hand-edited Markdoc and only
+  touches files whose body the audit rejects; `npm run audit:content:watch` re-runs the
+  audit on every save.
 - Redirects for renamed and archived posts (`lib/legacy-redirects.mjs`) follow the live
   slugs, so creating, renaming or deleting an entry never breaks the build.
 - Quotes have no draft flag. Everything in `content/quotes/` is public.
