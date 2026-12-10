@@ -1,17 +1,18 @@
 # Ops
 
-Scheduled jobs run on a Cloudflare Worker, `ops/worker/index.mjs`. GitHub Actions is not
-used.
+Scheduled jobs and the deploy alert run on a Cloudflare Worker, `ops/worker/index.mjs`.
+GitHub Actions is not used.
 
 ## What runs where
 
-| Job        | Where                                         | Schedule                       | Does                                                                                                                                                                                                                                                                                                                                                                     |
-| ---------- | --------------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Backup     | `ops/worker/index.mjs`, `runBackup`           | daily 03:17 UTC                | Fetches the tarball of `main` from `codeload.github.com`, writes it to the private backup bucket as `backups/repo-YYYY-MM-DD.tar.gz`, prunes copies older than 30 days (only after today's copy is stored, and never below the newest 7), and mirrors the public asset bucket into `r2-assets/` in the same bucket.                                                      |
-| Health     | `ops/worker/index.mjs`, `runHealth`           | 00:20, 06:20, 12:20, 18:20 UTC | Probes `/`, `/blog`, `/rss.xml`, `/feed.json`, `/sitemap.xml`, `/robots.txt`, checks the homepage response contains the site name, and reads the newest status of the latest `Production` deployment from the GitHub Deployments API. Emails once through Resend when it starts failing, once when it recovers. State lives at `health/state.json` in the backup bucket. |
-| Image sync | `scripts/sync-images-to-r2.mjs`, Vercel build | every production build         | Converts `public/images/{posts,daily}/` to WebP and uploads what R2 lacks under `i/`. Skips on preview builds; fails the build when production has images but no `R2_*` credentials.                                                                                                                                                                                     |
-| IndexNow   | `scripts/indexnow.mjs`, npm `postbuild`       | every production build         | Pings IndexNow with every public URL. Runs only when `VERCEL_ENV=production` (or `INDEXNOW_FORCE=1`), so local and preview builds skip it. The key is whichever `public/<32 hex>.txt` file exists.                                                                                                                                                                       |
-| Link check | `npm run links`                               | manual                         | Runs `lychee` (`brew install lychee`) over `content/**/*.mdoc` and README.md.                                                                                                                                                                                                                                                                                            |
+| Job          | Where                                         | Schedule                                  | Does                                                                                                                                                                                                                                                                                                                                                                     |
+| ------------ | --------------------------------------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Backup       | `ops/worker/index.mjs`, `runBackup`           | daily 03:17 UTC                           | Fetches the tarball of `main` from `codeload.github.com`, writes it to the private backup bucket as `backups/repo-YYYY-MM-DD.tar.gz`, prunes copies older than 30 days (only after today's copy is stored, and never below the newest 7), and mirrors the public asset bucket into `r2-assets/` in the same bucket.                                                      |
+| Health       | `ops/worker/index.mjs`, `runHealth`           | 00:20, 06:20, 12:20, 18:20 UTC            | Probes `/`, `/blog`, `/rss.xml`, `/feed.json`, `/sitemap.xml`, `/robots.txt`, checks the homepage response contains the site name, and reads the newest status of the latest `Production` deployment from the GitHub Deployments API. Emails once through Resend when it starts failing, once when it recovers. State lives at `health/state.json` in the backup bucket. |
+| Deploy alert | `ops/worker/index.mjs`, `POST /github`        | on every GitHub `deployment_status` event | Receives the repo's webhook. A signed `failure` or `error` status of a `Production` deployment emails within a minute; the next `success` sends the recovery mail. Shares `health/state.json` with the health check, so one failure is never mailed twice.                                                                                                               |
+| Image sync   | `scripts/sync-images-to-r2.mjs`, Vercel build | every production build                    | Converts `public/images/{posts,daily}/` to WebP and uploads what R2 lacks under `i/`. Skips on preview builds; fails the build when production has images but no `R2_*` credentials.                                                                                                                                                                                     |
+| IndexNow     | `scripts/indexnow.mjs`, npm `postbuild`       | every production build                    | Pings IndexNow with every public URL. Runs only when `VERCEL_ENV=production` (or `INDEXNOW_FORCE=1`), so local and preview builds skip it. The key is whichever `public/<32 hex>.txt` file exists.                                                                                                                                                                       |
+| Link check   | `npm run links`                               | manual                                    | Runs `lychee` (`brew install lychee`) over `content/**/*.mdoc` and README.md.                                                                                                                                                                                                                                                                                            |
 
 What the backup does not cover: the whisper bucket (`WHISPER_BUCKET_NAME`). Reader messages
 exist only there and in the notification mail.
@@ -42,6 +43,40 @@ leaves the previous deploy serving, so the route probes alone stay green. Any ot
 from GitHub (rate limit, outage) skips the check rather than failing it. A new deploy that is
 still building counts as recovered.
 
+The same deploy line arrives within a minute through GitHub's `deployment_status` webhook,
+which posts to `https://<worker>.<account subdomain>.workers.dev/github`. The Worker answers:
+
+| Request                                                                                         | Answer |
+| ----------------------------------------------------------------------------------------------- | ------ |
+| `GITHUB_WEBHOOK_SECRET` not set                                                                 | 503    |
+| `x-hub-signature-256` missing or malformed (checked before the body is read)                    | 401    |
+| `content-length` missing, zero or over 262,144 bytes, or a body longer than that                | 413    |
+| signature is not the HMAC-SHA256 of the body with the secret                                    | 401    |
+| `ping`                                                                                          | 200    |
+| any other event, another repo, a non-`Production` environment, a pending/queued state           | 202    |
+| body is not JSON                                                                                | 400    |
+| deployment sha is not 40 hex characters, or `deployment_status.id` is not a positive integer    | 400    |
+| `deployment_status.id` not newer than the newest one applied (a replay or out-of-order arrival) | 202    |
+| `failure`, `error` or `success` of a `Production` deployment of this repo                       | 200    |
+| the alert that change needed was not accepted by Resend                                         | 500    |
+
+The 6-hourly poll stays as the backstop when a delivery is lost. The two share
+`health/state.json`: every change to the failing lines is stored, mails go out when the site
+starts failing, when it recovers, and once for each newly failed deploy (by commit), so a
+failure is mailed once whichever sees it first and a repeated delivery sends nothing. The
+state also keeps `deployStatusId`, the newest `deployment_status.id` applied; GitHub's
+signature covers only the body, so an old signed delivery replayed later, or one arriving
+out of order, is answered 202 and changes nothing. After a 500 nothing is stored, so the next
+health run retries the alert; redelivering that same delivery from the webhook's page in the
+repo settings works too, while redelivering an older one is ignored.
+
+When every failing line is a deploy line, the mail is written for the site owner rather
+than an operator: subject `[<host>] your latest change did not go live`, a sentence saying
+the live site still shows the previous version, the failed commit's link, the build log
+when GitHub has one, and what to do (forward the mail to a coding agent, or undo the last
+CMS change and save again). A failed deploy together with a failing route keeps the
+`health check failing` wording with every line listed.
+
 Pruning never runs on a day the snapshot failed, so a fetch that keeps failing cannot age every
 copy out; the backup-failed email fires instead.
 
@@ -58,11 +93,20 @@ is checked in), and deploys it with `npx --yes wrangler@4.169.1 deploy` (an exac
 runs with the Cloudflare API token in its environment). The backup bucket must differ
 from the assets bucket; the script refuses to deploy otherwise.
 
-One secret has to be set once, by hand, so it never touches argv or the generated config:
+Two secrets have to be set once, by hand, so they never touch argv or the generated config:
 
 ```sh
 npx --yes wrangler@4.169.1 secret put RESEND_API_KEY --config ops/worker/wrangler.generated.jsonc
+npx --yes wrangler@4.169.1 secret put GITHUB_WEBHOOK_SECRET --config ops/worker/wrangler.generated.jsonc
 ```
+
+`GITHUB_WEBHOOK_SECRET` is a random value (`openssl rand -hex 32`) that must equal the secret
+of the repo's webhook. Create the webhook once, in the repo settings or with
+`gh api repos/<owner>/<repo>/hooks`: payload URL `https://<worker>.<account subdomain>.workers.dev/github`,
+content type `application/json`, the same secret, only the "Deployment statuses" event. The
+Worker is deployed with `workers_dev: true` for this URL; the account subdomain is shown by
+`GET /accounts/<account id>/workers/subdomain` in the Cloudflare API. GitHub's ping on
+creation should show a 200 under the webhook's recent deliveries.
 
 `ALERT_TO` is not a secret. It comes from `site.email.securityContact` in `site.config.mjs`
 and is baked into the generated config on every deploy, alongside `ALERT_FROM`.
@@ -80,7 +124,8 @@ curl 'http://localhost:8787/__scheduled?cron=17+3+*+*+*'   # backup
 curl 'http://localhost:8787/__scheduled?cron=20+*/6+*+*+*' # health
 ```
 
-The Worker has no route of its own; `fetch()` only exists to answer `--test-scheduled`.
+`/__scheduled` is answered by `wrangler dev` itself; the Worker's own `fetch()` serves only
+`POST /github`.
 
 ## Logs
 
@@ -88,9 +133,10 @@ The Worker has no route of its own; `fetch()` only exists to answer `--test-sche
 npx --yes wrangler@4.169.1 tail --config ops/worker/wrangler.generated.jsonc
 ```
 
-Each run logs one JSON line, `{"job": "backup", ...}` or `{"job": "health", ...}`, with
-enough in it to see what happened without re-running the job: bytes written, objects pruned,
-mirrored and still pending, or which checks failed.
+Each run logs one JSON line, `{"job": "backup", ...}`, `{"job": "health", ...}` or, per
+accepted webhook delivery, `{"job": "deploy-webhook", ...}`, with enough in it to see what
+happened without re-running the job: bytes written, objects pruned, mirrored and still
+pending, which checks failed, or which deploy state arrived.
 
 ## Secrets
 
@@ -106,8 +152,8 @@ npx --yes vercel@59.11.0 redeploy <production deployment url>
 ```
 
 A sensitive value cannot be read back from Vercel; keep any value you will need again (the
-whisper quiz, the redacted-lines map) in a password manager. The ops Worker's only secret is
-`RESEND_API_KEY` (see [Deploy](#deploy)).
+whisper quiz, the redacted-lines map) in a password manager. The ops Worker's secrets are
+`RESEND_API_KEY` and `GITHUB_WEBHOOK_SECRET` (see [Deploy](#deploy)).
 
 ## Redacted lines (/sidequests)
 

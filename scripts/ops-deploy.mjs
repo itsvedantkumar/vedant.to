@@ -8,8 +8,11 @@
 //
 // Usage:
 //   R2_BUCKET_NAME=<assets> R2_BACKUP_BUCKET_NAME=<backups> npm run ops:deploy
-// One-time secret (prompted, never on argv):
+// One-time secrets (prompted, never on argv):
 //   npx --yes wrangler@4.169.1 secret put RESEND_API_KEY --config ops/worker/wrangler.generated.jsonc
+//   npx --yes wrangler@4.169.1 secret put GITHUB_WEBHOOK_SECRET --config ops/worker/wrangler.generated.jsonc
+// The second must equal the secret of the repo's `deployment_status` webhook,
+// which points at https://<worker>.<account subdomain>.workers.dev/github.
 
 import { spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
@@ -33,7 +36,12 @@ const config = {
   name: `${siteHost.replace(/\./g, '-')}-ops`,
   main: resolve(root, 'ops/worker/index.mjs'),
   compatibility_date: '2026-08-01',
-  workers_dev: false,
+  // GitHub needs a public URL to deliver the deploy webhook to `POST /github`.
+  // workers.dev gives one with no zone or route to manage; the Worker verifies
+  // each delivery's signature and answers 404 to everything else.
+  workers_dev: true,
+  // Version and preview URLs would expose other uploaded versions, with the same secrets.
+  preview_urls: false,
   observability: { enabled: true },
   triggers: { crons: ['17 3 * * *', '20 */6 * * *'] },
   r2_buckets: [

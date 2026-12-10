@@ -32,9 +32,9 @@ is supported. There are no released versions to back-port fixes to.
 - **Whisper anti-abuse:** submissions need an HMAC proof-of-page-load token
   (30min TTL, 3s minimum age, burned on use), are capped at 3 per IP per 24h and
   50 per day site-wide, and are screened for proxy/VPN origin via proxycheck.io.
-- **Secrets** live only in Vercel env (Production only), plus one Cloudflare
-  Worker secret (`RESEND_API_KEY`); never committed. `NEXT_PUBLIC_*` values are
-  public by design.
+- **Secrets** live only in Vercel env (Production only), plus two Cloudflare
+  Worker secrets (`RESEND_API_KEY`, and `GITHUB_WEBHOOK_SECRET`, which signs the
+  deploy webhook); never committed. `NEXT_PUBLIC_*` values are public by design.
 - **Dependency scanning:** Dependabot alerts and security update PRs;
   `osv-scanner` on the lockfile before each push when installed.
 - **Secret scanning:** GitHub secret scanning with push protection; `gitleaks`
