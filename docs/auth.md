@@ -131,6 +131,14 @@ curl -s https://vedant.to/api/keystatic/x                # 401 {"error":"unautho
 A 200 from any of those means the gate is not doing its job. No response carries
 `WWW-Authenticate`.
 
+The diary ([docs/diary.md](diary.md)) shares the passkeys but not the session:
+
+```
+curl -sI https://diary.vedant.to/                       # 200, x-robots-tag: noindex, cache-control: no-store
+curl -s https://diary.vedant.to/api/diary/entries       # 401 {"error":"locked"}
+curl -s -o /dev/null -w '%{http_code}' https://vedant.to/diary   # 404
+```
+
 ## Storing the public key, a landmine
 
 In `lib/webauthn/store.ts`:

@@ -58,7 +58,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return diaryJson({
       key,
       bytes: Buffer.byteLength(body),
-      days: Object.keys(data.body).length,
+      entries: data.entries.length,
     });
   } catch (err) {
     return diaryUnavailable(err);

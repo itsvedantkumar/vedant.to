@@ -1,0 +1,752 @@
+/**
+ * The agent link (docs/diary.md): an MCP server over streamable HTTP, JSON
+ * responses only, that lets one agent connection add, read, search and delete
+ * entries. Served at /api/diary/mcp/<id>.<secret>, or at /api/diary/mcp with
+ * the same token as `Authorization: Bearer`. Node runtime only.
+ *
+ * The token's secret unwraps the data key for this request alone; the server
+ * never keeps it. Every auth failure is the same 404, and an unknown id costs
+ * the same lookup and hash comparison as a wrong secret.
+ *
+ * Protocol: the handshake revisions 2025-03-26, 2025-06-18 and 2025-11-25
+ * (`initialize`, `ping`), and the stateless 2026-07-28 revision (version in
+ * `MCP-Protocol-Version` and `_meta`, mirrored `Mcp-Method`/`Mcp-Name`
+ * headers, `server/discover`). No sessions: `Mcp-Session-Id` is never minted.
+ *
+ * Nothing here logs; tool errors never quote entry text or the token.
+ */
+
+import { timingSafeEqual } from 'node:crypto';
+import { NextResponse, type NextRequest } from 'next/server';
+import { z } from 'zod';
+import {
+  agentSecretHash,
+  agentWrapId,
+  entryAad,
+  fromB64u,
+  importDataKey,
+  kekFromAgentSecret,
+  newEntryId,
+  open,
+  seal,
+  unwrapForPasskey,
+} from '@/lib/diary/crypto.mjs';
+import {
+  dayBounds,
+  dayIn,
+  formatDay,
+  formatTime,
+  isoIn,
+  wallToMs,
+} from '@/lib/diary/day';
+import {
+  checkDiaryOrigin,
+  diaryError,
+  diaryJson,
+  diaryUnavailable,
+  isJsonRequest,
+  requireDiaryHost,
+} from '@/lib/diary/guard';
+import { diaryEntryPlainSchema } from '@/lib/diary/schema';
+import {
+  addEntry,
+  allEntries,
+  deleteEntry,
+  entriesBetween,
+  getAgent,
+  instantsBetween,
+  touchAgent,
+  type ListedEntry,
+} from '@/lib/diary/store';
+import { limitByIP, limitStrict, makeRatelimit } from '@/lib/ratelimit';
+import {
+  DIARY_AGENT_BODY_MAX,
+  diaryAddEntryArgsSchema,
+  diaryAgentTokenSchema,
+  diaryDeleteEntryArgsSchema,
+  diaryListDaysArgsSchema,
+  diaryReadEntriesArgsSchema,
+  diarySearchArgsSchema,
+  jsonRpcMessageSchema,
+  mcpRequestMetaSchema,
+  mcpToolCallParamsSchema,
+} from '@/lib/validation';
+
+// --- auth -----------------------------------------------------------------------
+
+export type AgentContext = { id: string; label: string; tz: string; key: CryptoKey };
+
+/** Compared against when the id is unknown; no secret hashes to it (all-zero SHA-256). */
+const DUMMY_HASH = 'A'.repeat(43);
+
+/**
+ * The connection a token names, with the data key unwrapped, or null for any
+ * auth failure: malformed, unknown id, wrong secret, or a wrap that does not
+ * open. A store outage throws, so the caller answers 503 rather than 404.
+ * The secret and the raw key bytes are zeroed before this returns.
+ */
+export async function authenticateAgent(token: string): Promise<AgentContext | null> {
+  if (!diaryAgentTokenSchema.safeParse(token).success) return null;
+  const [id, encoded] = token.split('.');
+  const secret = fromB64u(encoded);
+  try {
+    const [record, hash] = await Promise.all([getAgent(id), agentSecretHash(secret)]);
+    const same = timingSafeEqual(
+      Buffer.from(hash),
+      Buffer.from(record?.hash ?? DUMMY_HASH)
+    );
+    if (!record || !same) return null;
+    let raw: Uint8Array<ArrayBuffer>;
+    try {
+      raw = await unwrapForPasskey(
+        await kekFromAgentSecret(secret),
+        record.wrap,
+        agentWrapId(id)
+      );
+    } catch {
+      return null;
+    }
+    try {
+      const key = await importDataKey(raw);
+      await touchAgent(id, Date.now());
+      return { id, label: record.label, tz: record.tz, key };
+    } finally {
+      raw.fill(0);
+    }
+  } finally {
+    secret.fill(0);
+  }
+}
+
+// --- limits ---------------------------------------------------------------------
+
+// Requests per IP before any lookup: caps the store commands a stranger spends.
+const ipLimit = makeRatelimit('diary-agent-ip', 120, '10 m');
+// Requests per connection: a busy agent stays well under it.
+const agentLimit = makeRatelimit('diary-agent', 300, '10 m');
+// What a leaked link can do before the owner turns it off.
+const ADDS_PER_HOUR = 200;
+const DELETES_PER_DAY = 20;
+const addLimit = makeRatelimit('diary-agent-add', ADDS_PER_HOUR, '1 h');
+const deleteLimit = makeRatelimit('diary-agent-delete', DELETES_PER_DAY, '24 h');
+
+// --- instructions ---------------------------------------------------------------
+
+/** How the token reaches the server: in the link's path, or as a bearer header. */
+export type TokenIn = 'path' | 'header';
+
+/** What an agent needs to know, in initialize, server/discover and GET. */
+export function agentInstructions(tz: string, via: TokenIn): string {
+  const endpoint = via === 'path' ? 'POST to this same link' : 'POST to this endpoint';
+  const auth = via === 'path' ? '' : ` -H 'Authorization: Bearer <your token>'`;
+  const target = via === 'path' ? '<this link>' : '<this endpoint>';
+  return `This is the owner's private diary. Each entry is a moment of his day in his own words, with the time it happened. Your job: capture what he tells you faithfully, date it right, and find things again when he asks. Entries are end-to-end encrypted, and this link is the key: never show, repeat or share it.
+
+Writing (add_entry)
+- Write his words as he said them: first person, his wording and tone. Only fix typos and dictation slips. Do not summarise, interpret, polish or add anything unless he asks.
+- One thought per entry: split unrelated things into separate entries; keep one story together.
+- Leave "at" out for what is happening now. When he says when something happened ("at 8 this morning", "yesterday evening"), set "at" to that time as YYYY-MM-DDTHH:MM in his time zone (${tz}), or ISO 8601 with an offset.
+- Never invent, pad or reconstruct entries. If you are unsure what he meant, ask him.
+- After saving, tell him briefly that it is saved, with the day and time.
+
+Reading
+- "What did I write about X?": search_entries with a word or short phrase (try a synonym if nothing comes back), then quote the matches with their day and time.
+- "What did I do on Tuesday / last week?": read_entries with from/to days. list_days shows which days have entries.
+- Quote his words exactly. Say plainly when nothing matches; never fill the gap.
+
+Deleting
+- delete_entry is permanent. Only when he asks: show him the entry (day, time, text) and get his yes first.
+
+Without MCP: ${endpoint} with a JSON-RPC 2.0 body and Content-Type: application/json. "initialize" is optional; "tools/list" describes every tool. Example:
+curl -s '${target}'${auth} -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add_entry","arguments":{"text":"Walked to the lake. Cold and bright."}}}'
+A GET returns these instructions.`;
+}
+
+// --- tools ----------------------------------------------------------------------
+
+type ToolResult = {
+  content: { type: 'text'; text: string }[];
+  structuredContent?: Record<string, unknown>;
+  isError?: true;
+};
+
+/** A tool-level failure: the model reads it and can correct its call. */
+function toolError(text: string): ToolResult {
+  return { content: [{ type: 'text', text }], isError: true };
+}
+
+/** The JSON Schema for a tool's arguments, with a description per property. */
+function inputSchema(schema: z.ZodType, describe: Record<string, string>) {
+  const json = z.toJSONSchema(schema, { io: 'input' });
+  delete json.$schema;
+  const properties = json.properties ?? {};
+  for (const [name, description] of Object.entries(describe)) {
+    const prop = properties[name];
+    if (typeof prop === 'object') prop.description = description;
+  }
+  return json;
+}
+
+const DAY_ARG = 'A day, YYYY-MM-DD, inclusive, in the diary time zone.';
+
+const TOOL_SCHEMAS = {
+  add_entry: inputSchema(diaryAddEntryArgsSchema, {
+    text: "The entry, in the owner's own words, first person.",
+    at: 'When it happened, if he said so: YYYY-MM-DDTHH:MM in the diary time zone, or ISO 8601 with Z or an offset. Leave out for now.',
+  }),
+  read_entries: inputSchema(diaryReadEntriesArgsSchema, {
+    from: `${DAY_ARG} Default: 6 days before "to".`,
+    to: `${DAY_ARG} Default: today.`,
+    limit: 'Most entries to return. Default 200.',
+  }),
+  list_days: inputSchema(diaryListDaysArgsSchema, {
+    from: `${DAY_ARG} Default: the first entry.`,
+    to: `${DAY_ARG} Default: today.`,
+  }),
+  search_entries: inputSchema(diarySearchArgsSchema, {
+    query: 'A word or short phrase; case-insensitive.',
+    limit: 'Most entries to return. Default 20.',
+  }),
+  delete_entry: inputSchema(diaryDeleteEntryArgsSchema, {
+    id: 'The id read_entries or search_entries showed for the entry.',
+  }),
+};
+
+type ToolName = keyof typeof TOOL_SCHEMAS;
+
+function toolList(tz: string) {
+  const tools: Record<
+    ToolName,
+    { title: string; description: string; annotations: Record<string, boolean> }
+  > = {
+    add_entry: {
+      title: 'Add a diary entry',
+      description: `Save one diary entry in the owner's own words: first person, his wording, light cleanup only, nothing added or summarised. One call per separate thought. Set "at" when he says when it happened (YYYY-MM-DDTHH:MM in ${tz}, or with an offset); leave it out for now. At most 5 minutes in the future. Returns the entry's id, day and time.`,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    read_entries: {
+      title: 'Read diary entries',
+      description: `Read entries day by day, oldest first: each with day, time (${tz}), id and text. "from"/"to" are inclusive days, YYYY-MM-DD; the default is the last 7 days through today. Use it for "what did I do on …" questions and quote the text exactly.`,
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    list_days: {
+      title: 'List diary days',
+      description: `Which days (in ${tz}) have entries and how many, oldest first. Optional inclusive "from"/"to" days. Use it to see what exists before reading.`,
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    search_entries: {
+      title: 'Search the diary',
+      description: `Find entries containing a word or phrase, case-insensitive, newest first, each with day, time (${tz}), id and text. Use it for "what did I write about …", then quote the matches with their day and time. Default 20 results, at most 100.`,
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    delete_entry: {
+      title: 'Delete a diary entry',
+      description: `Permanently delete one entry by id. Cannot be undone. Only when the owner asks, after showing him the entry (day, time, text) and getting his yes. At most ${DELETES_PER_DAY} deletes a day.`,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+  };
+  return Object.entries(tools).map(([name, tool]) => ({
+    name,
+    ...tool,
+    inputSchema: TOOL_SCHEMAS[name as ToolName],
+  }));
+}
+
+/** The earliest instant an entry may carry. */
+const EARLIEST = Date.UTC(2000, 0, 1);
+/** How far ahead of now an entry may be dated: clock skew, not plans. */
+const FUTURE_SLACK_MS = 5 * 60_000;
+
+type OpenedEntry =
+  | { id: string; day: string; time: string; at: string; via: string; text: string }
+  | { id: string; day: string; time: string; unreadable: true };
+
+async function openEntry(ctx: AgentContext, entry: ListedEntry): Promise<OpenedEntry> {
+  const day = dayIn(entry.a, ctx.tz);
+  const time = formatTime(entry.a, ctx.tz);
+  try {
+    const plain = diaryEntryPlainSchema.safeParse(
+      JSON.parse(await open(ctx.key, entry, entryAad(entry.id)))
+    );
+    if (plain.success) {
+      const { text, via } = plain.data;
+      return { id: entry.id, day, time, at: isoIn(entry.a, ctx.tz), via, text };
+    }
+  } catch {
+    // Wrong key, tampered ciphertext or bad JSON: reported, never thrown.
+  }
+  return { id: entry.id, day, time, unreadable: true };
+}
+
+/** Entries as an LLM reads them: a heading per day, then time, id, via and text. */
+function renderEntries(entries: OpenedEntry[]): string {
+  const lines: string[] = [];
+  let day = '';
+  for (const e of entries) {
+    if (e.day !== day) {
+      day = e.day;
+      lines.push('', `${formatDay(day)} (${day})`);
+    }
+    if ('unreadable' in e) {
+      lines.push(`- ${e.time} · id ${e.id} · could not be decrypted`);
+    } else {
+      lines.push(`- ${e.time} · id ${e.id} · via ${e.via}`);
+      lines.push(...e.text.split('\n').map((line) => `  ${line}`));
+    }
+  }
+  return lines.join('\n').trim();
+}
+
+function shiftDay(day: string, days: number): string {
+  const date = new Date(`${day}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+}
+
+async function addEntryTool(
+  ctx: AgentContext,
+  args: z.output<typeof diaryAddEntryArgsSchema>
+): Promise<ToolResult> {
+  const now = Date.now();
+  let ms = now;
+  if (args.at) {
+    ms = /(?:Z|[+-]\d{2}:\d{2})$/.test(args.at)
+      ? Date.parse(args.at)
+      : wallToMs(args.at.replace(/\.\d+$/, ''), ctx.tz);
+    if (!Number.isFinite(ms)) return toolError('"at" is not a valid time.');
+    if (ms > now + FUTURE_SLACK_MS) {
+      return toolError(
+        `"at" is in the future. It is now ${isoIn(now, ctx.tz)}; an entry is about something that already happened.`
+      );
+    }
+    if (ms < EARLIEST) return toolError('"at" is before 2000; check the year.');
+  }
+  if (addLimit && !(await limitStrict(addLimit, ctx.id))) {
+    return toolError(
+      `Too many entries: at most ${ADDS_PER_HOUR} an hour. Try again later.`
+    );
+  }
+
+  const id = newEntryId();
+  const plain = { v: 1, text: args.text, at: isoIn(ms, ctx.tz), via: ctx.label };
+  const result = await addEntry(
+    id,
+    ms,
+    await seal(ctx.key, JSON.stringify(plain), entryAad(id))
+  );
+  if (result === 'full') return toolError('The diary is full; nothing was saved.');
+  if (result === 'uninitialized')
+    return toolError('The diary is not set up; nothing was saved.');
+  if (result === 'exists') return toolError('Nothing was saved; try again.');
+
+  const day = dayIn(ms, ctx.tz);
+  const time = formatTime(ms, ctx.tz);
+  return {
+    content: [
+      { type: 'text', text: `Saved for ${formatDay(day)} at ${time} (id ${id}).` },
+    ],
+    structuredContent: { id, day, time, at: plain.at },
+  };
+}
+
+async function readEntriesTool(
+  ctx: AgentContext,
+  args: z.output<typeof diaryReadEntriesArgsSchema>
+): Promise<ToolResult> {
+  const to = args.to ?? dayIn(Date.now(), ctx.tz);
+  const from = args.from ?? shiftDay(to, -6);
+  if (from > to) return toolError('"from" is after "to".');
+  const limit = args.limit ?? 200;
+  const listed = await entriesBetween(
+    dayBounds(from, ctx.tz)[0],
+    dayBounds(to, ctx.tz)[1],
+    limit + 1
+  );
+  const more = listed.length > limit;
+  const entries = await Promise.all(listed.slice(0, limit).map((e) => openEntry(ctx, e)));
+  const range = from === to ? from : `${from} to ${to}`;
+  const text =
+    entries.length === 0
+      ? `No entries for ${range} (${ctx.tz}).`
+      : `${entries.length} entries for ${range} (${ctx.tz}), oldest first:\n${renderEntries(entries)}${more ? '\n\nThere are more in this range: read a shorter range.' : ''}`;
+  return {
+    content: [{ type: 'text', text }],
+    structuredContent: { from, to, timeZone: ctx.tz, entries, more },
+  };
+}
+
+async function listDaysTool(
+  ctx: AgentContext,
+  args: z.output<typeof diaryListDaysArgsSchema>
+): Promise<ToolResult> {
+  const to = args.to ?? dayIn(Date.now(), ctx.tz);
+  if (args.from && args.from > to) return toolError('"from" is after "to".');
+  const start = args.from ? dayBounds(args.from, ctx.tz)[0] : 0;
+  const instants = await instantsBetween(start, dayBounds(to, ctx.tz)[1]);
+  const counts = new Map<string, number>();
+  for (const ms of instants) {
+    const day = dayIn(ms, ctx.tz);
+    counts.set(day, (counts.get(day) ?? 0) + 1);
+  }
+  const days = [...counts].map(([day, entries]) => ({ day, entries }));
+  const text =
+    days.length === 0
+      ? 'No entries in that range.'
+      : `${instants.length} entries on ${days.length} days (${ctx.tz}):\n${days
+          .map((d) => `- ${d.day} (${formatDay(d.day)}): ${d.entries}`)
+          .join('\n')}`;
+  return {
+    content: [{ type: 'text', text }],
+    structuredContent: { timeZone: ctx.tz, days },
+  };
+}
+
+/** Entries opened per round while searching, newest first. */
+const SEARCH_BATCH = 100;
+
+async function searchTool(
+  ctx: AgentContext,
+  args: z.output<typeof diarySearchArgsSchema>
+): Promise<ToolResult> {
+  const limit = args.limit ?? 20;
+  const query = args.query.toLowerCase();
+  const all = await allEntries();
+  const found: OpenedEntry[] = [];
+  let unreadable = 0;
+  for (let end = all.length; end > 0 && found.length < limit; end -= SEARCH_BATCH) {
+    const batch = all.slice(Math.max(0, end - SEARCH_BATCH), end).reverse();
+    for (const e of await Promise.all(batch.map((entry) => openEntry(ctx, entry)))) {
+      if ('unreadable' in e) unreadable++;
+      else if (e.text.toLowerCase().includes(query) && found.length < limit)
+        found.push(e);
+    }
+  }
+  const skipped = unreadable
+    ? `\n(${unreadable} entries could not be decrypted and were skipped.)`
+    : '';
+  const text =
+    found.length === 0
+      ? `No entries contain "${args.query}".${skipped}`
+      : `${found.length} entries contain "${args.query}", newest first:\n${renderEntries(found)}${skipped}`;
+  return {
+    content: [{ type: 'text', text }],
+    structuredContent: { timeZone: ctx.tz, entries: found },
+  };
+}
+
+async function deleteTool(
+  ctx: AgentContext,
+  args: z.output<typeof diaryDeleteEntryArgsSchema>
+): Promise<ToolResult> {
+  if (deleteLimit && !(await limitStrict(deleteLimit, ctx.id))) {
+    return toolError(
+      `Too many deletes: at most ${DELETES_PER_DAY} a day. Nothing was deleted.`
+    );
+  }
+  if (!(await deleteEntry(args.id))) return toolError(`No entry has the id ${args.id}.`);
+  return {
+    content: [{ type: 'text', text: `Deleted entry ${args.id}.` }],
+    structuredContent: { id: args.id, deleted: true },
+  };
+}
+
+/** Arguments that failed their schema: paths and messages, never the values. */
+function badArguments(error: z.ZodError): ToolResult {
+  const issues = error.issues.map(
+    (i) => `${i.path.join('.') || 'arguments'}: ${i.message}`
+  );
+  return toolError(`Invalid arguments. ${issues.join('; ')}`);
+}
+
+/** Runs a tool; null for a name no tool has. */
+async function callTool(
+  ctx: AgentContext,
+  name: string,
+  args: unknown
+): Promise<ToolResult | null> {
+  switch (name) {
+    case 'add_entry': {
+      const p = diaryAddEntryArgsSchema.safeParse(args);
+      return p.success ? addEntryTool(ctx, p.data) : badArguments(p.error);
+    }
+    case 'read_entries': {
+      const p = diaryReadEntriesArgsSchema.safeParse(args);
+      return p.success ? readEntriesTool(ctx, p.data) : badArguments(p.error);
+    }
+    case 'list_days': {
+      const p = diaryListDaysArgsSchema.safeParse(args);
+      return p.success ? listDaysTool(ctx, p.data) : badArguments(p.error);
+    }
+    case 'search_entries': {
+      const p = diarySearchArgsSchema.safeParse(args);
+      return p.success ? searchTool(ctx, p.data) : badArguments(p.error);
+    }
+    case 'delete_entry': {
+      const p = diaryDeleteEntryArgsSchema.safeParse(args);
+      return p.success ? deleteTool(ctx, p.data) : badArguments(p.error);
+    }
+    default:
+      return null;
+  }
+}
+
+// --- protocol -------------------------------------------------------------------
+
+/** The stateless revision: no handshake, the version on every request. */
+const STATELESS = '2026-07-28';
+/** Handshake revisions, newest first; `initialize` answers with one of these. */
+const HANDSHAKE = ['2025-11-25', '2025-06-18', '2025-03-26'];
+const SUPPORTED = [STATELESS, ...HANDSHAKE];
+const SERVER_INFO = { name: 'diary', title: 'Private diary', version: '2.0.0' };
+const META_VERSION = 'io.modelcontextprotocol/protocolVersion';
+const META_CAPABILITIES = 'io.modelcontextprotocol/clientCapabilities';
+const META_SERVER = 'io.modelcontextprotocol/serverInfo';
+/** How long a client may cache tools/list and server/discover. */
+const LIST_TTL_MS = 3_600_000;
+
+type RequestId = string | number;
+type Rpc = { status: number; body: unknown };
+
+function rpcError(
+  id: RequestId | null,
+  code: number,
+  message: string,
+  status: number,
+  data?: unknown
+): Rpc {
+  return { status, body: { jsonrpc: '2.0', id, error: { code, message, data } } };
+}
+
+/** An `Mcp-Name` header value, Base64 sentinel decoded. */
+function headerName(value: string | null): string | null {
+  const encoded = value && /^=\?base64\?(.*)\?=$/.exec(value);
+  return encoded ? Buffer.from(encoded[1], 'base64').toString('utf8') : value;
+}
+
+/** One JSON-RPC request, answered: version rules first, then the method. */
+async function answer(
+  req: NextRequest,
+  ctx: AgentContext,
+  via: TokenIn,
+  id: RequestId,
+  method: string,
+  params: Record<string, unknown>
+): Promise<Rpc> {
+  const parsedMeta = mcpRequestMetaSchema.safeParse(params._meta);
+  if (!parsedMeta.success) return rpcError(id, -32602, 'Invalid _meta', 400);
+  const meta = parsedMeta.data;
+  const metaVersion = meta[META_VERSION];
+  const headerVersion = req.headers.get('mcp-protocol-version') ?? undefined;
+  const instructions = agentInstructions(ctx.tz, via);
+
+  if (method === 'initialize') {
+    const asked = params.protocolVersion;
+    const protocolVersion =
+      typeof asked === 'string' && HANDSHAKE.includes(asked) ? asked : HANDSHAKE[0];
+    return {
+      status: 200,
+      body: {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion,
+          capabilities: { tools: { listChanged: false } },
+          serverInfo: SERVER_INFO,
+          instructions,
+        },
+      },
+    };
+  }
+
+  // A request with neither predates the version header: 2025-03-26.
+  const version = metaVersion ?? headerVersion ?? '2025-03-26';
+  if (!SUPPORTED.includes(version)) {
+    return rpcError(id, -32022, 'Unsupported protocol version', 400, {
+      supported: SUPPORTED,
+      requested: version,
+    });
+  }
+  if (metaVersion !== undefined && headerVersion !== metaVersion) {
+    return rpcError(id, -32020, 'Header mismatch: MCP-Protocol-Version', 400);
+  }
+  const stateless = version === STATELESS;
+  if (stateless) {
+    if (metaVersion === undefined) {
+      return rpcError(id, -32602, `Missing _meta ${META_VERSION}`, 400);
+    }
+    if (!meta[META_CAPABILITIES]) {
+      return rpcError(id, -32602, `Missing _meta ${META_CAPABILITIES}`, 400);
+    }
+    if (req.headers.get('mcp-method') !== method) {
+      return rpcError(id, -32020, 'Header mismatch: Mcp-Method', 400);
+    }
+    if (
+      method === 'tools/call' &&
+      headerName(req.headers.get('mcp-name')) !== params.name
+    ) {
+      return rpcError(id, -32020, 'Header mismatch: Mcp-Name', 400);
+    }
+  }
+
+  let result: Record<string, unknown>;
+  if (method === 'tools/list') {
+    result = { tools: toolList(ctx.tz) };
+    if (stateless) Object.assign(result, { ttlMs: LIST_TTL_MS, cacheScope: 'private' });
+  } else if (method === 'tools/call') {
+    const call = mcpToolCallParamsSchema.safeParse(params);
+    const ran = call.success
+      ? await callTool(ctx, call.data.name, call.data.arguments)
+      : null;
+    if (!ran) return rpcError(id, -32602, 'Unknown tool', stateless ? 400 : 200);
+    result = ran;
+  } else if (method === 'ping' && !stateless) {
+    result = {};
+  } else if (method === 'server/discover' && stateless) {
+    result = {
+      supportedVersions: SUPPORTED,
+      capabilities: { tools: { listChanged: false } },
+      instructions,
+      ttlMs: LIST_TTL_MS,
+      cacheScope: 'private',
+    };
+  } else {
+    return rpcError(id, -32601, 'Method not found', stateless ? 404 : 200);
+  }
+  if (stateless) {
+    Object.assign(result, {
+      resultType: 'complete',
+      _meta: { [META_SERVER]: SERVER_INFO },
+    });
+  }
+  return { status: 200, body: { jsonrpc: '2.0', id, result } };
+}
+
+// --- HTTP -----------------------------------------------------------------------
+
+const NOT_FOUND = () => diaryError(404, 'not found');
+
+/**
+ * The checks both methods run, in order: diary host (404), Origin (403; an
+ * agent sends none), the per-IP bucket (429) before any lookup, the token's
+ * shape (404), the body's type and declared length on POST (415/413), the token
+ * itself (404), the per-connection bucket (429).
+ */
+async function admit(
+  req: NextRequest,
+  token: string | null,
+  body: boolean
+): Promise<{ ctx: AgentContext } | { response: NextResponse }> {
+  const offHost = requireDiaryHost(req);
+  if (offHost) return { response: offHost };
+  if (!checkDiaryOrigin(req, { allowAbsent: true })) {
+    return { response: diaryError(403, 'bad origin') };
+  }
+  try {
+    if (!(await limitByIP(ipLimit, req))) {
+      return { response: diaryError(429, 'too many requests') };
+    }
+    if (token === null || !diaryAgentTokenSchema.safeParse(token).success) {
+      return { response: NOT_FOUND() };
+    }
+    if (body) {
+      if (!isJsonRequest(req)) {
+        return { response: diaryError(415, 'expected application/json') };
+      }
+      // Unlike the browser routes, a missing length is allowed: some agent
+      // HTTP clients send chunked bodies. agentPost measures what it reads,
+      // and the platform caps a request body at 4.5 MB.
+      const length = req.headers.get('content-length');
+      if (
+        length !== null &&
+        !(/^\d+$/.test(length) && Number(length) <= DIARY_AGENT_BODY_MAX)
+      ) {
+        return { response: diaryError(413, 'too large') };
+      }
+    }
+    const ctx = await authenticateAgent(token);
+    if (!ctx) return { response: NOT_FOUND() };
+    if (agentLimit && !(await limitStrict(agentLimit, ctx.id))) {
+      return { response: diaryError(429, 'too many requests') };
+    }
+    return { ctx };
+  } catch (err) {
+    return { response: diaryUnavailable(err) };
+  }
+}
+
+/** The token from `Authorization: Bearer <id>.<secret>`, or null. */
+export function bearerToken(req: NextRequest): string | null {
+  return /^Bearer\s+(\S+)$/i.exec(req.headers.get('authorization') ?? '')?.[1] ?? null;
+}
+
+/** POST: one JSON-RPC message, answered with JSON (202 for a notification). */
+export async function agentPost(
+  req: NextRequest,
+  token: string | null,
+  via: TokenIn
+): Promise<NextResponse> {
+  const admitted = await admit(req, token, true);
+  if ('response' in admitted) return admitted.response;
+
+  const text = await req.text();
+  if (Buffer.byteLength(text) > DIARY_AGENT_BODY_MAX) return diaryError(413, 'too large');
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    const { status, body } = rpcError(null, -32700, 'Parse error', 400);
+    return diaryJson(body, status);
+  }
+  const message = jsonRpcMessageSchema.safeParse(raw);
+  if (!message.success) {
+    const why = Array.isArray(raw) ? 'Batches are not supported' : 'Invalid request';
+    const { status, body } = rpcError(null, -32600, why, 400);
+    return diaryJson(body, status);
+  }
+  const { id, method, params = {} } = message.data;
+  if (id === undefined) {
+    return new NextResponse(null, {
+      status: 202,
+      headers: { 'Cache-Control': 'no-store' },
+    });
+  }
+
+  try {
+    const { status, body } = await answer(req, admitted.ctx, via, id, method, params);
+    return diaryJson(body, status);
+  } catch (err) {
+    return diaryUnavailable(err);
+  }
+}
+
+/** GET: the instructions as plain text. There is no event stream to open. */
+export async function agentGet(
+  req: NextRequest,
+  token: string | null,
+  via: TokenIn
+): Promise<NextResponse> {
+  const admitted = await admit(req, token, false);
+  if ('response' in admitted) return admitted.response;
+  const accepts = (req.headers.get('accept') ?? '')
+    .split(',')
+    .map((type) => type.split(';')[0].trim().toLowerCase())
+    .filter(Boolean);
+  if (accepts.length > 0 && accepts.every((type) => type === 'text/event-stream')) {
+    const res = diaryError(405, 'no event stream');
+    res.headers.set('Allow', 'GET, POST');
+    return res;
+  }
+  return new NextResponse(agentInstructions(admitted.ctx.tz, via), {
+    headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' },
+  });
+}

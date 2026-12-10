@@ -34,7 +34,8 @@
     "legacy:deploy": "node scripts/legacy-deploy.mjs",
     "legacy:verify": "node scripts/legacy-verify.mjs",
     "links": "lychee --accept 200,206,403,429 --timeout 45 --max-retries 3 'content/**/*.mdoc' README.md",
-    "e2e": "node scripts/e2e.mjs"
+    "e2e": "node scripts/e2e.mjs",
+    "e2e:diary": "node --experimental-strip-types --import ./tests/setup.mjs --test --test-timeout=180000 tests/e2e/diary.test.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1124.0",
@@ -42,13 +43,6 @@
     "@keystatic/next": "^5.0.5",
     "@simplewebauthn/browser": "^13.3.0",
     "@simplewebauthn/server": "^13.3.3",
-    "@tiptap/core": "3.35.2",
-    "@tiptap/extension-bubble-menu": "3.35.2",
-    "@tiptap/extension-list": "3.35.2",
-    "@tiptap/extensions": "3.35.2",
-    "@tiptap/pm": "3.35.2",
-    "@tiptap/react": "3.35.2",
-    "@tiptap/starter-kit": "3.35.2",
     "@upstash/ratelimit": "^2.0.8",
     "@upstash/redis": "^1.38.3",
     "next": "^16.4.6",

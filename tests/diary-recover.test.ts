@@ -1,0 +1,329 @@
+// scripts/diary-recover.mjs is the way back into the diary without a passkey:
+// a backup plus the recovery private key must give back every entry as
+// Markdown, one file per day in a chosen zone, and plaintext must never be
+// written into a checkout of this public repo.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  entryAad,
+  generateRecoveryKeyPair,
+  importDataKey,
+  newDataKeyBytes,
+  newEntryId,
+  seal,
+  wrapForRecovery,
+} from '@/lib/diary/crypto.mjs';
+import { isoIn, wallToMs } from '@/lib/diary/day';
+import { recoverDiary } from '../scripts/diary-recover.mjs';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const SCRIPT = join(ROOT, 'scripts', 'diary-recover.mjs');
+const KOLKATA = 'Asia/Kolkata';
+
+// Kolkata wall times. 00:20 on the 11th is 18:50 UTC on the 10th, so it
+// moves day when the zone changes.
+const WRITTEN = [
+  {
+    wall: '2026-12-11T07:42',
+    text: 'tea, then **work**\n\n- [ ] call home',
+    via: 'instinct',
+  },
+  { wall: '2026-12-10T09:15', text: 'it was cold', via: 'instinct' },
+  { wall: '2026-12-11T00:20', text: 'could not sleep', via: 'phone' },
+  { wall: '2026-12-10T21:40', text: '## a heading, verbatim', via: 'phone' },
+];
+
+const KOLKATA_FILES = {
+  '2026-12-10.md': [
+    '# thursday, december 10, 2026',
+    '',
+    '## 9:15 am',
+    '',
+    'it was cold',
+    '',
+    '_via instinct_',
+    '',
+    '## 9:40 pm',
+    '',
+    '## a heading, verbatim',
+    '',
+    '_via phone_',
+    '',
+  ].join('\n'),
+  '2026-12-11.md': [
+    '# friday, december 11, 2026',
+    '',
+    '## 12:20 am',
+    '',
+    'could not sleep',
+    '',
+    '_via phone_',
+    '',
+    '## 7:42 am',
+    '',
+    'tea, then **work**',
+    '',
+    '- [ ] call home',
+    '',
+    '_via instinct_',
+    '',
+  ].join('\n'),
+};
+
+const UTC_FILES = {
+  '2026-12-10.md': [
+    '# thursday, december 10, 2026',
+    '',
+    '## 3:45 am',
+    '',
+    'it was cold',
+    '',
+    '_via instinct_',
+    '',
+    '## 4:10 pm',
+    '',
+    '## a heading, verbatim',
+    '',
+    '_via phone_',
+    '',
+    '## 6:50 pm',
+    '',
+    'could not sleep',
+    '',
+    '_via phone_',
+    '',
+  ].join('\n'),
+  '2026-12-11.md': [
+    '# friday, december 11, 2026',
+    '',
+    '## 2:12 am',
+    '',
+    'tea, then **work**',
+    '',
+    '- [ ] call home',
+    '',
+    '_via instinct_',
+    '',
+  ].join('\n'),
+};
+
+/** A diary written the way an agent writes one, exported the way the server does. */
+async function makeDiary() {
+  const { publicJwk, privateJwk } = await generateRecoveryKeyPair();
+  const raw = newDataKeyBytes();
+  const recovery = await wrapForRecovery(publicJwk, raw);
+  const key = await importDataKey(raw);
+  const entries: { id: string; v: 1; iv: string; ct: string; a: number }[] = [];
+  const ids: Record<string, string> = {};
+  // Out of time order on purpose: recovery sorts by instant.
+  for (const { wall, text, via } of WRITTEN) {
+    const id = newEntryId();
+    const a = wallToMs(wall, KOLKATA);
+    const plain = JSON.stringify({ v: 1, text, at: isoIn(a, KOLKATA), via });
+    entries.push({ id, v: 1, a, ...(await seal(key, plain, entryAad(id))) });
+    ids[wall] = id;
+  }
+  const exportObj = {
+    v: 2,
+    exportedAt: new Date().toISOString(),
+    recovery,
+    keys: { cidhash: { v: 1, iv: 'aaaa', ct: 'bbbb', at: Date.now() } },
+    entries,
+  };
+  return { exportObj, privateJwk, ids };
+}
+
+function tempDir(t: { after: (fn: () => void) => void }, prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+async function setup(t: { after: (fn: () => void) => void }, exportObj: unknown) {
+  const exportPath = join(tempDir(t, 'diary-recover-in-'), 'diary.json');
+  writeFileSync(exportPath, JSON.stringify(exportObj));
+  const outDir = join(tempDir(t, 'diary-recover-out-'), 'pages');
+  return { exportPath, outDir };
+}
+
+// The child sees only PATH, the key and what a test adds, as under
+// `secrets run`. The cast is for Next's ProcessEnv typing, which makes
+// NODE_ENV required.
+function runCli(
+  args: string[],
+  privateJwk?: JsonWebKey,
+  extraEnv: Record<string, string> = {}
+) {
+  const env: Record<string, string> = { PATH: process.env.PATH ?? '', ...extraEnv };
+  if (privateJwk) env.DIARY_RECOVERY_PRIVATE_KEY = JSON.stringify(privateJwk);
+  return spawnSync(process.execPath, [SCRIPT, ...args], {
+    cwd: tmpdir(),
+    env: env as NodeJS.ProcessEnv,
+    encoding: 'utf8',
+  });
+}
+
+function readAll(dir: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const name of readdirSync(dir).sort())
+    out[name] = readFileSync(join(dir, name), 'utf8');
+  return out;
+}
+
+test('recoverDiary groups entries by day in the zone, oldest first', async () => {
+  const { exportObj, privateJwk } = await makeDiary();
+  const kolkata = await recoverDiary(exportObj, privateJwk, KOLKATA);
+  assert.deepEqual(kolkata, {
+    pages: [
+      { day: '2026-12-10', markdown: KOLKATA_FILES['2026-12-10.md'] },
+      { day: '2026-12-11', markdown: KOLKATA_FILES['2026-12-11.md'] },
+    ],
+    entries: 4,
+    failed: [],
+  });
+  const utc = await recoverDiary(exportObj, privateJwk, 'UTC');
+  assert.deepEqual(
+    utc.pages.map((p) => [p.day, p.markdown]),
+    [
+      ['2026-12-10', UTC_FILES['2026-12-10.md']],
+      ['2026-12-11', UTC_FILES['2026-12-11.md']],
+    ]
+  );
+});
+
+test('recoverDiary throws without a recovery record, with another key or a v1 export', async () => {
+  const { exportObj, privateJwk } = await makeDiary();
+  await assert.rejects(
+    recoverDiary({ ...exportObj, recovery: null }, privateJwk, KOLKATA)
+  );
+  const other = await generateRecoveryKeyPair();
+  await assert.rejects(
+    recoverDiary(exportObj, other.privateJwk, KOLKATA),
+    /this recovery key does not match the diary/
+  );
+  await assert.rejects(
+    recoverDiary({ ...exportObj, v: 1 }, privateJwk, KOLKATA),
+    /export version 1/
+  );
+});
+
+test('the CLI writes one private Markdown file per day and prints counts only', async (t) => {
+  const { exportObj, privateJwk } = await makeDiary();
+  const { exportPath, outDir } = await setup(t, exportObj);
+
+  const run = runCli([exportPath, outDir, '--tz', KOLKATA], privateJwk);
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /recovered 4 entries in 2 days to /);
+  assert.doesNotMatch(run.stdout + run.stderr, /cold|sleep|tea|instinct|phone/);
+
+  assert.deepEqual(readAll(outDir), KOLKATA_FILES);
+  assert.equal(statSync(outDir).mode & 0o777, 0o700);
+  for (const name of Object.keys(KOLKATA_FILES)) {
+    assert.equal(statSync(join(outDir, name)).mode & 0o777, 0o600);
+  }
+});
+
+test('--tz changes the grouping, and the default is the machine zone', async (t) => {
+  const { exportObj, privateJwk } = await makeDiary();
+  const { exportPath, outDir } = await setup(t, exportObj);
+  const run = runCli([exportPath, outDir, '--tz', 'UTC'], privateJwk);
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(readAll(outDir), UTC_FILES);
+
+  const other = join(tempDir(t, 'diary-recover-out-'), 'pages');
+  const byDefault = runCli([exportPath, other], privateJwk, { TZ: KOLKATA });
+  assert.equal(byDefault.status, 0, byDefault.stderr);
+  assert.deepEqual(readAll(other), KOLKATA_FILES);
+});
+
+test('the CLI refuses an unknown zone and writes nothing', async (t) => {
+  const { exportObj, privateJwk } = await makeDiary();
+  const { exportPath, outDir } = await setup(t, exportObj);
+  const run = runCli([exportPath, outDir, '--tz', 'Mars/Olympus_Mons'], privateJwk);
+  assert.equal(run.status, 2);
+  assert.match(run.stderr, /time zone/);
+  assert.equal(existsSync(outDir), false);
+});
+
+test('the CLI refuses a v1 export and writes nothing', async (t) => {
+  const { exportObj, privateJwk } = await makeDiary();
+  const { exportPath, outDir } = await setup(t, { ...exportObj, v: 1 });
+  const run = runCli([exportPath, outDir, '--tz', KOLKATA], privateJwk);
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /export version 1/);
+  assert.equal(existsSync(outDir), false);
+});
+
+test('the CLI refuses an out dir inside the repo and writes nothing', async (t) => {
+  const { exportObj, privateJwk } = await makeDiary();
+  const { exportPath } = await setup(t, exportObj);
+  const outDir = join(ROOT, 'tmp-recover-test');
+  t.after(() => rmSync(outDir, { recursive: true, force: true }));
+
+  const run = runCli([exportPath, outDir, '--tz', KOLKATA], privateJwk);
+  assert.equal(run.status, 2);
+  assert.equal(existsSync(outDir), false);
+});
+
+test('the CLI refuses an out dir that is not empty', async (t) => {
+  const { exportObj, privateJwk } = await makeDiary();
+  const { exportPath, outDir } = await setup(t, exportObj);
+  mkdirSync(outDir);
+  writeFileSync(join(outDir, 'keep.txt'), 'x');
+
+  const run = runCli([exportPath, outDir, '--tz', KOLKATA], privateJwk);
+  assert.equal(run.status, 2);
+  assert.deepEqual(readdirSync(outDir), ['keep.txt']);
+});
+
+test('the CLI with another recovery key fails and writes nothing', async (t) => {
+  const { exportObj } = await makeDiary();
+  const other = await generateRecoveryKeyPair();
+  const { exportPath, outDir } = await setup(t, exportObj);
+
+  const run = runCli([exportPath, outDir, '--tz', KOLKATA], other.privateJwk);
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /does not match/);
+  assert.equal(existsSync(outDir), false);
+});
+
+test('the CLI without a key fails and writes nothing', async (t) => {
+  const { exportObj } = await makeDiary();
+  const { exportPath, outDir } = await setup(t, exportObj);
+
+  const run = runCli([exportPath, outDir, '--tz', KOLKATA]);
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /DIARY_RECOVERY_PRIVATE_KEY/);
+  assert.equal(existsSync(outDir), false);
+});
+
+test('an unreadable entry is listed by id and the rest are still written', async (t) => {
+  const { exportObj, privateJwk, ids } = await makeDiary();
+  const bad = exportObj.entries.find((e) => e.id === ids['2026-12-11T00:20']);
+  assert.ok(bad);
+  bad.ct = (bad.ct[0] === 'A' ? 'B' : 'A') + bad.ct.slice(1);
+  const { exportPath, outDir } = await setup(t, exportObj);
+
+  const run = runCli([exportPath, outDir, '--tz', KOLKATA], privateJwk);
+  assert.equal(run.status, 1);
+  assert.match(run.stdout, /recovered 3 entries in 2 days to /);
+  assert.match(run.stderr, new RegExp(`1 entries failed: ${bad.id}`));
+  const files = readAll(outDir);
+  assert.equal(files['2026-12-10.md'], KOLKATA_FILES['2026-12-10.md']);
+  assert.doesNotMatch(files['2026-12-11.md'], /12:20 am/);
+  assert.match(files['2026-12-11.md'], /## 7:42 am/);
+});

@@ -20,16 +20,23 @@ import {
 } from '@/tests/helpers/webauthn-authenticator';
 import { DIARY_HOST, DIARY_URL, SITE_HOST, SITE_URL } from '@/lib/constants';
 import {
+  agentSecretHash,
+  agentWrapId,
   entryAad,
   generateRecoveryKeyPair,
   importDataKey,
+  kekFromAgentSecret,
   kekFromPrf,
+  newAgentToken,
   newDataKeyBytes,
-  previewAad,
+  newEntryId,
+  open,
   seal,
+  unwrapForPasskey,
   wrapForPasskey,
   wrapForRecovery,
 } from '@/lib/diary/crypto.mjs';
+import { DIARY_AGENTS_MAX } from '@/lib/validation';
 
 const fake = new FakeRedis();
 stub('@/lib/redis', '@/tests/fakes/redis');
@@ -48,7 +55,9 @@ const verifyRoute = await import('@/app/api/diary/unlock/verify/route');
 const initRoute = await import('@/app/api/diary/init/route');
 const keysRoute = await import('@/app/api/diary/keys/route');
 const entriesRoute = await import('@/app/api/diary/entries/route');
-const dayRoute = await import('@/app/api/diary/entries/[day]/route');
+const entryRoute = await import('@/app/api/diary/entries/[id]/route');
+const agentsRoute = await import('@/app/api/diary/agents/route');
+const agentRoute = await import('@/app/api/diary/agents/[id]/route');
 const lockRoute = await import('@/app/api/diary/lock/route');
 const backupRoute = await import('@/app/api/diary/backup/route');
 const cmsOptions = await import('@/app/api/auth/webauthn/authenticate/options/route');
@@ -138,7 +147,7 @@ function call(path: string, c: Call = {}) {
   return new NextRequest(`${scheme}://${host}${path}`, { method, headers, body: text });
 }
 
-const dayParams = (day: string) => ({ params: Promise.resolve({ day }) });
+const idParams = (id: string) => ({ params: Promise.resolve({ id }) });
 
 function setCookies(res: Response): Map<string, string> {
   const out = new Map<string, string>();
@@ -221,6 +230,7 @@ async function setUp(a: Authenticator) {
   return {
     session,
     first: first.body,
+    raw,
     key: await importDataKey(raw),
     cid,
     wrap,
@@ -228,35 +238,96 @@ async function setUp(a: Authenticator) {
   };
 }
 
-async function entryBody(key: CryptoKey, day: string, text: string, base: number) {
-  const body = await seal(key, JSON.stringify({ v: 1, doc: text }), entryAad(day));
-  return { base, ...body, preview: await seal(key, text.slice(0, 20), previewAad(day)) };
+/** Stores an entry the way the agent link does: sealed and bound to its id. */
+async function storeEntry(key: CryptoKey, a: number, text: string) {
+  const id = newEntryId();
+  const plain = JSON.stringify({
+    v: 1,
+    text,
+    at: new Date(a).toISOString(),
+    via: 'test',
+  });
+  assert.equal(
+    await diaryStore.addEntry(id, a, await seal(key, plain, entryAad(id))),
+    'added'
+  );
+  return id;
 }
 
-function put(day: string, body: unknown, session: string, c: Call = {}) {
-  return dayRoute.PUT(
-    call(`/api/diary/entries/${day}`, {
-      method: 'PUT',
-      body,
-      cookies: { diary_session: session },
-      ...c,
-    }),
-    dayParams(day)
+/** What the browser posts to connect an agent, and the link's secret. */
+async function agentBody(raw: Uint8Array<ArrayBuffer>, label = 'instinct') {
+  const { id, secret, token } = newAgentToken();
+  const wrap = await wrapForPasskey(
+    await kekFromAgentSecret(secret),
+    raw,
+    agentWrapId(id)
+  );
+  return {
+    body: { id, hash: await agentSecretHash(secret), wrap, label, tz: 'Asia/Kolkata' },
+    secret,
+    token,
+  };
+}
+
+function connect(body: unknown, session: string, c: Call = {}) {
+  return agentsRoute.POST(
+    call('/api/diary/agents', { body, cookies: { diary_session: session }, ...c })
   );
 }
 
+function listEntries(session: string, query = '', c: Call = {}) {
+  return entriesRoute.GET(
+    call(`/api/diary/entries${query}`, { cookies: { diary_session: session }, ...c })
+  );
+}
+
+function deleteEntry(id: string, session: string, c: Call = {}) {
+  return entryRoute.DELETE(
+    call(`/api/diary/entries/${id}`, {
+      method: 'DELETE',
+      cookies: { diary_session: session },
+      ...c,
+    }),
+    idParams(id)
+  );
+}
+
+function turnOff(id: string, session: string, c: Call = {}) {
+  return agentRoute.DELETE(
+    call(`/api/diary/agents/${id}`, {
+      method: 'DELETE',
+      cookies: { diary_session: session },
+      ...c,
+    }),
+    idParams(id)
+  );
+}
+
+const SOME_ID = 'AAAAAAAAAAAAAAAA';
+
 // A request to every data route, carrying whatever credential `c` adds.
 function everyDataRoute(c: Call) {
-  const day = '2026-12-11';
   return [
     ['GET entries', () => entriesRoute.GET(call('/api/diary/entries', c))],
-    ['GET day', () => dayRoute.GET(call(`/api/diary/entries/${day}`, c), dayParams(day))],
     [
-      'PUT day',
+      'DELETE entry',
       () =>
-        dayRoute.PUT(
-          call(`/api/diary/entries/${day}`, { method: 'PUT', body: {}, ...c }),
-          dayParams(day)
+        entryRoute.DELETE(
+          call(`/api/diary/entries/${SOME_ID}`, { method: 'DELETE', ...c }),
+          idParams(SOME_ID)
+        ),
+    ],
+    ['GET agents', () => agentsRoute.GET(call('/api/diary/agents', c))],
+    [
+      'POST agents',
+      () => agentsRoute.POST(call('/api/diary/agents', { body: {}, ...c })),
+    ],
+    [
+      'DELETE agent',
+      () =>
+        agentRoute.DELETE(
+          call(`/api/diary/agents/${SOME_ID}`, { method: 'DELETE', ...c }),
+          idParams(SOME_ID)
         ),
     ],
     ['POST init', () => initRoute.POST(call('/api/diary/init', { body: {}, ...c }))],
@@ -389,54 +460,50 @@ test('a CMS challenge cannot unlock the diary, nor a diary challenge log into th
 
 test('a cross-origin caller is refused, with or without a session', async () => {
   const device = dev.newAuthenticator(0);
-  const { session, key } = await setUp(device);
+  const { session, key, raw } = await setUp(device);
+  const id = await storeEntry(key, 1_000, 'keep me');
+  const { body } = await agentBody(raw);
   for (const origin of [SITE_URL, 'http://localhost:3000', 'https://evil.example']) {
     const opts = await optionsRoute.POST(
       call('/api/diary/unlock/options', { body: {}, origin })
     );
     assert.equal(opts.status, 403, origin);
-    const res = await put(
-      '2026-12-11',
-      await entryBody(key, '2026-12-11', 'x', 0),
-      session,
-      {
-        origin,
-      }
+    assert.equal((await connect(body, session, { origin })).status, 403, origin);
+    assert.equal((await deleteEntry(id, session, { origin })).status, 403, origin);
+    assert.equal((await turnOff(body.id, session, { origin })).status, 403, origin);
+    assert.equal((await listEntries(session, '', { origin })).status, 403, origin);
+    const agents = await agentsRoute.GET(
+      call('/api/diary/agents', { cookies: { diary_session: session }, origin })
     );
-    assert.equal(res.status, 403, origin);
-    const read = await entriesRoute.GET(
-      call('/api/diary/entries', { cookies: { diary_session: session }, origin })
-    );
-    assert.equal(read.status, 403, origin);
+    assert.equal(agents.status, 403, origin);
   }
   // A same-origin GET carries no Origin header; it is allowed.
-  const read = await entriesRoute.GET(
-    call('/api/diary/entries', { cookies: { diary_session: session }, origin: null })
+  assert.equal((await listEntries(session, '', { origin: null })).status, 200);
+  const agents = await agentsRoute.GET(
+    call('/api/diary/agents', { cookies: { diary_session: session }, origin: null })
   );
-  assert.equal(read.status, 200);
+  assert.equal(agents.status, 200);
   // A write with no Origin is refused.
-  const res = await put(
-    '2026-12-11',
-    await entryBody(key, '2026-12-11', 'x', 0),
-    session,
-    {
-      origin: null,
-    }
-  );
-  assert.equal(res.status, 403);
+  assert.equal((await connect(body, session, { origin: null })).status, 403);
+  assert.equal((await deleteEntry(id, session, { origin: null })).status, 403);
+  assert.equal((await turnOff(body.id, session, { origin: null })).status, 403);
+  // Nothing changed.
+  assert.equal((await diaryStore.listTimeline({ limit: 10 }))[0]?.id, id);
+  assert.deepEqual(await diaryStore.listAgents(), []);
 });
 
 test('a form-encodable body is refused before it is read', async () => {
   const device = dev.newAuthenticator(0);
-  const { session, key } = await setUp(device);
-  const body = await entryBody(key, '2026-12-11', 'x', 0);
+  const { session, raw } = await setUp(device);
+  const { body } = await agentBody(raw);
   for (const contentType of [
     'text/plain',
     'application/x-www-form-urlencoded',
     'text/plain; charset=application/json',
   ]) {
-    assert.equal((await put('2026-12-11', body, session, { contentType })).status, 415);
+    assert.equal((await connect(body, session, { contentType })).status, 415);
   }
+  assert.deepEqual(await diaryStore.listAgents(), []);
 });
 
 // --- 6: replay ------------------------------------------------------------------------
@@ -470,26 +537,6 @@ test('an unknown passkey or a bad signature does not unlock', async () => {
 });
 
 // --- 8, 9, 10: overwrites ---------------------------------------------------------------
-
-test('a save from a stale revision is refused and the page is unchanged', async () => {
-  const device = dev.newAuthenticator(0);
-  const { session, key } = await setUp(device);
-  const day = '2026-12-11';
-  const first = await put(day, await entryBody(key, day, 'first', 0), session);
-  assert.equal(first.status, 200);
-  assert.equal(((await first.json()) as { n: number }).n, 1);
-
-  const stale = await put(day, await entryBody(key, day, 'other tab', 0), session);
-  assert.equal(stale.status, 409);
-  assert.deepEqual(await stale.json(), { error: 'changed', n: 1 });
-
-  const got = await dayRoute.GET(
-    call(`/api/diary/entries/${day}`, { cookies: { diary_session: session } }),
-    dayParams(day)
-  );
-  const entry = (await got.json()) as { n: number; ct: string };
-  assert.equal(entry.n, 1);
-});
 
 test('the diary key cannot be replaced once it exists', async () => {
   const device = dev.newAuthenticator(0);
@@ -534,35 +581,72 @@ test('a passkey wrap is stored under the session credential and never replaced',
   assert.deepEqual(await diaryStore.getKeyWrap(secondCid), newWrap);
 });
 
-// --- 11, 12: sizes and names ---------------------------------------------------------
-
-test('oversized, unsized and over-cap bodies are refused', async () => {
+test('an agent id is never reused: a second connection under it is refused', async () => {
   const device = dev.newAuthenticator(0);
-  const { session, key } = await setUp(device);
-  const day = '2026-12-11';
-  const big = { ...(await entryBody(key, day, 'x', 0)), ct: 'A'.repeat(2_000_000) };
-  assert.equal((await put(day, big, session)).status, 413);
-  assert.equal(
-    (await put(day, await entryBody(key, day, 'x', 0), session, { length: false }))
-      .status,
-    411
-  );
-  const overCap = { ...(await entryBody(key, day, 'x', 0)), ct: 'A'.repeat(1_400_001) };
-  assert.equal((await put(day, overCap, session)).status, 400);
-  const notB64 = { ...(await entryBody(key, day, 'x', 0)), ct: 'not base64url!' };
-  assert.equal((await put(day, notB64, session)).status, 400);
-  assert.equal(fake.hashes.get('diary:body'), undefined);
+  const { session, raw } = await setUp(device);
+  const { body } = await agentBody(raw);
+  assert.equal((await connect(body, session)).status, 201);
+  const other = await agentBody(raw, 'impostor');
+  const res = await connect({ ...other.body, id: body.id }, session);
+  assert.equal(res.status, 409);
+  assert.deepEqual(await res.json(), { error: 'already exists' });
+  const stored = await diaryStore.getAgent(body.id);
+  assert.equal(stored?.hash, body.hash);
+  assert.equal(stored?.label, 'instinct');
 });
 
-test('a day must be a real calendar date', async () => {
+// --- 11, 12: sizes and names ---------------------------------------------------------
+
+test('oversized, unsized and malformed agent bodies are refused', async () => {
   const device = dev.newAuthenticator(0);
-  const { session, key } = await setUp(device);
-  for (const day of ['../x', '2026-13-01', '2026-02-30', 'diary:keys', '2026-12-11x']) {
-    assert.equal(
-      (await put(day, await entryBody(key, '2026-12-11', 'x', 0), session)).status,
-      400,
-      day
-    );
+  const { session, raw } = await setUp(device);
+  const { body } = await agentBody(raw);
+  assert.equal(
+    (await connect({ ...body, label: 'x'.repeat(10_000) }, session)).status,
+    413
+  );
+  assert.equal((await connect(body, session, { length: false })).status, 411);
+  for (const bad of [
+    { ...body, label: 'x'.repeat(41) },
+    { ...body, label: '   ' },
+    { ...body, tz: 'Mars/Olympus' },
+    { ...body, hash: 'not base64url!'.padEnd(43, 'A') },
+    { ...body, id: 'short' },
+    { ...body, wrap: { ...body.wrap, ct: 'A'.repeat(63) } },
+  ]) {
+    assert.equal((await connect(bad, session)).status, 400);
+  }
+  assert.equal((await connect(body, session, { raw: '{"id":' })).status, 400);
+  assert.deepEqual(await diaryStore.listAgents(), []);
+});
+
+test('an entry or agent id must be 16 base64url characters', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session } = await setUp(device);
+  for (const id of [
+    '../x',
+    'diary:keys',
+    'A'.repeat(15),
+    'A'.repeat(17),
+    'AAAAAAAA/AAAAAAA',
+    'AAAAAAAA+AAAAAAA',
+  ]) {
+    assert.equal((await deleteEntry(id, session)).status, 400, id);
+    assert.equal((await turnOff(id, session)).status, 400, id);
+  }
+});
+
+test('the timeline query is bounded', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session } = await setUp(device);
+  for (const query of [
+    '?limit=0',
+    '?limit=501',
+    '?limit=abc',
+    '?before=-1',
+    '?before=1.5',
+  ]) {
+    assert.equal((await listEntries(session, query)).status, 400, query);
   }
 });
 
@@ -590,20 +674,31 @@ test('on the site host, every diary route is a 404', async () => {
 
 test('a store failure answers 503 and logs neither the error nor the payload', async () => {
   const device = dev.newAuthenticator(0);
-  const { session, key } = await setUp(device);
+  const { session, raw } = await setUp(device);
   const logged: unknown[] = [];
   mock.method(console, 'error', (...args: unknown[]) => logged.push(...args));
   mock.method(fake, 'eval', async () => {
     throw new Error('ERR script failed near zebracorn42');
   });
-  const res = await put(
-    '2026-12-11',
-    await entryBody(key, '2026-12-11', 'zebracorn42', 0),
-    session
-  );
-  assert.equal(res.status, 503);
-  assert.doesNotMatch(await res.text(), /zebracorn42|script/);
-  assert.doesNotMatch(logged.map(String).join('\n'), /zebracorn42|script failed/);
+  mock.method(fake, 'zrange', async () => {
+    throw new Error('ERR zrange failed near zebracorn42');
+  });
+  mock.method(fake, 'hgetall', async () => {
+    throw new Error('ERR hgetall failed near zebracorn42');
+  });
+  const { body } = await agentBody(raw, 'zebracorn42');
+  for (const res of [
+    await connect(body, session),
+    await listEntries(session),
+    await deleteEntry(SOME_ID, session),
+    await agentsRoute.GET(
+      call('/api/diary/agents', { cookies: { diary_session: session } })
+    ),
+  ]) {
+    assert.equal(res.status, 503);
+    assert.doesNotMatch(await res.text(), /zebracorn42|failed/);
+  }
+  assert.doesNotMatch(logged.map(String).join('\n'), /zebracorn42|failed near/);
 });
 
 // --- 18: metering ------------------------------------------------------------------------
@@ -625,8 +720,10 @@ test('no passkeys enrolled answers 409 so the page can say so', async () => {
 
 test('the backup needs its token before it reads anything, and returns no diary data', async () => {
   const device = dev.newAuthenticator(0);
-  const { session, key } = await setUp(device);
-  await put('2026-12-11', await entryBody(key, '2026-12-11', 'secret words', 0), session);
+  const { session, key, raw, cid, wrap } = await setUp(device);
+  const id = await storeEntry(key, 1_000, 'secret words');
+  const agent = await agentBody(raw, 'backup-agent-label');
+  assert.equal((await connect(agent.body, session)).status, 201);
   process.env.DIARY_BACKUP_TOKEN = BACKUP_TOKEN;
   process.env.R2_BACKUP_BUCKET_NAME = 'backups-bucket';
 
@@ -658,14 +755,31 @@ test('the backup needs its token before it reads anything, and returns no diary 
   );
   assert.equal(res.status, 200);
   const out = (await res.json()) as Record<string, unknown>;
-  assert.deepEqual(Object.keys(out).sort(), ['bytes', 'days', 'key']);
+  assert.deepEqual(Object.keys(out).sort(), ['bytes', 'entries', 'key']);
   assert.match(String(out.key), /^backups\/diary-\d{4}-\d{2}-\d{2}\.json$/);
-  assert.equal(out.days, 1);
+  assert.equal(out.entries, 1);
   assert.equal(r2Puts.length, 1);
   assert.equal(r2Puts[0].Bucket, 'backups-bucket');
+  assert.equal(out.bytes, Buffer.byteLength(r2Puts[0].Body));
   assert.doesNotMatch(r2Puts[0].Body, /secret words/);
+  // Agent connections stay out: an old link plus a backup must open nothing.
+  assert.doesNotMatch(
+    r2Puts[0].Body,
+    new RegExp(`${agent.body.id}|${agent.body.hash}|backup-agent-label`)
+  );
   const backup = JSON.parse(r2Puts[0].Body);
-  assert.deepEqual(Object.keys(backup.body['2026-12-11']).sort(), ['ct', 'iv', 'v']);
+  assert.deepEqual(Object.keys(backup).sort(), [
+    'entries',
+    'exportedAt',
+    'keys',
+    'recovery',
+    'v',
+  ]);
+  assert.equal(backup.v, 2);
+  assert.deepEqual(backup.keys, { [cid]: wrap });
+  assert.equal(backup.entries.length, 1);
+  assert.equal(backup.entries[0].id, id);
+  assert.deepEqual(Object.keys(backup.entries[0]).sort(), ['a', 'ct', 'id', 'iv', 'v']);
 });
 
 test('the backup answers 503 when it is not configured', async () => {
@@ -683,36 +797,32 @@ test('the backup answers 503 when it is not configured', async () => {
 test('an old-epoch, tampered or expired session is refused', async () => {
   const device = dev.newAuthenticator(0);
   const { session } = await setUp(device);
-  const read = (s: string) =>
-    entriesRoute.GET(call('/api/diary/entries', { cookies: { diary_session: s } }));
-  assert.equal((await read(session)).status, 200);
-  assert.equal((await read(`${session.slice(0, -2)}xx`)).status, 401);
+  assert.equal((await listEntries(session)).status, 200);
+  assert.equal((await listEntries(`${session.slice(0, -2)}xx`)).status, 401);
 
   mock.timers.enable({ apis: ['Date'], now: Date.now() + 31 * 60_000 });
-  assert.equal((await read(session)).status, 401);
+  assert.equal((await listEntries(session)).status, 401);
   mock.timers.reset();
 
   // A CMS logout or passkey removal bumps the shared epoch: the diary locks too.
   await webauthnStore.revokeSessions();
-  assert.equal((await read(session)).status, 401);
+  assert.equal((await listEntries(session)).status, 401);
 });
 
 test('a session is refreshed after five minutes of use, so activity keeps it alive', async () => {
   const device = dev.newAuthenticator(0);
   const { session } = await setUp(device);
-  const read = (s: string) =>
-    entriesRoute.GET(call('/api/diary/entries', { cookies: { diary_session: s } }));
-  assert.equal(setCookies(await read(session)).get('diary_session'), undefined);
+  assert.equal(setCookies(await listEntries(session)).get('diary_session'), undefined);
 
   mock.timers.enable({ apis: ['Date'], now: Date.now() + 6 * 60_000 });
-  const refreshed = setCookies(await read(session)).get('diary_session');
+  const refreshed = setCookies(await listEntries(session)).get('diary_session');
   assert.ok(refreshed && refreshed !== session);
   // 33 minutes after the unlock the first cookie (30 min) is dead; the one
   // refreshed at minute 6 lives to minute 36.
   mock.timers.reset();
   mock.timers.enable({ apis: ['Date'], now: Date.now() + 33 * 60_000 });
-  assert.equal((await read(session)).status, 401);
-  assert.equal((await read(refreshed)).status, 200);
+  assert.equal((await listEntries(session)).status, 401);
+  assert.equal((await listEntries(refreshed)).status, 200);
 });
 
 test('lock clears the diary cookie and leaves the session epoch alone', async () => {
@@ -726,11 +836,208 @@ test('lock clears the diary cookie and leaves the session epoch alone', async ()
   assert.equal(await webauthnStore.getSessionEpoch(), epoch);
 });
 
+// --- agent connections -----------------------------------------------------------------
+
+test('connecting an agent needs a passkey unlock in the last five minutes', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, raw } = await setUp(device);
+  const start = Date.now();
+
+  mock.timers.enable({ apis: ['Date'], now: start + 4 * 60_000 });
+  assert.equal((await connect((await agentBody(raw)).body, session)).status, 201);
+
+  // Past five minutes, a session kept alive by refreshes still carries the
+  // old unlock time.
+  mock.timers.reset();
+  mock.timers.enable({ apis: ['Date'], now: start + 6 * 60_000 });
+  const refreshed = setCookies(await listEntries(session)).get('diary_session');
+  assert.ok(refreshed);
+  for (const s of [session, refreshed]) {
+    const res = await connect((await agentBody(raw)).body, s);
+    assert.equal(res.status, 401);
+    assert.deepEqual(await res.json(), { error: 'unlock again' });
+  }
+  assert.equal((await diaryStore.listAgents()).length, 1);
+
+  // A fresh unlock opens it again.
+  const { session: fresh } = await unlock(device);
+  assert.equal((await connect((await agentBody(raw)).body, fresh)).status, 201);
+});
+
+test('connecting stores the wrap verbatim; the agent list never shows it', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, raw } = await setUp(device);
+  const now = Date.now();
+  mock.timers.enable({ apis: ['Date'], now });
+  const a = await agentBody(raw, 'instinct');
+  const res = await connect(a.body, session);
+  assert.equal(res.status, 201);
+  assert.deepEqual(await res.json(), { ok: true });
+  const b = await agentBody(raw, 'laptop');
+  assert.equal((await connect(b.body, session)).status, 201);
+
+  const { id, ...rest } = a.body;
+  assert.deepEqual(await diaryStore.getAgent(id), { v: 1, ...rest, at: now });
+  // The link's secret opens the stored wrap, and nothing else does.
+  const stored = await diaryStore.getAgent(id);
+  assert.ok(stored);
+  assert.deepEqual(
+    await unwrapForPasskey(
+      await kekFromAgentSecret(a.secret),
+      stored.wrap,
+      agentWrapId(id)
+    ),
+    raw
+  );
+
+  await diaryStore.touchAgent(b.body.id, now + 5);
+  const list = await agentsRoute.GET(
+    call('/api/diary/agents', { cookies: { diary_session: session } })
+  );
+  assert.equal(list.status, 200);
+  const text = await list.text();
+  for (const secretish of [a.body.hash, a.body.wrap.ct, b.body.hash, b.body.wrap.ct]) {
+    assert.ok(!text.includes(secretish));
+  }
+  const { agents } = JSON.parse(text) as { agents: Record<string, unknown>[] };
+  assert.equal(agents.length, 2);
+  for (const agent of agents) {
+    assert.deepEqual(Object.keys(agent).sort(), ['at', 'id', 'label', 'tz', 'used']);
+  }
+  const byId = new Map(agents.map((x) => [x.id, x]));
+  assert.deepEqual(byId.get(a.body.id), {
+    id: a.body.id,
+    label: 'instinct',
+    tz: 'Asia/Kolkata',
+    at: now,
+    used: null,
+  });
+  assert.equal(byId.get(b.body.id)?.used, now + 5);
+});
+
+test('no more than the agent limit can be connected', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, raw } = await setUp(device);
+  for (let i = 0; i < DIARY_AGENTS_MAX; i++) {
+    assert.equal(
+      (await connect((await agentBody(raw, `a${i}`)).body, session)).status,
+      201
+    );
+  }
+  const res = await connect((await agentBody(raw, 'one too many')).body, session);
+  assert.equal(res.status, 409);
+  assert.deepEqual(await res.json(), { error: 'too many agents' });
+  assert.equal((await diaryStore.listAgents()).length, DIARY_AGENTS_MAX);
+});
+
+test('an agent cannot be connected before the diary exists', async () => {
+  const device = dev.newAuthenticator(0);
+  await enroll(device);
+  const { session } = await unlock(device);
+  const res = await connect((await agentBody(newDataKeyBytes())).body, session);
+  assert.equal(res.status, 409);
+  assert.deepEqual(await res.json(), { error: 'not set up' });
+  assert.deepEqual(await diaryStore.listAgents(), []);
+});
+
+test('turning an agent off removes it; an unknown one is 404', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, raw } = await setUp(device);
+  const { body } = await agentBody(raw);
+  assert.equal((await connect(body, session)).status, 201);
+  const res = await turnOff(body.id, session);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true });
+  assert.equal(await diaryStore.getAgent(body.id), null);
+  const again = await turnOff(body.id, session);
+  assert.equal(again.status, 404);
+  assert.deepEqual(await again.json(), { error: 'no agent' });
+});
+
+// --- entries ---------------------------------------------------------------------------
+
+test('deleting an entry removes it; an unknown one is 404', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key } = await setUp(device);
+  const keep = await storeEntry(key, 1_000, 'keep');
+  const gone = await storeEntry(key, 2_000, 'gone');
+  const res = await deleteEntry(gone, session);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true });
+  assert.deepEqual(
+    (await diaryStore.listTimeline({ limit: 10 })).map((e) => e.id),
+    [keep]
+  );
+  for (const id of [gone, SOME_ID]) {
+    const again = await deleteEntry(id, session);
+    assert.equal(again.status, 404);
+    assert.deepEqual(await again.json(), { error: 'no entry' });
+  }
+});
+
+test('the timeline pages newest first by `before`, and says when there is more', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key } = await setUp(device);
+  const ids = [];
+  for (const a of [1_000, 2_000, 3_000, 4_000, 5_000])
+    ids.push(await storeEntry(key, a, `at ${a}`));
+  type Page = { entries: { id: string; a: number }[]; more: boolean };
+  const page = async (query: string) => {
+    const res = await listEntries(session, query);
+    assert.equal(res.status, 200, query);
+    const body = (await res.json()) as Page;
+    return [body.entries.map((e) => e.a), body.more];
+  };
+  assert.deepEqual(await page('?limit=2'), [[5_000, 4_000], true]);
+  assert.deepEqual(await page('?before=4000&limit=2'), [[3_000, 2_000], true]);
+  assert.deepEqual(await page('?before=2000&limit=2'), [[1_000], false]);
+  assert.deepEqual(await page('?before=1000&limit=2'), [[], false]);
+  assert.deepEqual(await page(''), [[5_000, 4_000, 3_000, 2_000, 1_000], false]);
+  // A full last page says `more`; the next page is then empty.
+  assert.deepEqual(await page('?limit=5'), [[5_000, 4_000, 3_000, 2_000, 1_000], true]);
+});
+
+test('entries written in the same millisecond all show, and paging misses none', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key } = await setUp(device);
+  const written = [];
+  for (const text of ['one', 'two', 'three'])
+    written.push(await storeEntry(key, 7_000, text));
+  type Page = {
+    entries: { id: string; iv: string; ct: string; a: number }[];
+    more: boolean;
+  };
+  const first = (await (await listEntries(session, '?limit=2')).json()) as Page;
+  assert.deepEqual(
+    first.entries.map((e) => e.a),
+    [7_002, 7_001]
+  );
+  assert.equal(first.more, true);
+  const before = first.entries[1].a;
+  const second = (await (
+    await listEntries(session, `?before=${before}&limit=2`)
+  ).json()) as Page;
+  assert.deepEqual(
+    second.entries.map((e) => e.a),
+    [7_000]
+  );
+  const all = [...first.entries, ...second.entries];
+  assert.deepEqual(
+    all.map((e) => e.id),
+    [...written].reverse()
+  );
+  // Moving the instant left the sealed text as written, still bound to its id.
+  const texts = await Promise.all(
+    all.map(async (e) => JSON.parse(await open(key, e, entryAad(e.id))).text)
+  );
+  assert.deepEqual(texts, ['three', 'two', 'one']);
+});
+
 // --- the happy path --------------------------------------------------------------------
 
-test('unlock, set up, save, list and read back a page', async () => {
+test('unlock, set up, connect an agent, and read back what it wrote', async () => {
   const device = dev.newAuthenticator(0);
-  const { session, first, key, wrap, cid } = await setUp(device);
+  const { session, first, key, raw, wrap, cid } = await setUp(device);
   assert.equal(first.initialized, false);
   assert.equal(first.wrap, null);
   assert.equal(first.credential, cid);
@@ -740,25 +1047,31 @@ test('unlock, set up, save, list and read back a page', async () => {
   assert.equal(again.body.initialized, true);
   assert.deepEqual(again.body.wrap, wrap);
 
-  const day = '2026-12-11';
-  const saved = await put(day, await entryBody(key, day, 'hello', 0), session);
-  assert.equal(saved.status, 200);
-  const list = await entriesRoute.GET(
-    call('/api/diary/entries', { cookies: { diary_session: session } })
+  const agent = await agentBody(raw);
+  assert.equal((await connect(agent.body, session)).status, 201);
+  // The agent link, holding only its secret, writes an entry.
+  const stored = await diaryStore.getAgent(agent.body.id);
+  assert.ok(stored);
+  const agentKey = await importDataKey(
+    await unwrapForPasskey(
+      await kekFromAgentSecret(agent.secret),
+      stored.wrap,
+      agentWrapId(agent.body.id)
+    )
   );
-  const { days } = (await list.json()) as { days: { day: string; n: number }[] };
+  const id = await storeEntry(agentKey, Date.UTC(2026, 11, 11, 14, 12), 'hello');
+
+  const list = await listEntries(session);
+  assert.equal(list.status, 200);
+  const { entries, more } = (await list.json()) as {
+    entries: { id: string; iv: string; ct: string; a: number }[];
+    more: boolean;
+  };
+  assert.equal(more, false);
   assert.deepEqual(
-    days.map((d) => [d.day, d.n]),
-    [[day, 1]]
+    entries.map((e) => e.id),
+    [id]
   );
-  const got = await dayRoute.GET(
-    call(`/api/diary/entries/${day}`, { cookies: { diary_session: session } }),
-    dayParams(day)
-  );
-  assert.equal(got.status, 200);
-  const missing = await dayRoute.GET(
-    call('/api/diary/entries/2026-12-10', { cookies: { diary_session: session } }),
-    dayParams('2026-12-10')
-  );
-  assert.equal(missing.status, 404);
+  const plain = JSON.parse(await open(key, entries[0], entryAad(id)));
+  assert.equal(plain.text, 'hello');
 });

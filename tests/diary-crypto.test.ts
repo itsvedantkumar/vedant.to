@@ -1,21 +1,26 @@
 // Covers lib/diary/crypto.mjs, the diary's whole key hierarchy, with the same
 // Web Crypto the browser uses: a data key wrapped by a key derived from the
-// passkey's PRF output, the same data key wrapped to the recovery public key,
-// and pages sealed under the data key and bound to their day.
+// passkey's PRF output, the same data key wrapped to the recovery public key
+// and to each agent link's secret, and entries sealed under the data key and
+// bound to their id.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   PRF_SALT,
+  agentSecretHash,
+  agentWrapId,
   b64u,
   credentialHash,
   entryAad,
   fromB64u,
   generateRecoveryKeyPair,
   importDataKey,
+  kekFromAgentSecret,
   kekFromPrf,
+  newAgentToken,
   newDataKeyBytes,
+  newEntryId,
   open,
-  previewAad,
   recoveryKeyId,
   seal,
   unwrapForPasskey,
@@ -23,6 +28,7 @@ import {
   wrapForPasskey,
   wrapForRecovery,
 } from '@/lib/diary/crypto.mjs';
+import { diaryAgentTokenSchema, diaryIdSchema } from '@/lib/validation';
 
 const prf = () => crypto.getRandomValues(new Uint8Array(32));
 const CID = 'Q0lELWZvci10aGUtdGVzdA';
@@ -85,23 +91,84 @@ test('another recovery key cannot open the record', async () => {
   );
 });
 
-test('a sealed page opens only as the day it was written for', async () => {
+test('a sealed entry opens only as the id it was written for', async () => {
   const key = await importDataKey(newDataKeyBytes());
-  const sealed = await seal(key, 'dear diary', entryAad('2026-12-11'));
+  const a = newEntryId();
+  const b = newEntryId();
+  assert.equal(entryAad(a), `diary/entry/v2|${a}`);
+  const sealed = await seal(key, 'dear diary', entryAad(a));
   assert.equal(sealed.iv.length, 16);
   assert.ok(!sealed.ct.includes('dear'));
-  assert.equal(await open(key, sealed, entryAad('2026-12-11')), 'dear diary');
-  await assert.rejects(open(key, sealed, entryAad('2026-12-10')));
-  await assert.rejects(open(key, sealed, previewAad('2026-12-11')));
-  await assert.rejects(
-    open(await importDataKey(newDataKeyBytes()), sealed, entryAad('2026-12-11'))
+  assert.equal(await open(key, sealed, entryAad(a)), 'dear diary');
+  // Moved under another id, it fails: the server cannot swap entries.
+  await assert.rejects(open(key, sealed, entryAad(b)));
+  await assert.rejects(open(await importDataKey(newDataKeyBytes()), sealed, entryAad(a)));
+});
+
+test('an entry id is 16 base64url characters and fresh each time', () => {
+  const ids = new Set(Array.from({ length: 50 }, () => newEntryId()));
+  assert.equal(ids.size, 50);
+  for (const id of ids) assert.equal(diaryIdSchema.safeParse(id).success, true, id);
+});
+
+test('an agent token is <id>.<secret>, the shape the link route accepts', () => {
+  const { id, secret, token } = newAgentToken();
+  assert.equal(diaryIdSchema.safeParse(id).success, true);
+  assert.equal(secret.length, 32);
+  assert.equal(token, `${id}.${b64u(secret)}`);
+  assert.equal(diaryAgentTokenSchema.safeParse(token).success, true);
+  const other = newAgentToken();
+  assert.notEqual(other.id, id);
+  assert.notDeepEqual(other.secret, secret);
+});
+
+test('the agent secret hash is its SHA-256, 43 base64url characters', async () => {
+  const { secret } = newAgentToken();
+  const hash = await agentSecretHash(secret);
+  assert.match(hash, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(hash, b64u(new Uint8Array(await crypto.subtle.digest('SHA-256', secret))));
+  assert.equal(await agentSecretHash(secret), hash);
+  assert.notEqual(await agentSecretHash(newAgentToken().secret), hash);
+});
+
+test('an agent wrap opens with its own secret and id only', async () => {
+  const { id, secret } = newAgentToken();
+  const raw = newDataKeyBytes();
+  assert.equal(agentWrapId(id), `agent:${id}`);
+  const wrap = await wrapForPasskey(
+    await kekFromAgentSecret(secret),
+    raw,
+    agentWrapId(id)
   );
+  // A fresh derivation from the same secret opens it.
+  assert.deepEqual(
+    await unwrapForPasskey(await kekFromAgentSecret(secret), wrap, agentWrapId(id)),
+    raw
+  );
+  // Another link's secret does not.
+  await assert.rejects(
+    unwrapForPasskey(
+      await kekFromAgentSecret(newAgentToken().secret),
+      wrap,
+      agentWrapId(id)
+    )
+  );
+  // Bound to its connection: neither under another agent id nor as a
+  // passkey wrap (a credential hash as the binding) does it open.
+  const kek = await kekFromAgentSecret(secret);
+  await assert.rejects(unwrapForPasskey(kek, wrap, agentWrapId(newAgentToken().id)));
+  await assert.rejects(unwrapForPasskey(kek, wrap, id));
+  await assert.rejects(unwrapForPasskey(kek, wrap, await credentialHash(id)));
+  // The secret as a PRF output derives a different key: a link's secret is no
+  // passkey, and a passkey's PRF output is no link.
+  await assert.rejects(unwrapForPasskey(await kekFromPrf(secret), wrap, agentWrapId(id)));
 });
 
 test('every seal uses a fresh IV', async () => {
   const key = await importDataKey(newDataKeyBytes());
-  const a = await seal(key, 'same', entryAad('2026-12-11'));
-  const b = await seal(key, 'same', entryAad('2026-12-11'));
+  const id = newEntryId();
+  const a = await seal(key, 'same', entryAad(id));
+  const b = await seal(key, 'same', entryAad(id));
   assert.notEqual(a.iv, b.iv);
   assert.notEqual(a.ct, b.ct);
 });

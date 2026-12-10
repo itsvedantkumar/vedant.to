@@ -1,7 +1,7 @@
 /**
- * Diary days: one page per calendar day, named `YYYY-MM-DD` by the device's
- * local clock. The day is the page's only identity, so the server parses it
- * strictly before it becomes part of a Redis field.
+ * Diary days and times. An entry is an instant (epoch ms); which day and
+ * clock time it shows under depends on a time zone: the browser's own when V
+ * reads, the agent connection's when an agent reads or writes.
  */
 
 export const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -15,16 +15,95 @@ export function isCalendarDay(day: string): boolean {
   return year >= 1970 && year <= 9999 && date.toISOString().slice(0, 10) === day;
 }
 
-/** Today's page on this device: its local calendar date, not UTC's. */
-export function localDay(date: Date): string {
-  const y = String(date.getFullYear()).padStart(4, '0');
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  const d = String(date.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+/** An IANA zone this runtime knows, e.g. `Asia/Kolkata`. */
+export function isTimeZone(tz: string): boolean {
+  if (!tz || tz.length > 64) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const wallFormat = new Map<string, Intl.DateTimeFormat>();
+
+/** The wall-clock fields of `ms` in `tz`. */
+function wall(ms: number, tz: string) {
+  let f = wallFormat.get(tz);
+  if (!f) {
+    f = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+    wallFormat.set(tz, f);
+  }
+  const p: Record<string, string> = {};
+  for (const { type, value } of f.formatToParts(ms)) p[type] = value;
+  return {
+    day: `${p.year.padStart(4, '0')}-${p.month}-${p.day}`,
+    time: `${p.hour}:${p.minute}:${p.second}`,
+    utc: Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second),
+  };
+}
+
+/** `tz`'s offset from UTC at instant `ms`, in ms (east positive). */
+function offsetAt(ms: number, tz: string): number {
+  return wall(ms, tz).utc - Math.floor(ms / 1000) * 1000;
+}
+
+/** The calendar day `ms` falls on in `tz`. */
+export function dayIn(ms: number, tz: string): string {
+  return wall(ms, tz).day;
+}
+
+/** `ms` as local ISO 8601 with its offset in `tz`: `2026-12-11T19:42:05+05:30`. */
+export function isoIn(ms: number, tz: string): string {
+  const { day, time } = wall(ms, tz);
+  const off = Math.round(offsetAt(ms, tz) / 60_000);
+  const sign = off < 0 ? '-' : '+';
+  const abs = Math.abs(off);
+  const hh = String(Math.floor(abs / 60)).padStart(2, '0');
+  const mm = String(abs % 60).padStart(2, '0');
+  return `${day}T${time}${sign}${hh}:${mm}`;
 }
 
 /**
- * "thursday, december 11, 2026". Pinned to UTC like lib/date.ts, so a day
+ * The instant a wall-clock time `YYYY-MM-DDTHH:MM[:SS]` names in `tz`, NaN
+ * for a malformed or out-of-range one. In a repeated hour the earlier instant
+ * wins; a time in a skipped hour moves forward by the gap (Temporal's
+ * 'compatible').
+ */
+export function wallToMs(local: string, tz: string): number {
+  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(local);
+  if (!m || !isCalendarDay(m[1]) || +m[2] > 23 || +m[3] > 59 || +(m[4] ?? 0) > 59) {
+    return NaN;
+  }
+  const [y, mo, d] = m[1].split('-').map(Number);
+  const guess = Date.UTC(y, mo - 1, d, +m[2], +m[3], +(m[4] ?? 0));
+  const before = guess - offsetAt(guess - 86_400_000, tz);
+  const after = guess - offsetAt(guess + 86_400_000, tz);
+  const fits = [before, after].filter((c) => wall(c, tz).utc === guess);
+  // Neither fits only in a skipped hour: the pre-gap offset lands past it.
+  return fits.length ? Math.min(...fits) : before;
+}
+
+/** [start, end) of `day` in `tz`, in epoch ms. */
+export function dayBounds(day: string, tz: string): [number, number] {
+  const start = wallToMs(`${day}T00:00`, tz);
+  const next = new Date(`${day}T00:00:00Z`);
+  next.setUTCDate(next.getUTCDate() + 1);
+  return [start, wallToMs(`${next.toISOString().slice(0, 10)}T00:00`, tz)];
+}
+
+/**
+ * "friday, december 11, 2026". Pinned to UTC like lib/date.ts, so a day
  * reads the same everywhere: it is a name, not an instant.
  */
 export function formatDay(day: string): string {
@@ -39,14 +118,9 @@ export function formatDay(day: string): string {
     .toLowerCase();
 }
 
-const PREVIEW_MAX = 120;
-
-/** The first non-empty line of a page, for the days list. */
-export function previewOf(text: string): string {
-  const line = text
-    .split('\n')
-    .map((l) => l.trim())
-    .find(Boolean);
-  if (!line) return '';
-  return line.length > PREVIEW_MAX ? `${line.slice(0, PREVIEW_MAX - 1)}…` : line;
+/** "7:42 pm" in `tz`. */
+export function formatTime(ms: number, tz: string): string {
+  return new Date(ms)
+    .toLocaleTimeString('en-US', { timeZone: tz, hour: 'numeric', minute: '2-digit' })
+    .toLowerCase();
 }

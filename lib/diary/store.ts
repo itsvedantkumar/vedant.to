@@ -4,34 +4,43 @@
  *
  * Every value is ciphertext or metadata about ciphertext (docs/diary.md):
  *
- *   diary:recovery  string  the data key wrapped to the recovery public key
- *   diary:keys      hash    credential hash → the data key wrapped for that passkey
- *   diary:index     hash    day → { n: revision, u: last save ms, p: sealed preview }
- *   diary:body      hash    day → { v: 1, iv, ct } the sealed page
- *   diary:rev       hash    day → revision, the compare-and-set counter
+ *   diary:recovery    string  the data key wrapped to the recovery public key
+ *   diary:keys        hash    credential hash → the data key wrapped for that passkey
+ *   diary:entries     hash    entry id → { v: 1, iv, ct, a: instant ms }
+ *   diary:timeline    zset    entry id, scored by its instant
+ *   diary:agents      hash    agent id → { v, hash, wrap, label, tz, at }
+ *   diary:agent-used  hash    agent id → last use ms
  *
- * The server learns which days have pages, when they were saved and how big
- * they are. Never their text.
+ * The server stores when each entry is dated and how long it is, never its
+ * text. An agent's request carries the secret that unwraps the data key, so
+ * the server reads and seals for that request alone (lib/diary/agent.ts).
  */
 
 import { z } from 'zod';
 import { redis } from '@/lib/redis';
 import {
-  diaryIndexEntrySchema,
+  DIARY_AGENTS_MAX,
+  diaryAgentRecordSchema,
   diaryKeyWrapSchema,
   diaryRecoverySchema,
-  diaryStoredBodySchema,
+  diaryStoredEntrySchema,
 } from '@/lib/validation';
 import type { KeyWrap, RecoveryRecord, Sealed } from '@/lib/diary/crypto.mjs';
 
 const RECOVERY = 'diary:recovery';
 const KEYS = 'diary:keys';
-const INDEX = 'diary:index';
-const BODY = 'diary:body';
-const REV = 'diary:rev';
+const ENTRIES = 'diary:entries';
+const TIMELINE = 'diary:timeline';
+const AGENTS = 'diary:agents';
+const AGENT_USED = 'diary:agent-used';
 
-export type IndexEntry = z.output<typeof diaryIndexEntrySchema>;
-export type StoredBody = z.output<typeof diaryStoredBodySchema>;
+/** Entries the diary holds at most: a bound on what a leaked link can pile up. */
+export const DIARY_ENTRIES_MAX = 100_000;
+
+export type StoredEntry = z.output<typeof diaryStoredEntrySchema>;
+export type ListedEntry = { id: string } & StoredEntry;
+export type AgentRecord = z.output<typeof diaryAgentRecordSchema>;
+export type ListedAgent = { id: string; used: number | null } & AgentRecord;
 
 /** A stored value failed its schema: never served, never overwritten blind. */
 export class DiaryDataError extends Error {
@@ -99,17 +108,33 @@ return redis.call('HSETNX', KEYS[2], ARGV[1], ARGV[2])
 `;
 
 /**
- * Saves a page if nobody saved it since `base`: {1, new revision} or
- * {0, current revision}. Two tabs editing the same day cannot silently
- * overwrite each other; the loser is told and chooses.
+ * Adds an entry under a fresh id: -1 no diary, -2 full, -3 another entry has
+ * this instant, 0 id taken, 1 added. The hash and the timeline change together
+ * or not at all. Instants are unique so the timeline pages exactly by them.
  */
-export const SAVE_LUA = `
-local cur = tonumber(redis.call('HGET', KEYS[1], ARGV[1]) or '0')
-if cur ~= tonumber(ARGV[2]) then return {0, cur} end
-redis.call('HSET', KEYS[1], ARGV[1], cur + 1)
-redis.call('HSET', KEYS[2], ARGV[1], ARGV[3])
-redis.call('HSET', KEYS[3], ARGV[1], ARGV[4])
-return {1, cur + 1}
+export const ADD_ENTRY_LUA = `
+if redis.call('EXISTS', KEYS[1]) == 0 then return -1 end
+if redis.call('ZCARD', KEYS[3]) >= tonumber(ARGV[4]) then return -2 end
+if redis.call('ZCOUNT', KEYS[3], ARGV[3], ARGV[3]) > 0 then return -3 end
+if redis.call('HSETNX', KEYS[2], ARGV[1], ARGV[2]) == 0 then return 0 end
+redis.call('ZADD', KEYS[3], ARGV[3], ARGV[1])
+return 1
+`;
+
+/** How far (ms) an entry's instant may move to make room for another at the same instant. */
+const NUDGE_MAX = 1000;
+
+/** Removes an entry from both keys: 1 removed, 0 there was none. */
+export const DELETE_ENTRY_LUA = `
+redis.call('ZREM', KEYS[2], ARGV[1])
+return redis.call('HDEL', KEYS[1], ARGV[1])
+`;
+
+/** Adds an agent connection: -1 no diary, -2 at the limit, 0 id taken, 1 added. */
+export const ADD_AGENT_LUA = `
+if redis.call('EXISTS', KEYS[1]) == 0 then return -1 end
+if redis.call('HLEN', KEYS[2]) >= tonumber(ARGV[3]) then return -2 end
+return redis.call('HSETNX', KEYS[2], ARGV[1], ARGV[2])
 `;
 
 export async function getRecovery(): Promise<RecoveryRecord | null> {
@@ -145,92 +170,183 @@ export async function linkKey(
   return 'uninitialized';
 }
 
-export type DayListing = { day: string } & IndexEntry;
-
-/** Every day with a page, newest first. */
-export async function listIndex(): Promise<DayListing[]> {
-  const all = (await db().hgetall<Record<string, unknown>>(INDEX)) ?? {};
-  return Object.entries(all)
-    .map(([day, value]) => ({
-      day,
-      ...parse(diaryIndexEntrySchema, value, `index ${day}`),
-    }))
-    .sort((a, b) => (a.day < b.day ? 1 : a.day > b.day ? -1 : 0));
-}
-
-export async function getEntry(
-  day: string
-): Promise<{ day: string; n: number; u: number; iv: string; ct: string } | null> {
-  const client = db();
-  const [body, index] = await Promise.all([
-    client.hget(BODY, day),
-    client.hget(INDEX, day),
-  ]);
-  if (body === null || index === null) return null;
-  const { iv, ct } = parse(diaryStoredBodySchema, body, `body ${day}`);
-  const { n, u } = parse(diaryIndexEntrySchema, index, `index ${day}`);
-  return { day, n, u, iv, ct };
-}
-
-export async function saveEntry(
-  day: string,
-  base: number,
-  sealed: Sealed,
-  preview: Sealed
-): Promise<{ ok: true; n: number; u: number } | { ok: false; current: number }> {
-  const u = Date.now();
-  const body: StoredBody = { v: 1, iv: sealed.iv, ct: sealed.ct };
-  const index: IndexEntry = { n: base + 1, u, p: preview };
-  const result = (await db().eval(
-    SAVE_LUA,
-    [REV, BODY, INDEX],
-    [day, String(base), JSON.stringify(body), JSON.stringify(index)]
-  )) as [number, number];
-  if (!Array.isArray(result) || result.length !== 2) {
-    throw new DiaryDataError('save script answered unexpectedly');
+/**
+ * Stores a sealed entry. When another entry already has instant `a` (two
+ * entries "at 7:30 pm"), this one moves a millisecond later until it fits:
+ * the sealed text and its displayed time are unchanged.
+ */
+export async function addEntry(
+  id: string,
+  a: number,
+  sealed: Sealed
+): Promise<'added' | 'exists' | 'full' | 'uninitialized'> {
+  for (let at = a; at <= a + NUDGE_MAX; at++) {
+    const value: StoredEntry = { v: 1, iv: sealed.iv, ct: sealed.ct, a: at };
+    const result = await db().eval(
+      ADD_ENTRY_LUA,
+      [RECOVERY, ENTRIES, TIMELINE],
+      [id, JSON.stringify(value), String(at), String(DIARY_ENTRIES_MAX)]
+    );
+    if (result === -3) continue;
+    if (result === 1) return 'added';
+    if (result === 0) return 'exists';
+    if (result === -2) return 'full';
+    return 'uninitialized';
   }
-  const [ok, n] = result.map(Number);
-  return ok === 1 ? { ok: true, n, u } : { ok: false, current: n };
+  return 'full';
+}
+
+export async function deleteEntry(id: string): Promise<boolean> {
+  return (await db().eval(DELETE_ENTRY_LUA, [ENTRIES, TIMELINE], [id])) === 1;
+}
+
+/** The stored entries for `ids`, in that order; ids with no entry are skipped. */
+async function entriesFor(ids: string[]): Promise<ListedEntry[]> {
+  if (ids.length === 0) return [];
+  const values = (await db().hmget<Record<string, unknown>>(ENTRIES, ...ids)) ?? {};
+  return ids.flatMap((id) =>
+    values[id] == null
+      ? []
+      : [{ id, ...parse(diaryStoredEntrySchema, values[id], `entry ${id}`) }]
+  );
+}
+
+/** Up to `limit` entries dated before `before` (ms, exclusive), newest first. */
+export async function listTimeline(opts: {
+  before?: number;
+  limit: number;
+}): Promise<ListedEntry[]> {
+  const max: '+inf' | `(${number}` =
+    opts.before === undefined ? '+inf' : `(${opts.before}`;
+  const ids = await db().zrange<string[]>(TIMELINE, max, '-inf', {
+    byScore: true,
+    rev: true,
+    offset: 0,
+    count: opts.limit,
+  });
+  return entriesFor(ids);
+}
+
+/** Entries dated in [start, end) ms, oldest first, at most `limit`. */
+export async function entriesBetween(
+  start: number,
+  end: number,
+  limit: number
+): Promise<ListedEntry[]> {
+  const ids = await db().zrange<string[]>(TIMELINE, start, `(${end}`, {
+    byScore: true,
+    offset: 0,
+    count: limit,
+  });
+  return entriesFor(ids);
+}
+
+/** The instants (ms) of entries dated in [start, end), oldest first; no ciphertext read. */
+export async function instantsBetween(start: number, end: number): Promise<number[]> {
+  const flat = await db().zrange<(string | number)[]>(TIMELINE, start, `(${end}`, {
+    byScore: true,
+    withScores: true,
+  });
+  const out: number[] = [];
+  for (let i = 1; i < flat.length; i += 2) out.push(Number(flat[i]));
+  return out;
+}
+
+/** Every entry, oldest first. */
+export async function allEntries(): Promise<ListedEntry[]> {
+  const all = (await db().hgetall<Record<string, unknown>>(ENTRIES)) ?? {};
+  return Object.entries(all)
+    .map(([id, value]) => ({
+      id,
+      ...parse(diaryStoredEntrySchema, value, `entry ${id}`),
+    }))
+    .sort((x, y) => x.a - y.a || (x.id < y.id ? -1 : 1));
+}
+
+export async function addAgent(
+  id: string,
+  record: AgentRecord
+): Promise<'added' | 'exists' | 'full' | 'uninitialized'> {
+  const result = await db().eval(
+    ADD_AGENT_LUA,
+    [RECOVERY, AGENTS],
+    [id, JSON.stringify(record), String(DIARY_AGENTS_MAX)]
+  );
+  if (result === 1) return 'added';
+  if (result === 0) return 'exists';
+  if (result === -2) return 'full';
+  return 'uninitialized';
+}
+
+export async function getAgent(id: string): Promise<AgentRecord | null> {
+  const value = await db().hget(AGENTS, id);
+  return value === null ? null : parse(diaryAgentRecordSchema, value, `agent ${id}`);
+}
+
+/** Every connection, newest first, with when it was last used. */
+export async function listAgents(): Promise<ListedAgent[]> {
+  const client = db();
+  const [agents, used] = await Promise.all([
+    client.hgetall<Record<string, unknown>>(AGENTS),
+    client.hgetall<Record<string, unknown>>(AGENT_USED),
+  ]);
+  return Object.entries(agents ?? {})
+    .map(([id, value]) => {
+      const last = Number(used?.[id]);
+      return {
+        id,
+        ...parse(diaryAgentRecordSchema, value, `agent ${id}`),
+        used: Number.isFinite(last) && last > 0 ? last : null,
+      };
+    })
+    .sort((x, y) => y.at - x.at);
+}
+
+/** Records a connection's use; best effort, never in the way of the request. */
+export async function touchAgent(id: string, at: number): Promise<void> {
+  await db().hset(AGENT_USED, { [id]: at });
+}
+
+/** Turns a connection off: its wrap is gone, so its secret opens nothing. */
+export async function removeAgent(id: string): Promise<boolean> {
+  const client = db();
+  const [removed] = await Promise.all([
+    client.hdel(AGENTS, id),
+    client.hdel(AGENT_USED, id),
+  ]);
+  return removed === 1;
 }
 
 export type DiaryExport = {
-  v: 1;
+  v: 2;
   exportedAt: string;
   recovery: RecoveryRecord | null;
   keys: Record<string, KeyWrap>;
-  index: Record<string, IndexEntry>;
-  body: Record<string, StoredBody>;
-  rev: Record<string, number>;
+  entries: ListedEntry[];
 };
 
 /**
- * The whole diary, ciphertext only, for the nightly backup. Five reads, each
- * validated, so a backup never carries a value the app would refuse to serve.
+ * The whole diary, ciphertext only, for the nightly backup. Agent
+ * connections stay out: a backup plus an old, turned-off link must not open
+ * the diary. The recovery key opens everything in it.
  */
 export async function exportAll(): Promise<DiaryExport> {
   const client = db();
-  const [recovery, keys, index, body, rev] = await Promise.all([
+  const [recovery, keys, entries] = await Promise.all([
     client.get(RECOVERY),
     client.hgetall<Record<string, unknown>>(KEYS),
-    client.hgetall<Record<string, unknown>>(INDEX),
-    client.hgetall<Record<string, unknown>>(BODY),
-    client.hgetall<Record<string, unknown>>(REV),
+    allEntries(),
   ]);
-  const each = <S extends z.ZodType>(
-    record: Record<string, unknown> | null,
-    schema: S,
-    what: string
-  ) =>
-    Object.fromEntries(
-      Object.entries(record ?? {}).map(([k, v]) => [k, parse(schema, v, `${what} ${k}`)])
-    ) as Record<string, z.output<S>>;
   return {
-    v: 1,
+    v: 2,
     exportedAt: new Date().toISOString(),
     recovery: recovery === null ? null : parse(diaryRecoverySchema, recovery, 'recovery'),
-    keys: each(keys, diaryKeyWrapSchema, 'key wrap'),
-    index: each(index, diaryIndexEntrySchema, 'index'),
-    body: each(body, diaryStoredBodySchema, 'body'),
-    rev: each(rev, z.coerce.number().int().min(0), 'rev'),
+    keys: Object.fromEntries(
+      Object.entries(keys ?? {}).map(([k, v]) => [
+        k,
+        parse(diaryKeyWrapSchema, v, `key wrap ${k}`),
+      ])
+    ),
+    entries,
   };
 }

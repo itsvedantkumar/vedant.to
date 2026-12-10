@@ -18,7 +18,8 @@ import type {
   AuthenticationResponseJSON,
   RegistrationResponseJSON,
 } from '@simplewebauthn/server';
-import { isCalendarDay } from '@/lib/diary/day';
+import { isCalendarDay, isTimeZone } from '@/lib/diary/day';
+import { DIARY_TEXT_MAX } from '@/lib/diary/schema';
 
 // --- result type -------------------------------------------------------------
 
@@ -251,20 +252,24 @@ export const whisperBodySchema = z.object({
 // --- diary -------------------------------------------------------------------
 
 /**
- * Everything the diary stores is ciphertext made in the browser
- * (lib/diary/crypto.mjs), so the server can check shape and size only. Exact
- * lengths where the plaintext is fixed: a 12-byte IV is 16 base64url
- * characters, a wrapped 32-byte key with its tag 64, a P-256 point 87.
+ * Everything the diary stores is ciphertext (lib/diary/crypto.mjs), so the
+ * server checks shape and size only. Exact lengths where the plaintext is
+ * fixed: a 12-byte IV or id is 16 base64url characters, a SHA-256 hash 43, a
+ * wrapped 32-byte key with its tag 64, a P-256 point 87.
  */
 const B64U = /^[A-Za-z0-9_-]*$/;
 const b64uExact = (n: number) => z.string().length(n).regex(B64U);
 const b64uUpTo = (max: number) => z.string().min(1).max(max).regex(B64U);
 const epochMs = z.number().int().min(0).max(8.64e15);
 
-/** Base64url ciphertext of one page; ~1 MB of editor JSON. */
-export const DIARY_ENTRY_CT_MAX = 1_400_000;
-/** Bytes a diary request body may carry: one page plus its preview and framing. */
-export const DIARY_BODY_MAX = 1_500_000;
+/** Base64url ciphertext of one entry: its text (≤ 4 bytes a character) in JSON with its tag. */
+export const DIARY_ENTRY_CT_MAX = 110_000;
+/** Bytes a diary request body may carry: a few wrapped keys and framing. */
+export const DIARY_BODY_MAX = 8_000;
+/** Bytes an agent request body may carry: one entry's text, JSON-escaped, and framing. */
+export const DIARY_AGENT_BODY_MAX = 150_000;
+/** Agent connections at once. */
+export const DIARY_AGENTS_MAX = 10;
 
 export const diaryKeyWrapSchema = z.object({
   v: z.literal(1),
@@ -292,29 +297,101 @@ export const diaryInitBodySchema = z.object({
 
 export const diaryKeyBodySchema = z.object({ wrap: diaryKeyWrapSchema });
 
-export const diaryEntryBodySchema = z.object({
-  /** The revision this save was based on; 0 for a page never saved. */
-  base: z
-    .number()
-    .int()
-    .min(0)
-    .max(2 ** 31 - 1),
-  iv: b64uExact(16),
-  ct: b64uUpTo(DIARY_ENTRY_CT_MAX),
-  preview: diarySealedSchema(1024),
-});
-
 export const diaryDaySchema = z.string().refine(isCalendarDay, 'not a calendar day');
 
-/** One row of the days index: revision, last save (ms), sealed preview. */
-export const diaryIndexEntrySchema = z.object({
-  n: z.number().int().min(1),
-  u: epochMs,
-  p: diarySealedSchema(1024),
-});
+export const diaryIdSchema = b64uExact(16);
 
-export const diaryStoredBodySchema = z.object({
+/** One stored entry: sealed `{v,text,at,via}` and its instant (ms). */
+export const diaryStoredEntrySchema = z.object({
   v: z.literal(1),
   iv: b64uExact(16),
   ct: b64uUpTo(DIARY_ENTRY_CT_MAX),
+  a: epochMs,
+});
+
+const agentLabel = z.string().trim().min(1).max(40);
+const timeZone = z.string().refine(isTimeZone, 'not a time zone');
+
+/** One agent connection as stored. */
+export const diaryAgentRecordSchema = z.object({
+  v: z.literal(1),
+  hash: b64uExact(43),
+  wrap: diaryKeyWrapSchema,
+  label: agentLabel,
+  tz: timeZone,
+  at: epochMs,
+});
+
+export const diaryAgentCreateBodySchema = z.object({
+  id: diaryIdSchema,
+  hash: b64uExact(43),
+  wrap: diaryKeyWrapSchema,
+  label: agentLabel,
+  tz: timeZone,
+});
+
+/** `GET /api/diary/entries?before=<ms>&limit=<n>`: a page of the timeline. */
+export const diaryTimelineQuerySchema = z.object({
+  before: z.coerce.number().int().min(0).max(8.64e15).optional(),
+  limit: z.coerce.number().int().min(1).max(500).default(200),
+});
+
+/** `<id>.<secret>` in the agent link's path. */
+export const diaryAgentTokenSchema = z
+  .string()
+  .regex(/^[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{43}$/);
+
+// MCP tool arguments (app/api/diary/mcp). Days and times are in the
+// connection's zone; `at` may carry its own offset.
+const wallOrOffset = z
+  .string()
+  .regex(
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})?$/
+  );
+
+export const diaryAddEntryArgsSchema = z.object({
+  text: z.string().trim().min(1).max(DIARY_TEXT_MAX),
+  at: wallOrOffset.optional(),
+});
+
+export const diaryReadEntriesArgsSchema = z.object({
+  from: diaryDaySchema.optional(),
+  to: diaryDaySchema.optional(),
+  limit: z.number().int().min(1).max(500).optional(),
+});
+
+export const diaryListDaysArgsSchema = z.object({
+  from: diaryDaySchema.optional(),
+  to: diaryDaySchema.optional(),
+});
+
+export const diarySearchArgsSchema = z.object({
+  query: z.string().trim().min(1).max(200),
+  limit: z.number().int().min(1).max(100).optional(),
+});
+
+export const diaryDeleteEntryArgsSchema = z.object({ id: diaryIdSchema });
+
+/** One JSON-RPC 2.0 message as MCP sends it; `params` is checked per method. */
+export const jsonRpcMessageSchema = z.object({
+  jsonrpc: z.literal('2.0'),
+  id: z.union([z.string().max(200), z.number().int()]).optional(),
+  method: z.string().min(1).max(100),
+  params: z.record(z.string(), z.unknown()).optional(),
+});
+
+/** The request `_meta` fields the agent link reads (MCP 2026-07-28). */
+export const mcpRequestMetaSchema = z
+  .object({
+    'io.modelcontextprotocol/protocolVersion': z.string().max(40).optional(),
+    'io.modelcontextprotocol/clientCapabilities': z
+      .record(z.string(), z.unknown())
+      .optional(),
+  })
+  .default({});
+
+/** `tools/call` params; `arguments` is checked per tool. */
+export const mcpToolCallParamsSchema = z.object({
+  name: z.string().max(100),
+  arguments: z.record(z.string(), z.unknown()).default({}),
 });
