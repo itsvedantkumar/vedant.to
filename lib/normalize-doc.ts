@@ -2,9 +2,10 @@
  * Render-time fallback for document node normalization.
  *
  * Keystatic throws "Unknown inline node type: X" when block nodes appear
- * where only inline nodes are expected. The normalize-content.mjs pre-commit
- * script fixes .mdoc files before they're committed, but this function acts
- * as a safety net for any content that slips through.
+ * where only inline nodes are expected. The content audit
+ * (scripts/audit-content.mjs) fails the build on such files and
+ * normalize-content.mjs repairs them; this function acts as a safety net for
+ * any content that slips through.
  *
  * Cases handled:
  * 1. List items that wrap their children in paragraph nodes (loose lists).
