@@ -1,4 +1,4 @@
 {
   "framework": "nextjs",
-  "buildCommand": "npm run check && npm run images:sync && npm run build"
+  "buildCommand": "npm run verify && npm run images:sync && npm run build && npm run e2e"
 }
