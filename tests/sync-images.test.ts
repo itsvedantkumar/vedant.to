@@ -113,7 +113,7 @@ function assetHost(etags: Record<string, string> = {}, fail = false) {
     const url = input instanceof Request ? input.url : String(input);
     requests.push({ url, method: init?.method });
     if (fail) throw new TypeError('fetch failed');
-    const etag = etags[url];
+    const etag = etags[url.split('?')[0]];
     return etag === undefined
       ? new Response(null, { status: 404 })
       : new Response(null, { status: 200, headers: { etag } });
@@ -341,7 +341,24 @@ test('the public HEAD asks for the percent-encoded key', async (t) => {
     client: fakeR2(),
     fetch: host.fetch,
   });
-  assert.deepEqual(host.requests, [
-    { url: publicUrl('i/a-post/My%20Photo.webp'), method: 'HEAD' },
-  ]);
+  assert.deepEqual(
+    host.requests.map((r) => ({ url: r.url.split('?')[0], method: r.method })),
+    [{ url: publicUrl('i/a-post/My%20Photo.webp'), method: 'HEAD' }]
+  );
+});
+
+test('the public HEAD carries a unique query string, so it never reads or fills the edge cache', async (t) => {
+  const root = tempRoot(t, { 'a-post/one.webp': WEBP, 'a-post/two.webp': WEBP });
+  captureOutput(t);
+  const host = assetHost();
+  await main({
+    env: { ...PRODUCTION, ...CREDENTIALS },
+    root,
+    client: fakeR2(),
+    fetch: host.fetch,
+  });
+  const queries = host.requests.map((r) => new URL(r.url).searchParams.get('sync'));
+  assert.equal(queries.length, 2);
+  assert.ok(queries.every((q) => q && q.length >= 16));
+  assert.notEqual(queries[0], queries[1]);
 });
