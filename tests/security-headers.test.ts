@@ -1,32 +1,52 @@
-// Covers the static headers in next.config.mjs as Next itself loads and
-// matches them: the CMS gets the same Permissions-Policy as the public site.
-import { test } from 'node:test';
+// Covers the static headers, redirects and rewrites in next.config.mjs as Next
+// itself loads and matches them: the CMS gets the same Permissions-Policy as
+// the public site, and the diary host gets its own off-the-record set.
+import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import nextConfig from '../next.config.mjs';
+import { DIARY_HOST, SITE_HOST } from '@/lib/constants';
 
 const require = createRequire(import.meta.url);
 const { default: loadCustomRoutes } = require('next/dist/lib/load-custom-routes.js');
 const { buildCustomRoute } = require('next/dist/server/lib/router-utils/filesystem.js');
+const { matchHas } = require('next/dist/shared/lib/router/utils/prepare-destination.js');
 
-type HeaderRoute = {
-  headers: { key: string; value: string }[];
+type Condition = { type: string; key?: string; value?: string };
+type CustomRoute = {
+  source: string;
+  has?: Condition[];
+  missing?: Condition[];
   match: (pathname: string) => false | Record<string, string>;
 };
+type HeaderRoute = CustomRoute & { headers: { key: string; value: string }[] };
+
+/** True when `route` applies to `pathname` requested on `host`, as Next decides it. */
+function applies(route: CustomRoute, pathname: string, host: string): boolean {
+  if (!route.match(pathname)) return false;
+  return Boolean(matchHas({ headers: { host } }, {}, route.has, route.missing));
+}
 
 /** The headers Next sets on a response for `pathname`; later routes win. */
-async function headersFor(pathname: string): Promise<Map<string, string>> {
+async function headersFor(
+  pathname: string,
+  host = 'example.test'
+): Promise<Map<string, string>> {
   const { headers } = await loadCustomRoutes({ ...nextConfig });
   const routes: HeaderRoute[] = headers.map((r: object) =>
     buildCustomRoute('header', r, '', false)
   );
   const out = new Map<string, string>();
   for (const route of routes) {
-    if (!route.match(pathname)) continue;
+    if (!applies(route, pathname, host)) continue;
     for (const { key, value } of route.headers) out.set(key.toLowerCase(), value);
   }
   return out;
 }
+
+afterEach(() => {
+  delete process.env.VERCEL_ENV;
+});
 
 test('the CMS carries the same Permissions-Policy as the public site', async () => {
   const policy = (await headersFor('/')).get('permissions-policy');
@@ -43,5 +63,67 @@ test('every page isolates its browsing context from cross-origin openers', async
       'same-origin',
       path
     );
+  }
+});
+
+test('the diary host is off the record and gets no static CSP', async () => {
+  for (const host of [DIARY_HOST, 'diary.localhost:3000']) {
+    for (const path of [
+      '/',
+      '/robots.txt',
+      '/_next/static/chunks/a.js',
+      '/api/diary/x',
+    ]) {
+      const headers = await headersFor(path, host);
+      assert.equal(headers.get('x-robots-tag'), 'noindex, nofollow, noarchive', path);
+      assert.equal(headers.get('referrer-policy'), 'no-referrer', path);
+      assert.equal(headers.get('x-frame-options'), 'DENY', path);
+      assert.equal(headers.get('cross-origin-opener-policy'), 'same-origin', path);
+      // proxy.ts owns the diary's CSP; a second, static one would be intersected
+      // with the nonce policy and break it.
+      assert.equal(headers.get('content-security-policy'), undefined, path);
+    }
+  }
+});
+
+test('the public site keeps its own CSP and no robots header', async () => {
+  const headers = await headersFor('/', SITE_HOST);
+  assert.match(headers.get('content-security-policy') ?? '', /default-src 'self'/);
+  assert.equal(headers.get('x-robots-tag'), undefined);
+  assert.equal(headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
+});
+
+test('production redirects stray hosts to the site, never the site or the diary', async () => {
+  process.env.VERCEL_ENV = 'production';
+  const { redirects } = await loadCustomRoutes({ ...nextConfig });
+  const hostRule = redirects
+    .map((r: object) => buildCustomRoute('redirect', r, '', false) as CustomRoute)
+    .find((r: CustomRoute) => r.missing?.some((m) => m.type === 'host'));
+  assert.ok(hostRule, 'production host redirect');
+  assert.equal(applies(hostRule, '/', SITE_HOST), false);
+  assert.equal(applies(hostRule, '/', DIARY_HOST), false);
+  assert.equal(applies(hostRule, '/', 'x.vercel.app'), true);
+  assert.equal(applies(hostRule, '/', `x${DIARY_HOST}`), true);
+});
+
+test('the PostHog proxy does not exist on the diary host', async () => {
+  const { rewrites } = await loadCustomRoutes({ ...nextConfig });
+  const all = [...rewrites.beforeFiles, ...rewrites.afterFiles, ...rewrites.fallback].map(
+    (r: object) => buildCustomRoute('rewrite', r, '', false) as CustomRoute
+  );
+  const ingest = all.filter((r) => r.source.startsWith('/ingest'));
+  assert.equal(ingest.length, 2);
+  for (const path of ['/ingest/e', '/ingest/static/array.js']) {
+    assert.ok(
+      ingest.some((r) => applies(r, path, SITE_HOST)),
+      `${path} proxied on the site`
+    );
+    for (const host of [DIARY_HOST, 'diary.localhost:3000']) {
+      assert.equal(
+        ingest.some((r) => applies(r, path, host)),
+        false,
+        `${path} on ${host}`
+      );
+    }
   }
 });

@@ -57,7 +57,7 @@ content.daily = [
   daily('hidden-day', '2025-05-05', true),
 ];
 
-const ADMIN_PATHS = ['/keystatic', '/auth', '/whisper', '/api'];
+const ADMIN_PATHS = ['/keystatic', '/auth', '/whisper', '/api', '/diary'];
 
 test('rss.xml lists published items only, newest first, titles escaped', async () => {
   const res = await rss();

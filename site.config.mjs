@@ -19,6 +19,12 @@ export const site = {
   /** Public host for uploaded images (Cloudflare R2 behind a custom domain). */
   assetsUrl: 'https://assets.vedant.to',
   /**
+   * Private diary (docs/diary.md). Must be a subdomain of `url`: it shares the
+   * passkey relying party. Its first label must stay `diary`, which proxy.ts's
+   * matcher spells literally.
+   */
+  diaryUrl: 'https://diary.vedant.to',
+  /**
    * Frozen archive of the previous (Framer-built) site, served by its own
    * Cloudflare Worker. Mirrored Framer assets live under `<legacyUrl>/fr-mirr/`,
    * and that prefix must be exactly as long as `https://framerusercontent.com/`
@@ -56,3 +62,4 @@ export const site = {
 export const siteHost = new URL(site.url).host;
 export const assetsHost = new URL(site.assetsUrl).host;
 export const legacyHost = new URL(site.legacyUrl).host;
+export const diaryHost = new URL(site.diaryUrl).host;

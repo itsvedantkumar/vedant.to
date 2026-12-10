@@ -4,8 +4,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-const { SITE_URL, SITE_HOST, SITE_ORIGIN_RE, TWITTER_HANDLE, SOCIAL_LINKS } =
-  await import('@/lib/constants');
+const {
+  SITE_URL,
+  SITE_HOST,
+  SITE_ORIGIN_RE,
+  TWITTER_HANDLE,
+  SOCIAL_LINKS,
+  DIARY_URL,
+  DIARY_HOST,
+} = await import('@/lib/constants');
 
 test('site-config: SITE_URL has no trailing slash', () => {
   assert.ok(!SITE_URL.endsWith('/'), `SITE_URL must not end with /: ${SITE_URL}`);
@@ -62,4 +69,16 @@ test('site-config: all non-null social links are https URLs', () => {
       assert.equal(u.protocol, 'https:', `${key} social link must use https: ${url}`);
     }
   }
+});
+
+test('site-config: the diary lives on an https subdomain of the site', () => {
+  const url = new URL(DIARY_URL);
+  assert.equal(url.protocol, 'https:');
+  assert.equal(url.origin, DIARY_URL, 'DIARY_URL is a bare origin, no trailing slash');
+  assert.equal(DIARY_HOST, url.host);
+  // It shares the site's passkey relying party, which only a subdomain can.
+  assert.ok(DIARY_HOST.endsWith(`.${SITE_HOST}`), DIARY_HOST);
+  // proxy.ts spells its matcher as a literal (Next reads it statically), so it
+  // names the label, `diary\..+`, not the host. Pin the two together.
+  assert.match(DIARY_HOST, /^diary\./);
 });

@@ -146,3 +146,112 @@ test('missing session secret → 503', async () => {
     process.env.KEYSTATIC_SESSION_SECRET = SECRET;
   }
 });
+
+// --- the diary host ---------------------------------------------------------
+
+const { DIARY_HOST, SITE_HOST } = await import('@/lib/constants');
+
+function onDiary(path: string, method = 'GET', headers: Record<string, string> = {}) {
+  return new NextRequest(`https://${DIARY_HOST}${path}`, {
+    method,
+    headers: { host: DIARY_HOST, ...headers },
+  });
+}
+
+/** Runs `fn` as a production deployment would, where only DIARY_HOST is the diary. */
+async function inProduction<T>(fn: () => Promise<T>): Promise<T> {
+  process.env.VERCEL_ENV = 'production';
+  try {
+    return await fn();
+  } finally {
+    delete process.env.VERCEL_ENV;
+  }
+}
+
+function assertOffRecord(res: Response, label: string) {
+  assert.equal(res.headers.get('cache-control'), 'no-store', label);
+  assert.equal(res.headers.get('x-robots-tag'), 'noindex, nofollow, noarchive', label);
+  assert.equal(res.headers.get('referrer-policy'), 'no-referrer', label);
+  assert.match(
+    res.headers.get('content-security-policy') ?? '',
+    /frame-ancestors 'none'/
+  );
+}
+
+test('matcher runs on every diary-host path except build output', () => {
+  const matches = (url: string, host: string) =>
+    unstable_doesMiddlewareMatch({ config, nextConfig: {}, url, headers: { host } });
+  for (const host of [DIARY_HOST, 'diary.localhost:3000']) {
+    for (const url of ['/', '/robots.txt', '/api/diary/entries', '/ingest/e', '/blog']) {
+      assert.equal(matches(url, host), true, `${host}${url}`);
+    }
+    assert.equal(matches('/_next/static/chunks/a.js', host), false, host);
+  }
+  assert.equal(matches('/', SITE_HOST), false);
+  assert.equal(matches('/blog', SITE_HOST), false);
+});
+
+test('the diary page gets a nonce CSP that allows no third party', async () => {
+  const res = await inProduction(() => proxy(onDiary('/')));
+  assert.match(res.headers.get('x-middleware-rewrite') ?? '', /\/diary$/);
+  const csp = res.headers.get('content-security-policy') ?? '';
+  assert.match(csp, /script-src 'self' 'nonce-[A-Za-z0-9+/=]+'/);
+  assert.match(csp, /connect-src 'self';/);
+  assert.match(csp, /form-action 'none'/);
+  assert.match(csp, /base-uri 'none'/);
+  assert.doesNotMatch(csp, /https:|\*/);
+  assertOffRecord(res, '/');
+});
+
+test('the diary host answers 404 for everything that is not the diary', async () => {
+  for (const path of [
+    '/ingest/e',
+    '/ingest/static/array.js',
+    '/keystatic',
+    '/blog',
+    '/diary',
+  ]) {
+    const res = await inProduction(() => proxy(onDiary(path, 'GET', NAVIGATE)));
+    assert.equal(res.status, 404, path);
+    assertOffRecord(res, path);
+  }
+});
+
+test('the diary host disallows every crawler', async () => {
+  const res = await inProduction(() => proxy(onDiary('/robots.txt')));
+  assert.equal(res.status, 200);
+  assert.equal(await res.text(), 'User-agent: *\nDisallow: /\n');
+  assertOffRecord(res, 'robots');
+});
+
+test('the diary page takes GET only', async () => {
+  const res = await inProduction(() => proxy(onDiary('/', 'POST')));
+  assert.equal(res.status, 405);
+  assert.equal(res.headers.get('allow'), 'GET, HEAD');
+});
+
+test('diary APIs pass through, still off the record', async () => {
+  const res = await inProduction(() => proxy(onDiary('/api/diary/entries')));
+  assert.equal(res.headers.get('x-middleware-next'), '1');
+  assertOffRecord(res, 'api');
+});
+
+test('the site host never reaches the diary branch, even in production', async () => {
+  const req = new NextRequest(`https://${SITE_HOST}/keystatic`, {
+    headers: { host: SITE_HOST, ...NAVIGATE },
+  });
+  const res = await inProduction(() => proxy(req));
+  assert.equal(res.status, 307);
+  assert.equal(res.headers.get('x-robots-tag'), null);
+});
+
+test('a look-alike diary host passes public paths untouched and gates the CMS', async () => {
+  const on = (path: string) =>
+    new NextRequest(`https://diary.example.test${path}`, {
+      headers: { host: 'diary.example.test', ...NAVIGATE },
+    });
+  const page = await inProduction(() => proxy(on('/blog')));
+  assert.equal(page.headers.get('x-middleware-next'), '1');
+  assert.equal(page.headers.get('content-security-policy'), null);
+  assert.equal((await inProduction(() => proxy(on('/keystatic')))).status, 307);
+});

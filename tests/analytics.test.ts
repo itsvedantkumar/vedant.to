@@ -5,9 +5,11 @@ import assert from 'node:assert/strict';
 import {
   isTrackedPath,
   pathnameOf,
+  shouldInitAnalytics,
   syncSessionRecording,
   UNTRACKED_PREFIXES,
 } from '@/lib/analytics';
+import { DIARY_HOST, SITE_HOST } from '@/lib/constants';
 
 test('public pages are tracked', () => {
   for (const p of ['/', '/blog', '/blog/some-post', '/daily/17-august-2026', '/quotes']) {
@@ -54,4 +56,15 @@ test('syncSessionRecording starts on public pages and stops on admin pages', () 
   syncSessionRecording(client, '/blog/some-post');
   syncSessionRecording(client, '/whisper');
   assert.deepEqual(calls, ['start', 'stop', 'start', 'stop']);
+});
+
+test('PostHog starts on production builds of the site and never on the diary', () => {
+  const on = { key: 'phc_x', deployEnv: 'production', hostname: SITE_HOST };
+  assert.equal(shouldInitAnalytics(on), true);
+  assert.equal(shouldInitAnalytics({ ...on, hostname: DIARY_HOST }), false);
+  assert.equal(shouldInitAnalytics({ ...on, hostname: 'diary.localhost' }), false);
+  assert.equal(shouldInitAnalytics({ ...on, key: undefined }), false);
+  assert.equal(shouldInitAnalytics({ ...on, key: '' }), false);
+  assert.equal(shouldInitAnalytics({ ...on, deployEnv: 'preview' }), false);
+  assert.equal(shouldInitAnalytics({ ...on, deployEnv: undefined }), false);
 });

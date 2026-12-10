@@ -1,6 +1,13 @@
+import { DIARY_REFERRER, DIARY_ROBOTS, diaryHostPattern } from './lib/diary/headers.mjs';
 import { contentRedirectsIn } from './lib/legacy-redirects.mjs';
 import { escapeRegExp } from './scripts/regex.mjs';
-import { assetsHost, site, siteHost } from './site.config.mjs';
+import { assetsHost, diaryHost, site, siteHost } from './site.config.mjs';
+
+// The diary's hosts (docs/diary.md). Its responses carry none of the public
+// site's static headers: proxy.ts gives them a nonce CSP and no-store, and the
+// last rule below adds the rest. Two CSP headers on one response would be
+// intersected by the browser and break the nonce policy.
+const DIARY_HOSTS = [{ type: 'host', value: diaryHostPattern(diaryHost) }];
 
 const isProd = process.env.NODE_ENV === 'production';
 
@@ -32,6 +39,16 @@ const PUBLIC_CSP = [
 const PERMISSIONS_POLICY =
   'camera=(), microphone=(), geolocation=(), interest-cohort=(), browsing-topics=(), payment=(), usb=()';
 
+// Production only: a local `next start` over http must not pin localhost to https.
+const HSTS = isProd
+  ? [
+      {
+        key: 'Strict-Transport-Security',
+        value: 'max-age=63072000; includeSubDomains; preload',
+      },
+    ]
+  : [];
+
 /** @type {import('next').NextConfig} */
 export default {
   // ZAP baseline flagged `x-powered-by: Next.js` on 404 responses. Nothing needs it.
@@ -57,7 +74,11 @@ export default {
         ? [
             {
               source: '/:path*',
-              missing: [{ type: 'host', value: escapeRegExp(siteHost) }],
+              // The diary is its own production host, not a stray alias.
+              missing: [
+                { type: 'host', value: escapeRegExp(siteHost) },
+                { type: 'host', value: escapeRegExp(diaryHost) },
+              ],
               destination: `${site.url}/:path*`,
               permanent: true,
             },
@@ -80,8 +101,14 @@ export default {
       {
         source: '/ingest/static/:path*',
         destination: 'https://us-assets.i.posthog.com/static/:path*',
+        // PostHog never loads on the diary; its proxy does not exist there.
+        missing: DIARY_HOSTS,
       },
-      { source: '/ingest/:path*', destination: 'https://us.i.posthog.com/:path*' },
+      {
+        source: '/ingest/:path*',
+        destination: 'https://us.i.posthog.com/:path*',
+        missing: DIARY_HOSTS,
+      },
     ];
   },
   async headers() {
@@ -102,6 +129,7 @@ export default {
         source:
           '/((?!_next/static|_next/image|favicon\\.ico|images/|\\.well-known/|keystatic|api/keystatic).*)',
         headers: [{ key: 'Content-Security-Policy', value: PUBLIC_CSP }],
+        missing: DIARY_HOSTS,
       },
       {
         source: '/keystatic(.*)',
@@ -111,15 +139,9 @@ export default {
           { key: 'Cross-Origin-Opener-Policy', value: 'same-origin' },
           { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
           { key: 'Permissions-Policy', value: PERMISSIONS_POLICY },
-          ...(isProd
-            ? [
-                {
-                  key: 'Strict-Transport-Security',
-                  value: 'max-age=63072000; includeSubDomains; preload',
-                },
-              ]
-            : []),
+          ...HSTS,
         ],
+        missing: DIARY_HOSTS,
       },
       {
         source: '/((?!keystatic).*)',
@@ -129,14 +151,22 @@ export default {
           { key: 'Cross-Origin-Opener-Policy', value: 'same-origin' },
           { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
           { key: 'Permissions-Policy', value: PERMISSIONS_POLICY },
-          ...(isProd
-            ? [
-                {
-                  key: 'Strict-Transport-Security',
-                  value: 'max-age=63072000; includeSubDomains; preload',
-                },
-              ]
-            : []),
+          ...HSTS,
+        ],
+        missing: DIARY_HOSTS,
+      },
+      {
+        source: '/:path*',
+        has: DIARY_HOSTS,
+        headers: [
+          { key: 'X-Robots-Tag', value: DIARY_ROBOTS },
+          { key: 'Referrer-Policy', value: DIARY_REFERRER },
+          { key: 'X-Content-Type-Options', value: 'nosniff' },
+          { key: 'X-Frame-Options', value: 'DENY' },
+          { key: 'Cross-Origin-Opener-Policy', value: 'same-origin' },
+          { key: 'Cross-Origin-Resource-Policy', value: 'same-origin' },
+          { key: 'Permissions-Policy', value: PERMISSIONS_POLICY },
+          ...HSTS,
         ],
       },
     ];
