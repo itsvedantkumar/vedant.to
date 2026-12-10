@@ -86,6 +86,7 @@ type Net = {
   deploymentsStatus: number;
   siteStatus: number;
   resendStatus: number;
+  logUrl: string;
   urls: string[];
   mails: { subject: string; text: string }[];
 };
@@ -125,6 +126,7 @@ beforeEach(() => {
     deploymentsStatus: 200,
     siteStatus: 200,
     resendStatus: 200,
+    logUrl: 'https://vercel.com/team/proj/build-log',
     urls: [],
     mails: [],
   };
@@ -143,9 +145,7 @@ beforeEach(() => {
     }
     if (url.hostname === 'api.github.com' && url.pathname.endsWith('/statuses')) {
       return Response.json(
-        net.deployState
-          ? [{ state: net.deployState, log_url: 'https://vercel.test/build-log' }]
-          : []
+        net.deployState ? [{ state: net.deployState, log_url: net.logUrl }] : []
       );
     }
     if (url.hostname === 'api.github.com' && url.pathname.endsWith('/deployments')) {
@@ -286,7 +286,10 @@ test('a failed production deploy alerts once, and its recovery once', async () =
     net.mails[0].text,
     /^Failed commit: https:\/\/github\.com\/owner\/repo\/commit\/abcdef1234567890$/m
   );
-  assert.match(net.mails[0].text, /^Build log: https:\/\/vercel\.test\/build-log$/m);
+  assert.match(
+    net.mails[0].text,
+    /^Build log: https:\/\/vercel\.com\/team\/proj\/build-log$/m
+  );
   assert.ok(
     net.urls.includes(
       'https://api.github.com/repos/owner/repo/deployments?environment=Production&per_page=1'
@@ -396,14 +399,15 @@ function deployEvent(
     repo?: string;
     sha?: string;
     id?: number;
+    logUrl?: string;
   } = {}
 ): string {
   return JSON.stringify({
     deployment_status: {
       id: over.id ?? ++nextStatusId,
       state: over.state ?? 'failure',
-      log_url: 'https://vercel.test/log/1',
-      target_url: 'https://vercel.test/target/1',
+      log_url: over.logUrl ?? 'https://vercel.com/team/proj/log/1',
+      target_url: 'https://proj-abc.vercel.app/target/1',
     },
     deployment: { sha: over.sha ?? SHA, environment: over.environment ?? 'Production' },
     repository: { full_name: over.repo ?? 'owner/repo' },
@@ -541,7 +545,7 @@ test('a signed Production failure mails once, a repeat sends nothing', async () 
     text,
     /^Failed commit: https:\/\/github\.com\/owner\/repo\/commit\/0123456789abcdef0123456789abcdef01234567$/m
   );
-  assert.match(text, /^Build log: https:\/\/vercel\.test\/log\/1$/m);
+  assert.match(text, /^Build log: https:\/\/vercel\.com\/team\/proj\/log\/1$/m);
   assert.match(text, /^What to do: forward this email to your coding agent/m);
   assert.match(text, /^Checked at 2026-12-07T03:17:00\.000Z$/m);
   assert.deepEqual(storedState(), {
@@ -554,6 +558,42 @@ test('a signed Production failure mails once, a repeat sends nothing', async () 
   const again = await hook(hookRequest(deployEvent()));
   assert.equal(again.status, 200);
   assert.equal(net.mails.length, 1);
+});
+
+test('the build log line appears only for an https vercel.com or vercel.app URL', async () => {
+  const cases: [string, boolean][] = [
+    ['https://vercel.com/team/proj/log/1', true],
+    ['https://proj-abc.vercel.app/_logs', true],
+    ['https://evil.example/x', false],
+    ['http://vercel.com/team/proj', false],
+    ['https://vercel.com.evil.example/x', false],
+    ['https://evilvercel.app/x', false],
+    ['https://vercel.app/x', false],
+    ['https://user:pw@vercel.com/x', false],
+    ['javascript:alert(1)', false],
+    ['not a url', false],
+  ];
+  for (const [url, kept] of cases) {
+    net.mails = [];
+    backups.objects.delete('health/state.json');
+    const res = await hook(hookRequest(deployEvent({ logUrl: url })));
+    assert.equal(res.status, 200, url);
+    assert.equal(net.mails.length, 1, url);
+    const text = net.mails[0].text;
+    assert.equal(/^Build log: /m.test(text), kept, url);
+    if (kept) assert.ok(text.includes(`Build log: ${url}`), url);
+    assert.match(text, /^Failed commit: /m);
+    assert.match(text, /^What to do: /m);
+  }
+});
+
+test('the poll path drops an untrusted build log URL too', async () => {
+  net.deployState = 'failure';
+  net.logUrl = 'https://evil.example/x';
+  await run(HEALTH_CRON);
+  assert.equal(net.mails.length, 1);
+  assert.doesNotMatch(net.mails[0].text, /Build log/);
+  assert.match(net.mails[0].text, /^Failed commit: /m);
 });
 
 test('a signed Production success after a failure sends one recovery mail', async () => {

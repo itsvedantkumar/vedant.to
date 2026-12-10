@@ -245,6 +245,28 @@ async function runHealth(env) {
 }
 
 /**
+ * The build log link, only when it is an https URL on vercel.com or a
+ * `*.vercel.app` host with no credentials; anything else (the field comes from
+ * a webhook payload) is dropped like an unknown URL.
+ *
+ * @param {string | null | undefined} raw
+ * @returns {string | null}
+ */
+function trustedLogUrl(raw) {
+  if (!raw) return null;
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  const { hostname } = url;
+  const host = hostname === 'vercel.com' || hostname.endsWith('.vercel.app');
+  if (url.protocol !== 'https:' || !host || url.username || url.password) return null;
+  return url.href;
+}
+
+/**
  * Compare `failures` with the stored state. Mails when the site starts
  * failing, when it recovers, and when a deploy fails that the stored lines
  * do not already name (by sha), so each failed deploy is announced once even
@@ -286,7 +308,8 @@ async function settle(env, prev, failures, now, { deploy, deployStatusId } = {})
       ];
       if (deploy)
         lines.push(`Failed commit: https://github.com/${env.REPO}/commit/${deploy.sha}`);
-      if (deploy?.logUrl) lines.push(`Build log: ${deploy.logUrl}`);
+      const logUrl = trustedLogUrl(deploy?.logUrl);
+      if (logUrl) lines.push(`Build log: ${logUrl}`);
       lines.push(
         '',
         'What to do: forward this email to your coding agent, or undo your last change in the CMS and save again.',
