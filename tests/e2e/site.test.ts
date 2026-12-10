@@ -119,6 +119,11 @@ after(async () => {
   server?.kill('SIGTERM');
 });
 
+// Vercel adds its feedback toolbar, a vercel.live script, to preview builds,
+// and the site's CSP blocks it there. Production builds have no toolbar.
+const PREVIEW_TOOLBAR_BLOCKED =
+  /^Loading the script 'https:\/\/vercel\.live\/[^']*' violates the following Content Security Policy directive/;
+
 /** A fresh page that records uncaught errors and console errors. */
 async function openPage(): Promise<{
   page: Page;
@@ -130,7 +135,8 @@ async function openPage(): Promise<{
   const consoleErrors: string[] = [];
   page.on('pageerror', (err) => pageErrors.push(String(err)));
   page.on('console', (msg) => {
-    if (msg.type() === 'error') consoleErrors.push(msg.text());
+    if (msg.type() === 'error' && !PREVIEW_TOOLBAR_BLOCKED.test(msg.text()))
+      consoleErrors.push(msg.text());
   });
   return { page, pageErrors, consoleErrors };
 }
