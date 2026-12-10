@@ -59,10 +59,12 @@ local mode and writes straight to `content/`; no GitHub credentials are needed.
 | `npm run links`            | lychee link check over content and README (manual)            |
 
 The content audit (`scripts/audit-content.mjs`) is the gate for what the CMS saves: it fails
-on any entry Keystatic cannot read back and on a CMS image whose file is missing from
-`public/images/`. `images:sync` fails on any image the site cannot show. The CMS fields apply
-the same rules on Save, and `tests/cms-contract.test.ts` proves the two agree. Details under
-[Publishing](#publishing).
+on any entry Keystatic cannot read back, on Markdoc code the page cannot show, and on an image
+the CMS would replace with "Missing image" (not a CMS upload, or its file is missing from
+`public/images/`). `images:sync` fails on any image the site cannot show, and a unit test
+fails when an entry in `content/` would lose an image if saved again. The CMS fields apply
+the same rules on Save, and `tests/cms-contract.test.ts` proves the CMS and all of these
+checks agree. Details under [Publishing](#publishing).
 
 Where they run:
 
@@ -91,7 +93,9 @@ Content rules:
 - A post without an excerpt gets the first 30 words of its body as its description.
 - The content audit in `npm run check` reads every entry, drafts included, with Keystatic's
   own reader and fails on any entry Keystatic cannot read back (a loose list, an image glued
-  to a line of text, a missing required field), and on a CMS image whose original file is
+  to a line of text, a missing required field or a slug with characters other than `a-z`,
+  `0-9` and `-`), on Markdoc code like `{% $name %}` that the page cannot show, on an image
+  that is not a CMS upload, and on a CMS image whose original file is
   missing from `public/images/<dir>/<entry slug>/`. Everything the CMS writes passes, nested
   lists and soft breaks included. `npm run fix-content` repairs hand-edited Markdoc and only
   touches files whose body the audit rejects; `npm run audit:content:watch` re-runs the
@@ -100,10 +104,13 @@ Content rules:
   slugs, so creating, renaming or deleting an entry never breaks the build.
 - Quotes have no draft flag. Everything in `content/quotes/` is public.
 - The CMS refuses to save what the build could not publish, with a message under the field
-  (`lib/cms-fields.mjs`): an image that is not PNG, JPEG, WebP or GIF (by extension and by
-  content, so a renamed HEIC is caught), an image whose file name Keystatic cannot write back
-  (such as `photo (1).png`), and a body Keystatic cannot read back after saving (a list item
-  that starts with `-`, `+` or a number and a dot like `1986.`, or text like `{% x %}`).
+  that scrolls into view each time Save is refused (`lib/cms-fields.mjs`): an image that is
+  not PNG, JPEG, WebP or GIF (by extension and by content, so a renamed HEIC is caught), an
+  image whose file name Keystatic cannot write back (such as `photo (1).png`), a slug with
+  characters other than `a-z`, `0-9` and `-`, and a body Keystatic cannot read back as the
+  same text and images after saving (a list item that starts with `-`, `+` or a number and a
+  dot like `1986.`, text like `{% x %}` or `{% $name %}`, a line that looks like image code
+  such as `![x](y)`, or a divider at the very top).
 
 Images: Keystatic stores uploads under `public/images/{posts,daily}/` and references them on
 the asset host as `/i/<path>`. Accepted formats are PNG, JPEG, WebP and GIF; HEIC, AVIF,

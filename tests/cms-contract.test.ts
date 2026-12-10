@@ -11,11 +11,12 @@
 // tests/helpers/cms-save.ts mirrors what the admin UI does around them.
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
+import { SLUG_PATTERN } from '@/lib/cms-fields.mjs';
 import { stub } from '@/tests/alias-hook.mjs';
 import {
   cmsLoad,
@@ -132,6 +133,51 @@ const everyFeature: Node[] = [
 
 // ── the build's verdict ────────────────────────────────────────────────────
 
+const IMAGE_REF = /!\[[^\]]*\]\(|^coverImage:/gm;
+
+/** Image references in an entry file: body images plus the cover. */
+const imageRefs = (file: string) =>
+  readFileSync(file, 'utf8').match(IMAGE_REF)?.length ?? 0;
+
+/**
+ * What `npm test` reports about the entries under `root` when it is the
+ * repo's content: each entry opens in the CMS without a refusal, saves again
+ * with as many image references, and the saved tree passes the audit.
+ */
+async function savedAgainProblems(root: string): Promise<string[]> {
+  const problems: string[] = [];
+  const out = mkdtempSync(join(tmpdir(), 'cms-saved-again-'));
+  try {
+    for (const [name, collection] of Object.entries(collections)) {
+      const dir = join(root, collection.path.replace('*', ''));
+      if (!existsSync(dir)) continue;
+      for (const file of readdirSync(dir)) {
+        const slug = file.replace(/\.(mdoc|yaml)$/, '');
+        try {
+          const state = cmsLoad(root, collection, slug);
+          const refused = cmsValidate(collection, state);
+          if (refused) problems.push(`${name}/${slug}: ${refused}`);
+          cmsSave(out, collection, state);
+          const saved = join(
+            out,
+            collection.path.replace('*', slug) + file.slice(slug.length)
+          );
+          const [before, after] = [imageRefs(join(dir, file)), imageRefs(saved)];
+          if (before !== after)
+            problems.push(`${name}/${slug}: ${before} images, ${after} after saving`);
+        } catch (err) {
+          problems.push(`${name}/${slug}: ${err instanceof Error ? err.message : err}`);
+        }
+      }
+    }
+    const { issues } = await auditContent(out);
+    problems.push(...issues.map((i) => `saved again: ${i.file}: ${i.message}`));
+  } finally {
+    rmSync(out, { recursive: true, force: true });
+  }
+  return problems;
+}
+
 const R2_ENV = {
   VERCEL: '1',
   VERCEL_ENV: 'production',
@@ -141,15 +187,23 @@ const R2_ENV = {
   R2_BUCKET_NAME: 'x',
 };
 
-/** True when the content audit and the image sync (dry) both pass `root`. */
-async function gateAccepts(t: TestContext, root: string): Promise<boolean> {
+/**
+ * Everything the build checks on `root` as content: the audit, the image
+ * sync (dry) and the saved-again test below. The redirect tests also read
+ * content/, but hold for any set of slugs (tests/legacy-redirects.test.ts).
+ */
+async function gateProblems(t: TestContext, root: string): Promise<string[]> {
   // The sync prints a line per image; the verdict is what counts here.
   for (const method of ['log', 'warn', 'error'] as const)
     t.mock.method(console, method, () => {});
   try {
     const { issues } = await auditContent(root);
     const synced = await syncImages({ root, dry: true, env: { ...R2_ENV } });
-    return issues.length === 0 && synced === 0;
+    return [
+      ...issues.map((i) => `${i.file}: ${i.message}`),
+      ...(synced === 0 ? [] : ['images:sync failed']),
+      ...(await savedAgainProblems(root)),
+    ];
   } finally {
     t.mock.restoreAll();
   }
@@ -232,6 +286,64 @@ const cases: Case[] = [
     message: /\{% this %\}/,
   },
   {
+    name: 'a paragraph with a Markdoc variable',
+    collection: 'posts',
+    state: post({ content: [p('Hello {% $name %}, welcome')] }),
+    accepted: false,
+    message: /"Hello \{% \$name %\}, welcome"/,
+  },
+  {
+    name: 'a paragraph with a Markdoc function',
+    collection: 'posts',
+    state: post({ content: [p('Total: {% fn() %}')] }),
+    accepted: false,
+    message: /\{% this %\}/,
+  },
+  {
+    name: 'a paragraph of pasted image code',
+    collection: 'posts',
+    state: post({ content: [p('![diagram](https://example.com/d.png)')] }),
+    accepted: false,
+    message: /looks like image code/,
+  },
+  {
+    name: 'a divider at the very top, with an image before the next divider',
+    collection: 'posts',
+    state: post({
+      content: [
+        { type: 'divider', children: [{ text: '' }] },
+        p('text'),
+        img('a.png', PNG),
+        { type: 'divider', children: [{ text: '' }] },
+        p('more'),
+      ],
+    }),
+    accepted: false,
+    message: /^(?!.*1986).*no single part.*divider at the very top/,
+  },
+  {
+    name: 'a slug with brackets and a body image',
+    collection: 'posts',
+    state: post({
+      title: { name: 'Proof (part 2)', slug: 'proof-(part-2)' },
+      content: [img('a.png', PNG)],
+    }),
+    accepted: false,
+    message: /only lower-case letters, numbers and dashes/,
+  },
+  {
+    name: 'a daily slug with capitals',
+    collection: 'daily',
+    state: {
+      slug: { name: '1 May', slug: '1-May' },
+      date: '2026-05-01',
+      draft: false,
+      content: [p('A day.')],
+    },
+    accepted: false,
+    message: /only lower-case letters, numbers and dashes/,
+  },
+  {
     name: 'a HEIC image in the body',
     collection: 'posts',
     state: post({ content: [img('IMG_1.HEIC', PNG)] }),
@@ -290,36 +402,29 @@ for (const c of cases) {
 
     const root = tempRoot(t);
     cmsSave(root, collection, c.state);
-    assert.equal(await gateAccepts(t, root), c.accepted, 'build verdict');
+    const problems = await gateProblems(t, root);
+    assert.equal(
+      problems.length === 0,
+      c.accepted,
+      `build verdict: ${problems.join('\n')}`
+    );
   });
 }
 
 // ── the real content ───────────────────────────────────────────────────────
 
-const IMAGE_REF = /!\[[^\]]*\]\(|^coverImage:/gm;
+test('every entry in content/ can be saved again, keeping every image', async () => {
+  assert.deepEqual(await savedAgainProblems(REPO_ROOT), []);
+});
 
-/** Image references in an entry file: body images plus the cover. */
-const imageRefs = (file: string) =>
-  readFileSync(file, 'utf8').match(IMAGE_REF)?.length ?? 0;
-
-test('every entry in content/ can be saved again, keeping every image', async (t) => {
-  const root = tempRoot(t);
-  let entries = 0;
-  for (const [name, collection] of Object.entries(collections)) {
-    const dir = join(REPO_ROOT, collection.path.replace('*', ''));
-    for (const file of readdirSync(dir)) {
+test('every slug in content/ uses only a-z, 0-9 and -', () => {
+  let slugs = 0;
+  for (const collection of Object.values(collections)) {
+    for (const file of readdirSync(join(REPO_ROOT, collection.path.replace('*', '')))) {
       const slug = file.replace(/\.(mdoc|yaml)$/, '');
-      const state = cmsLoad(REPO_ROOT, collection, slug);
-      assert.equal(cmsValidate(collection, state), null, `${name}/${slug}`);
-      cmsSave(root, collection, state);
-      const saved = join(
-        root,
-        collection.path.replace('*', slug) + file.slice(slug.length)
-      );
-      assert.equal(imageRefs(saved), imageRefs(join(dir, file)), `${name}/${slug}`);
-      entries++;
+      assert.match(slug, SLUG_PATTERN.regex);
+      slugs++;
     }
   }
-  assert.ok(entries > 0);
-  assert.equal(await gateAccepts(t, root), true, 'the saved content passes the build');
+  assert.equal(slugs, 77);
 });
