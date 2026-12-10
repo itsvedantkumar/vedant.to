@@ -4,6 +4,9 @@
  * Shared helpers for scripts that parse and transform .mdoc files.
  */
 
+import fs from 'fs';
+import path from 'path';
+
 export function isListItem(line) {
   return /^[ \t]*([-*+]|\d+[.)]) /.test(line);
 }
@@ -22,6 +25,17 @@ export function splitMdoc(raw) {
   const match = raw.match(/^(---\n[\s\S]*?\n---\n?)([\s\S]*)$/);
   if (!match) return { frontmatter: '', body: raw };
   return { frontmatter: match[1], body: match[2] };
+}
+
+/** Recursively find all .mdoc files under dir. */
+export function findMdocFiles(dir) {
+  const results = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) results.push(...findMdocFiles(full));
+    else if (entry.isFile() && entry.name.endsWith('.mdoc')) results.push(full);
+  }
+  return results;
 }
 
 /**
