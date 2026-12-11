@@ -313,6 +313,7 @@ only, zero third-party or analytics requests from the page.
 | Crypto                                         | `lib/diary/crypto.mjs` (WebCrypto, same code in the browser and on the server)                              |
 | Storage                                        | `lib/diary/store.ts` (Upstash Redis, the diary's `diary:*` keys), `lib/diary/credentials.ts` (its passkeys) |
 | Recovery                                       | `scripts/diary-recover.mjs`                                                                                 |
+| WhatsApp import (one-time, on the Mac)         | `scripts/whatsapp-diary.mjs`                                                                                |
 
 ## Backups
 
@@ -344,6 +345,112 @@ Without any passkey, with the recovery key:
    next to the day files and links them. Photos it can't find are counted, not fatal.
 3. Delete `/tmp/diary.json` and `/tmp/diary-photos/`.
 
+## WhatsApp import
+
+A one-time import of the owner's own emotional messages from one WhatsApp group chat
+(`<name>` below) into the diary, each entry at its first message's time.
+`scripts/whatsapp-diary.mjs` runs on the Mac with Node 24 and adds no dependency.
+
+**What it does.** It copies WhatsApp Desktop's `ChatStorage.sqlite` (and its `-wal`) from
+`~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared` into its own `tmp/`, opens
+the copy read-only, reads the messages of the one group named `<name>` and nothing else, and
+deletes the copy before anything else happens. WhatsApp stores some messages more than once
+(same message id, several rows): each counts once, its lowest row. A message's words are the
+text of a text or link message and the caption of a photo or video; voice notes, files and
+other media have none and are not imported (voice notes are counted).
+
+A headless `claude -p` (safe mode, hooks off, no tools, no MCP servers, no session,
+schema-checked answer, the text on stdin only) reads the conversation in windows of about
+24 000 characters, cut at the longest silence, each after about 3 000 characters of what came
+before, and scores every one of the owner's messages 1 to 5 against a fixed rubric: only his
+inner life (feelings, reflections, confessions, milestones) scores 4 or 5, a short line
+included; work, logistics and numbers, codes, contact details or links never do. Others'
+messages are in the windows as context only, labelled `other` with no name, number or group
+member: their words go to the scorer and nowhere else (never into an entry, the state or the
+output). His kept messages (4 or 5) written within 10 minutes of the kept one before, with no
+message of his left out between them, form one entry at the first one's time, saved through
+an agent link named `whatsapp` with `add_entry`. An entry over 20 000 characters becomes
+several entries one second apart. Messages younger than 15 minutes are judged by a later run,
+and no entry is formed that one of them could still join.
+
+**Commands** (in the repo, with `node` 24):
+
+| Command                                                | What it does                                                                                               |
+| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| `node scripts/whatsapp-diary.mjs scan --chat "<name>"` | counts and first/last dates of the chat; writes no state, sends nothing                                    |
+| `… run --first-import --chat "<name>" --dry-run`       | first run: scores every message, a second model rescores up to 40 in context, prints counts; sends nothing |
+| `… run --max <n> [--limit <k>]`                        | saves what is kept; refuses when more than `n` entries are waiting; `--limit` saves only the oldest `k`    |
+| `… run --max <n> --uncertain resend\|saved`            | decides the parts listed as uncertain: send them again, or record them as saved                            |
+| `… status [--threshold <1-5>]`                         | the counts from the state file alone                                                                       |
+| `… check`                                              | reads the link from the Keychain and asks the diary for its tools; prints `link ok`                        |
+
+Every command takes `--home <dir>` and `--config <file>` (JSON overriding any default: paths,
+endpoint, Keychain name, models, threshold, gaps, pacing, waits). The endpoint must be on the
+diary's origin (or on `127.0.0.1`, for tests) and the scorer and `security` must be absolute
+paths. Exit 0 done, 1 stopped (one line on stderr), 2 bad usage. Output is counts, dates and
+codes, never message text. A dry run records only the scores; entries are formed and recorded
+by the first real run that passes `--max`, so the threshold can change until then (after it,
+use a new `--home`).
+
+**Files on the Mac.** `~/.local/share/whatsapp-diary/` (0700, refused inside a git checkout,
+and refused when it holds anything but the files below and `.DS_Store`): `state.jsonl` (0600,
+append-only, fsynced, format 2: a `judged` line with id and score per message of his, a
+`scored` line per entry with its message ids and time, then diary entry ids and failure
+codes; never text; a state from the earlier dump scorer is refused with `use a new
+--home`), `run.log` (the output of a background run, when redirected there), `run.lock` (the
+running pid; taken atomically, so two runs started together cannot both hold it; a lock
+whose pid is dead is replaced, an empty one counts as held), `tmp/` (`snap-<pid>`, the
+database copy, and `judge-<pid>`, the scorer's empty working dir: removed when done, on
+Ctrl-C, SIGTERM and SIGHUP, and by the next run; `scan` removes only those whose pid is
+dead; nothing else in `tmp/` is touched). The link is a Keychain item named after the site
+host, read with `/usr/bin/security` inside the process and sent only as the bearer header.
+
+**How each part fails.**
+
+- WhatsApp unreadable: `cannot read WhatsApp's data (Operation not permitted)` until macOS
+  lets the terminal app access data from other apps, or Full Disk Access is given to the
+  program that runs the script. When WhatsApp writes to its files while they are copied
+  (their size, time or inode differ before and after), or the copy is malformed, it is taken
+  again, up to 3 times; then `WhatsApp kept writing while it was copied; quit WhatsApp and
+run again.` A changed database names the missing column.
+- Scorer down or answering out of shape (not exactly one score 1–5 per numbered message): one
+  retry after 10 s, then `the scorer failed`; nothing is saved, and windows already scored
+  stay in the state.
+- Link off, wrong or expired: the first request answers 404 or 410 and the run stops before
+  saving anything.
+- Limits: requests are 10.5 s apart (the link allows 60 per 10 minutes); `Too many entries`
+  (200 per hour) waits 5 minutes and tries again, up to 24 times.
+- Diary not reached (connection refused, no DNS, no route, TLS refused): the request never
+  left, so the entry is recorded as unsent and the run stops with `the diary could not be
+reached; stopped.`
+- Answer lost (dropped connection, timeout, unreadable answer, crash, kill): the entry is
+  marked pending right before it is sent, after the pacing wait, so a kill during the wait
+  leaves it unsent. A lost answer is settled at once: when its day is within the link's 30
+  days `read_entries` looks for it and it is recorded as saved, or sent once more. Older ones
+  cannot be looked up: the entry becomes uncertain and the run stops with `an answer from
+the diary was lost; stopped. Run again to continue.`, so a run leaves at most one. A second
+  lost answer for the same entry stops the same way. A run killed mid-request leaves it
+  pending; the next run settles it the same way first. Uncertain entries are listed with
+  their date and time; the owner looks in the diary and runs `--uncertain saved` or
+  `--uncertain resend`.
+- `Nothing was saved; try again.` or an HTTP 5xx for an entry: the diary may still have
+  stored it, so it is settled like a lost answer (looked up, or uncertain), then the run
+  stops with `the diary refused (<code>); stopped.` It is never sent again blindly.
+- An entry the diary refuses for its time, length or a crowded instant is recorded as failed
+  with a code and the run goes on; a full or unset diary stops the run.
+
+**The way back.** Turning off the `whatsapp` connection in the agents list stops every
+write. Imported entries are listed by id and time in `state.jsonl`; removing one is the
+diary page's delete, one at a time. No tool restores a nightly backup into the store.
+
+**Turned down.**
+
+- Screen control of WhatsApp: times only to the minute, and messages skipped while scrolling.
+- The phone's Export chat: a manual step, no message ids to resume by, and locale-dependent
+  text to parse.
+- An hourly launchd job: it needs Full Disk Access on a program that runs unattended, and the
+  owner chose a one-time import (new messages keep going through Instinct).
+
 ## Local development and tests
 
 - `npm run dev`, then open `http://diary.localhost:3000` (the dev rpID is
@@ -351,4 +458,5 @@ Without any passkey, with the recovery key:
 - `npm run e2e:diary` after `npm run build`: real Redis (`redis-server` on `PATH`), the
   production server, Chrome with a virtual passkey, an agent connection driven over MCP.
   Diary changes need it green before merge.
-- Unit: `tests/diary-*.test.ts`; Redis scripts: `npm run test:integration`.
+- Unit: `tests/diary-*.test.ts`, the WhatsApp import `tests/whatsapp-diary.test.ts`; Redis
+  scripts: `npm run test:integration`.
