@@ -8,7 +8,8 @@ export const dynamic = 'force-dynamic';
 
 /**
  * The diary's passkeys, oldest first: names and times, whether each holds a
- * wrap of the data key (`linked`), and which one unlocked this session
+ * wrap of the data key (`linked`), whether a counter regression suspended it
+ * (`suspended`: it opens nothing), and which one unlocked this session
  * (`current`). Never a public key or a wrap.
  */
 export async function GET(req: NextRequest): Promise<NextResponse> {
@@ -24,6 +25,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       createdAt: c.createdAt,
       lastUsedAt: c.lastUsedAt,
       linked: linked.has(cids[i]),
+      suspended: c.suspended,
       current: cids[i] === auth.session.cid,
     }));
     return diaryJson({ passkeys }, 200, auth.refresh);

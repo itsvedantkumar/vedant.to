@@ -1,6 +1,7 @@
-// The diary (docs/diary.md). Reached only through proxy.ts's rewrite on the
-// diary host; force-dynamic so every request's CSP nonce matches what is
-// rendered. No nav and no footer: this is outside the (site) group.
+// The diary (docs/diary.md). Reached only through next.config.mjs's beforeFiles
+// rewrite of `/` on the diary host (proxy.ts answers 404 to a direct /diary);
+// force-dynamic so every request's CSP nonce matches what is rendered. No nav
+// and no footer: this is outside the (site) group.
 import type { Metadata } from 'next';
 
 export const dynamic = 'force-dynamic';

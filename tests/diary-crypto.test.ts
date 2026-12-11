@@ -5,6 +5,7 @@
 // bound to their id.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash, hkdfSync } from 'node:crypto';
 import {
   PRF_SALT,
   agentSecretHash,
@@ -17,6 +18,8 @@ import {
   importDataKey,
   kekFromAgentSecret,
   kekFromPrf,
+  manageProof,
+  manageProofHash,
   newAgentToken,
   newDataKeyBytes,
   newEntryId,
@@ -177,4 +180,17 @@ test('the imported data key cannot be exported', async () => {
   const key = await importDataKey(newDataKeyBytes());
   assert.equal(key.extractable, false);
   await assert.rejects(crypto.subtle.exportKey('raw', key));
+});
+
+test('the manage proof is HKDF of the data key alone; the server keeps only its SHA-256', async () => {
+  const raw = newDataKeyBytes();
+  const proof = await manageProof(raw);
+  const expected = hkdfSync('sha256', raw, new Uint8Array(32), 'diary/manage/v1', 32);
+  assert.equal(proof, b64u(new Uint8Array(expected)));
+  assert.notEqual(proof, b64u(raw));
+  assert.notEqual(await manageProof(newDataKeyBytes()), proof);
+  assert.equal(
+    await manageProofHash(proof),
+    createHash('sha256').update(fromB64u(proof)).digest('base64url')
+  );
 });

@@ -12,7 +12,7 @@ import type {
   PublicKeyCredentialRequestOptionsJSON,
   RegistrationResponseJSON,
 } from '@simplewebauthn/browser';
-import { PRF_SALT, type KeyWrap } from '@/lib/diary/crypto.mjs';
+import { DIARY_PROOF_HEADER, PRF_SALT, type KeyWrap } from '@/lib/diary/crypto.mjs';
 
 /** @simplewebauthn's types predate PRF; the browser's shape, per WebAuthn L3. */
 type WithPrfResults = {
@@ -78,9 +78,11 @@ export class UnlockError extends Error {
 
 /**
  * What the open diary keeps to wrap its data key for another passkey without
- * holding the key raw: this passkey's KEK (non-extractable) and its wrap.
+ * holding the key raw: this passkey's KEK (non-extractable) and its wrap; and
+ * the manage proof, derived from the raw key before it was zeroed, which
+ * every request that changes or deletes anything sends (X-Diary-Proof).
  */
-export type KeyHolder = { kek: CryptoKey; wrap: KeyWrap; cid: string };
+export type KeyHolder = { kek: CryptoKey; wrap: KeyWrap; cid: string; proof: string };
 
 export type Unlocked = {
   /** Credential hash the server knows this passkey by. */
@@ -197,7 +199,7 @@ export function enrollFailure(status: number, error: unknown): EnrollFailure {
     return error === 'setup code expired' ? 'setup-expired' : 'ended';
   }
   if (status === 409) {
-    if (error === 'diary already has a passkey') return 'setup-used';
+    if (error === 'diary already set up') return 'setup-used';
     return error === 'too many passkeys' ? 'enroll-full' : 'enroll-exists';
   }
   return status >= 400 && status < 429 ? 'refused' : 'unavailable';
@@ -216,18 +218,27 @@ async function refusal(res: Response): Promise<EnrollError> {
 }
 
 /**
- * Makes a diary passkey through /api/diary/enroll/*: with `setup`, the first
- * one; without, another, authorised by the open diary's session. Returns its
- * credential id. Mints no session: the caller unlocks with it next.
+ * Who asks to add a passkey: a setup code for the first one, the open
+ * diary's manage proof (with its session) for every later one.
  */
-export async function passkeyEnroll(setup?: string): Promise<string> {
-  const auth = setup ? { setup } : {};
+export type EnrollWith = { setup: string } | { proof: string };
+
+/**
+ * Makes a diary passkey through /api/diary/enroll/*. Returns its credential
+ * id. Mints no session: the caller unlocks with it next.
+ */
+export async function passkeyEnroll(auth: EnrollWith): Promise<string> {
+  const body = 'setup' in auth ? { setup: auth.setup } : {};
+  const headers =
+    'proof' in auth
+      ? { ...JSON_HEADERS, [DIARY_PROOF_HEADER]: auth.proof }
+      : JSON_HEADERS;
   let options: PublicKeyCredentialCreationOptionsJSON;
   try {
     const res = await fetch('/api/diary/enroll/options', {
       method: 'POST',
-      headers: JSON_HEADERS,
-      body: JSON.stringify(auth),
+      headers,
+      body: JSON.stringify(body),
     });
     if (!res.ok) throw await refusal(res);
     options = await res.json();
@@ -251,8 +262,8 @@ export async function passkeyEnroll(setup?: string): Promise<string> {
   try {
     const res = await fetch('/api/diary/enroll/verify', {
       method: 'POST',
-      headers: JSON_HEADERS,
-      body: JSON.stringify({ ...auth, response: toServerRegistration(response) }),
+      headers,
+      body: JSON.stringify({ ...body, response: toServerRegistration(response) }),
     });
     if (!res.ok) throw await refusal(res);
   } catch (err) {

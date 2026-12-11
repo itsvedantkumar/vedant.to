@@ -37,7 +37,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
  * never reaches the server until an agent uses the link.
  */
 export async function POST(req: NextRequest): Promise<NextResponse> {
-  const auth = await requireDiaryAccess(req, { body: DIARY_BODY_MAX });
+  const auth = await requireDiaryAccess(req, { body: DIARY_BODY_MAX, manage: true });
   if (!auth.ok) return auth.response;
   if (Math.floor(Date.now() / 1000) - auth.session.auth > CONNECT_FRESH_SEC) {
     return diaryJson({ error: 'unlock again' }, 401, auth.refresh);

@@ -34,7 +34,7 @@ export default function KeystaticLoginPage() {
 
   function done() {
     // Full navigation, not a client route push — the proxy has to see the cookie.
-    // nosemgrep: javascript.browser.security.open-redirect.js-open-redirect -- safeNext only returns same-origin /keystatic paths (lib/auth/next-param.ts)
+    // nosemgrep: javascript.browser.security.open-redirect.js-open-redirect -- safeNext only returns same-origin /keystatic paths or exactly /auth/keystatic/diary (lib/auth/next-param.ts)
     window.location.href = safeNext(
       new URLSearchParams(window.location.search).get('next')
     );

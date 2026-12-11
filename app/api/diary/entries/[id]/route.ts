@@ -8,12 +8,15 @@ export const dynamic = 'force-dynamic';
 
 type Context = { params: Promise<{ id: string }> };
 
-/** Deletes one entry, from the entries and the timeline together. */
+/**
+ * Deletes one entry, from the entries and the timeline together. Needs the
+ * manage proof: a stolen session cookie can read ciphertext, never delete.
+ */
 export async function DELETE(
   req: NextRequest,
   { params }: Context
 ): Promise<NextResponse> {
-  const auth = await requireDiaryAccess(req);
+  const auth = await requireDiaryAccess(req, { manage: true });
   if (!auth.ok) return auth.response;
   const id = parseInput((await params).id, diaryIdSchema, { includeIssues: false });
   if (!id.ok) return id.response;

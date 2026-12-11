@@ -86,7 +86,7 @@ test('enroll refusals read as what the page says', () => {
   assert.equal(enrollFailure(401, 'setup code expired'), 'setup-expired');
   assert.equal(enrollFailure(401, 'unlock again'), 'unlock-again');
   assert.equal(enrollFailure(401, 'locked'), 'ended');
-  assert.equal(enrollFailure(409, 'diary already has a passkey'), 'setup-used');
+  assert.equal(enrollFailure(409, 'diary already set up'), 'setup-used');
   assert.equal(enrollFailure(409, 'too many passkeys'), 'enroll-full');
   assert.equal(enrollFailure(409, 'already added'), 'enroll-exists');
   assert.equal(enrollFailure(400, 'registration failed'), 'refused');

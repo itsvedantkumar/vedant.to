@@ -37,6 +37,7 @@ const agent = (label: string, at: number) => ({
 });
 const CID = 'c'.repeat(43);
 const OTHER = 'o'.repeat(43);
+const MANAGE = 'm'.repeat(43);
 
 describe(
   'diary store against redis-server',
@@ -69,34 +70,66 @@ describe(
 
     test('init creates the diary once; a second init changes nothing', async () => {
       assert.equal(await store.getRecovery(), null);
-      assert.equal(await store.initDiary(CID, wrap('A'), recovery('R')), 'created');
-      assert.equal(await store.initDiary(OTHER, wrap('B'), recovery('S')), 'exists');
+      assert.equal(await store.getManageHash(), null);
+      assert.equal(
+        await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE),
+        'created'
+      );
+      assert.equal(
+        await store.initDiary(OTHER, wrap('B'), recovery('S'), 'n'.repeat(43)),
+        'exists'
+      );
       assert.deepEqual(await store.getRecovery(), recovery('R'));
       assert.deepEqual(await store.getKeyWrap(CID), wrap('A'));
       assert.equal(await store.getKeyWrap(OTHER), null);
+      assert.equal(await store.getManageHash(), MANAGE);
+    });
+
+    test('init never runs over a proof hash left without a recovery record', async () => {
+      await local.raw.send(['SET', 'diary:manage', 'n'.repeat(43)]);
+      assert.equal(
+        await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE),
+        'exists'
+      );
+      assert.equal(await store.getRecovery(), null);
+      assert.equal(await store.getManageHash(), 'n'.repeat(43));
     });
 
     test('init never runs over wraps or entries left without a recovery record', async () => {
       await local.raw.send(['HSET', 'diary:keys', CID, JSON.stringify(wrap('A'))]);
-      assert.equal(await store.initDiary(OTHER, wrap('B'), recovery('S')), 'exists');
+      assert.equal(
+        await store.initDiary(OTHER, wrap('B'), recovery('S'), MANAGE),
+        'exists'
+      );
       assert.equal(await store.getRecovery(), null);
       assert.equal(await store.getKeyWrap(OTHER), null);
 
       await local.raw.send(['DEL', 'diary:keys']);
       await local.raw.send(['ZADD', 'diary:timeline', '1000', id('a')]);
-      assert.equal(await store.initDiary(CID, wrap('C'), recovery('T')), 'exists');
+      assert.equal(
+        await store.initDiary(CID, wrap('C'), recovery('T'), MANAGE),
+        'exists'
+      );
       assert.equal(await store.getKeyWrap(CID), null);
     });
 
-    test('link adds a new passkey, never replaces one, and needs a diary', async () => {
+    test('link adds a current passkey, never replaces one, and needs a diary', async () => {
+      await local.raw.send(['HSET', 'diary:cred-cids', CID, 'a', OTHER, 'b']);
       assert.equal(await store.linkKey(CID, wrap('A')), 'uninitialized');
       assert.equal(await store.getKeyWrap(CID), null);
-      await store.initDiary(CID, wrap('A'), recovery());
+      await store.initDiary(CID, wrap('A'), recovery(), MANAGE);
       assert.equal(await store.linkKey(OTHER, wrap('B')), 'linked');
       assert.equal(await store.linkKey(OTHER, wrap('C')), 'exists');
       assert.equal(await store.linkKey(CID, wrap('D')), 'exists');
       assert.deepEqual(await store.getKeyWrap(OTHER), wrap('B'));
       assert.deepEqual(await store.getKeyWrap(CID), wrap('A'));
+    });
+
+    test('link refuses a passkey removed or suspended a moment ago', async () => {
+      await local.raw.send(['HSET', 'diary:cred-cids', CID, 'a']);
+      await store.initDiary(CID, wrap('A'), recovery(), MANAGE);
+      assert.equal(await store.linkKey(OTHER, wrap('B')), 'gone');
+      assert.equal(await store.getKeyWrap(OTHER), null);
     });
 
     test('an entry needs a diary, and is never half written', async () => {
@@ -106,7 +139,7 @@ describe(
         0
       );
 
-      await store.initDiary(CID, wrap(), recovery());
+      await store.initDiary(CID, wrap(), recovery(), MANAGE);
       assert.equal(await store.addEntry(id('a'), 1_000, sealed('a')), 'added');
       assert.equal(await local.raw.send(['ZSCORE', 'diary:timeline', id('a')]), '1000');
       // The same id again changes neither key.
@@ -129,7 +162,7 @@ describe(
     });
 
     test('a full diary refuses the next entry and stores nothing of it', async () => {
-      await store.initDiary(CID, wrap(), recovery());
+      await store.initDiary(CID, wrap(), recovery(), MANAGE);
       // The real caps are 100 000 entries and 64 MiB; the script takes them as
       // ARGV[4] and ARGV[5].
       const add = (c: string, a: number, max = '2', bytes = '1000000') =>
@@ -169,7 +202,7 @@ describe(
     });
 
     test('the byte count follows every add and delete', async () => {
-      await store.initDiary(CID, wrap(), recovery());
+      await store.initDiary(CID, wrap(), recovery(), MANAGE);
       await store.addEntry(id('a'), 1_000, sealed('a'));
       await store.addEntry(id('b'), 2_000, sealed('b'));
       const stored = (await local.raw.send(['HVALS', 'diary:entries'])) as string[];
@@ -183,7 +216,7 @@ describe(
     });
 
     test('an entry too long for the read schema is refused before Redis', async () => {
-      await store.initDiary(CID, wrap(), recovery());
+      await store.initDiary(CID, wrap(), recovery(), MANAGE);
       const huge = { iv: b64(16, 'h'), ct: b64(DIARY_ENTRY_CT_MAX + 1, 'h') };
       assert.equal(await store.addEntry(id('h'), 1_000, huge), 'too-long');
       assert.equal(await local.raw.send(['EXISTS', 'diary:entries', 'diary:bytes']), 0);
@@ -194,7 +227,7 @@ describe(
     });
 
     test('the timeline is newest first, and `before` is exclusive', async () => {
-      await store.initDiary(CID, wrap(), recovery());
+      await store.initDiary(CID, wrap(), recovery(), MANAGE);
       for (const [c, a] of [
         ['c', 3_000],
         ['a', 1_000],
@@ -225,8 +258,28 @@ describe(
       assert.equal((await store.listTimeline({ before: 2_000, limit: 2 })).next, null);
     });
 
+    test('a page whose last entry is unreadable still says where the next one starts', async () => {
+      await store.initDiary(CID, wrap(), recovery(), MANAGE);
+      for (const [c, a] of [
+        ['a', 1_000],
+        ['b', 2_000],
+        ['c', 3_000],
+      ] as const) {
+        await store.addEntry(id(c), a, sealed(c));
+      }
+      await local.raw.send(['HSET', 'diary:entries', id('b'), 'not json']);
+      const first = await store.listTimeline({ limit: 2 });
+      assert.deepEqual(ids(first.entries), [id('c')]);
+      // From the timeline's score for `b`, not from the last entry shown.
+      assert.equal(first.next, 2_000);
+      assert.deepEqual(
+        ids((await store.listTimeline({ before: first.next ?? 0, limit: 2 })).entries),
+        [id('a')]
+      );
+    });
+
     test('a page stops at its byte budget and the next one picks up after it', async () => {
-      await store.initDiary(CID, wrap(), recovery());
+      await store.initDiary(CID, wrap(), recovery(), MANAGE);
       const big = (c: string) => ({ iv: b64(16, c), ct: b64(DIARY_ENTRY_CT_MAX, c) });
       const letters = 'abcdefghijklmnop';
       for (let i = 0; i < letters.length; i++) {
@@ -248,7 +301,7 @@ describe(
     });
 
     test('entries at the same instant all land, a millisecond apart, in one call', async () => {
-      await store.initDiary(CID, wrap(), recovery());
+      await store.initDiary(CID, wrap(), recovery(), MANAGE);
       await store.addEntry(id('a'), 1_000, sealed('a'));
       // The script finds the first free millisecond itself, within ARGV[6].
       const add = (c: string, nudge: string) =>
@@ -299,7 +352,7 @@ describe(
     });
 
     test('when every nearby millisecond is taken, the entry is refused in one call', async () => {
-      await store.initDiary(CID, wrap(), recovery());
+      await store.initDiary(CID, wrap(), recovery(), MANAGE);
       const pairs: string[] = [];
       for (let ms = 1_000; ms <= 2_000; ms++) pairs.push(String(ms), `x${ms}`);
       await local.raw.send(['ZADD', 'diary:timeline', ...pairs]);
@@ -312,7 +365,7 @@ describe(
     });
 
     test('a range is oldest first, includes its start and excludes its end', async () => {
-      await store.initDiary(CID, wrap(), recovery());
+      await store.initDiary(CID, wrap(), recovery(), MANAGE);
       for (const [c, a] of [
         ['a', 1_000],
         ['b', 2_000],
@@ -339,7 +392,7 @@ describe(
     });
 
     test('a malformed stored entry is left out; the rest are served', async () => {
-      await store.initDiary(CID, wrap(), recovery());
+      await store.initDiary(CID, wrap(), recovery(), MANAGE);
       await store.addEntry(id('b'), 2_000, sealed('b'));
       await local.raw.send(['HSET', 'diary:entries', id('a'), '{"v":1,"iv":"bad"}']);
       await local.raw.send(['ZADD', 'diary:timeline', '1000', id('a')]);
@@ -351,7 +404,7 @@ describe(
     test('agents need a diary, never share an id, and stop at the limit', async () => {
       assert.equal(await store.addAgent(id('a'), agent('a', 1)), 'uninitialized');
       assert.equal(await local.raw.send(['EXISTS', 'diary:agents']), 0);
-      await store.initDiary(CID, wrap(), recovery());
+      await store.initDiary(CID, wrap(), recovery(), MANAGE);
 
       assert.equal(await store.addAgent(id('a'), agent('first', 1)), 'added');
       assert.equal(await store.addAgent(id('a'), agent('second', 2)), 'exists');
@@ -369,7 +422,7 @@ describe(
     });
 
     test('agents list newest first with their last use; removal clears both', async () => {
-      await store.initDiary(CID, wrap(), recovery());
+      await store.initDiary(CID, wrap(), recovery(), MANAGE);
       await store.addAgent(id('a'), agent('old', 1_000));
       await store.addAgent(id('b'), agent('new', 2_000));
       await store.touchAgent(id('a'), 5_000);
@@ -393,7 +446,7 @@ describe(
     });
 
     test('the export holds the diary, ciphertext only, and no agent', async () => {
-      await store.initDiary(CID, wrap('A'), recovery('R'));
+      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
       await store.addEntry(id('b'), 2_000, sealed('b'));
       await store.addEntry(id('a'), 1_000, sealed('a'));
       await store.addAgent(id('g'), agent('agent', 1));

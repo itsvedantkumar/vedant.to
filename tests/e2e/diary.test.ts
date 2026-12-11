@@ -313,6 +313,11 @@ test('an agent writes through its link; the page reads it and the server holds o
     'code not used up'
   );
   assert.ok(await local.raw.send(['GET', 'diary:recovery']), 'no recovery record');
+  assert.match(
+    String(await local.raw.send(['GET', 'diary:manage'])),
+    /^[A-Za-z0-9_-]{43}$/,
+    'no manage proof hash'
+  );
   assert.equal(await page.getByRole('heading', { level: 1 }).innerText(), 'diary');
   await page.getByRole('heading', { name: 'nothing written yet' }).waitFor();
   await shot(page, '2-empty');
@@ -406,7 +411,19 @@ test('an agent writes through its link; the page reads it and the server holds o
     (r) => r.request().method() === 'DELETE' && /\/api\/diary\/entries\//.test(r.url())
   );
   await rows.nth(0).getByRole('button', { name: 'yes, delete' }).click();
-  assert.equal((await deleted).status(), 200);
+  const deletion = await deleted;
+  assert.equal(deletion.status(), 200);
+  assert.match(
+    deletion.request().headers()['x-diary-proof'] ?? '',
+    /^[A-Za-z0-9_-]{43}$/
+  );
+  // The session cookie alone, without the proof only the page can make, deletes nothing.
+  const cookieOnly = await context.request.delete(
+    `${origin}/api/diary/entries/${'A'.repeat(16)}`,
+    { headers: { origin } }
+  );
+  assert.equal(cookieOnly.status(), 401);
+  assert.deepEqual(await cookieOnly.json(), { error: 'proof required' });
   await day.getByText(FIRST).waitFor({ state: 'detached' });
   assert.equal(await rows.count(), 1);
 

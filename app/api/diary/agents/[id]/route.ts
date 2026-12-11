@@ -8,12 +8,15 @@ export const dynamic = 'force-dynamic';
 
 type Context = { params: Promise<{ id: string }> };
 
-/** Turns a connection off: its wrap is deleted, so its link opens nothing. */
+/**
+ * Turns a connection off: its wrap is deleted, so its link opens nothing.
+ * Needs the manage proof, like every deletion.
+ */
 export async function DELETE(
   req: NextRequest,
   { params }: Context
 ): Promise<NextResponse> {
-  const auth = await requireDiaryAccess(req);
+  const auth = await requireDiaryAccess(req, { manage: true });
   if (!auth.ok) return auth.response;
   const id = parseInput((await params).id, diaryIdSchema, { includeIssues: false });
   if (!id.ok) return id.response;

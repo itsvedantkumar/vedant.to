@@ -5,7 +5,7 @@
 // are opened here with the data key and shown as plain text, never as HTML.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { entryAad, open } from '@/lib/diary/crypto.mjs';
+import { DIARY_PROOF_HEADER, entryAad, open } from '@/lib/diary/crypto.mjs';
 import { dayIn, formatDay, formatTime, isoIn } from '@/lib/diary/day';
 import { diaryEntryPlainSchema } from '@/lib/diary/schema';
 import type { ListedEntry } from '@/lib/diary/store';
@@ -94,10 +94,13 @@ function previousDay(day: string): string {
 
 export function Timeline({
   dataKey,
+  proof,
   onConnect,
   onExpired,
 }: {
   dataKey: CryptoKey;
+  /** The manage proof (lib/diary/unlock.ts KeyHolder), which deleting needs. */
+  proof: string;
   onConnect: () => void;
   onExpired: () => void;
 }) {
@@ -195,6 +198,7 @@ export function Timeline({
                 key={entry.id}
                 entry={entry}
                 tz={tz}
+                proof={proof}
                 onDeleted={removed}
                 onExpired={onExpired}
               />
@@ -252,11 +256,13 @@ type Deleting = 'idle' | 'confirm' | 'working' | 'failed';
 function EntryRow({
   entry,
   tz,
+  proof,
   onDeleted,
   onExpired,
 }: {
   entry: Shown;
   tz: string;
+  proof: string;
   onDeleted: (id: string) => void;
   onExpired: () => void;
 }) {
@@ -276,6 +282,7 @@ function EntryRow({
     try {
       const res = await fetch(`/api/diary/entries/${encodeURIComponent(entry.id)}`, {
         method: 'DELETE',
+        headers: { [DIARY_PROOF_HEADER]: proof },
       });
       // 404: already gone (another tab, or the agent deleted it).
       if (res.ok || res.status === 404) onDeleted(entry.id);

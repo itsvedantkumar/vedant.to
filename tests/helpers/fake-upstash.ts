@@ -124,6 +124,11 @@ export class FakeRedis {
     return raw === undefined ? null : deserialize(raw);
   }
 
+  async hexists(key: string, field: string): Promise<number> {
+    this.calls.push('hexists');
+    return this.hashes.get(key)?.has(field) ? 1 : 0;
+  }
+
   /** Upstash answers null when no field exists, else every field, missing ones null. */
   async hmget(key: string, ...fields: string[]): Promise<Record<string, Json> | null> {
     this.calls.push('hmget');
@@ -266,16 +271,24 @@ export class FakeRedis {
     const diaryExists = () => this.strings.has(keys[0]);
     switch (script) {
       case diary.INIT_LUA: {
-        if (diaryExists() || this.hashes.has(keys[1]) || this.zsets.has(keys[2])) {
+        const [recovery, wraps, timeline, manage] = keys;
+        if (
+          diaryExists() ||
+          this.hashes.has(wraps) ||
+          this.zsets.has(timeline) ||
+          this.strings.has(manage)
+        ) {
           return 0;
         }
-        this.strings.set(keys[0], args[2]);
-        const wraps = this.hash(keys[1]);
-        if (!wraps.has(args[0])) wraps.set(args[0], args[1]);
+        this.strings.set(recovery, args[2]);
+        const hash = this.hash(wraps);
+        if (!hash.has(args[0])) hash.set(args[0], args[1]);
+        this.strings.set(manage, args[3]);
         return 1;
       }
       case diary.LINK_LUA: {
         if (!diaryExists()) return -1;
+        if (!this.hashes.get(keys[2])?.has(args[0])) return -2;
         const wraps = this.hash(keys[1]);
         if (wraps.has(args[0])) return 0;
         wraps.set(args[0], args[1]);

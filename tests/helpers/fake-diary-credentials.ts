@@ -13,20 +13,21 @@ export class FakeDiaryRedis extends FakeRedis {
     switch (script) {
       case creds.SAVE_CREDENTIAL_LUA: {
         this.calls.push('eval');
-        const [id, value, counter, first, max] = args;
+        const [id, value, counter, first, max, cid] = args;
         const n = this.hashes.get(keys[0])?.size ?? 0;
-        if (first === '1' && n > 0) return -1;
+        if (first === '1' && this.strings.has(keys[3])) return -1;
         if (n >= Number(max)) return -2;
         if (this.hashes.get(keys[0])?.has(id)) return 0;
         this.hsetRaw(keys[0], id, value);
         this.hashes.get(keys[1])?.delete(`u:${id}`);
         this.hashes.get(keys[1])?.delete(`s:${id}`);
         this.hsetRaw(keys[1], `c:${id}`, counter);
+        this.hsetRaw(keys[2], cid, id);
         return 1;
       }
       case creds.USE_CREDENTIAL_LUA: {
         this.calls.push('eval');
-        const [id, next, now] = args;
+        const [id, next, now, cid] = args;
         if (!this.hashes.get(keys[0])?.has(id)) return -2;
         if (field(`s:${id}`) !== undefined) return -3;
         const cur = Number(field(`c:${id}`));
@@ -34,6 +35,7 @@ export class FakeDiaryRedis extends FakeRedis {
         if (!Number.isFinite(cur) || !Number.isFinite(n)) return -1;
         if ((n > 0 || cur > 0) && n <= cur) {
           this.hsetRaw(keys[1], `s:${id}`, '1');
+          this.hashes.get(keys[2])?.delete(cid);
           return 0;
         }
         this.hsetRaw(keys[1], `c:${id}`, next);
@@ -45,10 +47,15 @@ export class FakeDiaryRedis extends FakeRedis {
         const [id, cid] = args;
         if (!this.hashes.get(keys[0])?.has(id)) return -1;
         const wraps = this.hashes.get(keys[2]);
-        if (wraps?.has(cid) && wraps.size <= 1) return 0;
+        const current = this.hashes.get(keys[3]);
+        if (wraps?.has(cid) && current?.has(cid)) {
+          const others = [...current.keys()].filter((c) => c !== cid && wraps.has(c));
+          if (others.length === 0) return 0;
+        }
         await this.hdel(keys[0], id);
         await this.hdel(keys[1], `c:${id}`, `u:${id}`, `s:${id}`);
         await this.hdel(keys[2], cid);
+        await this.hdel(keys[3], cid);
         return 1;
       }
       default:

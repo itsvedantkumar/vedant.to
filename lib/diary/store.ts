@@ -11,6 +11,11 @@
  *   diary:bytes       string  ciphertext bytes the entries hold, for the size cap
  *   diary:agents      hash    agent id → { v, hash, wrap, label, tz, at }
  *   diary:agent-used  hash    agent id → last use ms
+ *   diary:manage      string  SHA-256 of the manage proof (lib/diary/crypto.mjs),
+ *                             which the page sends to change or delete anything
+ *
+ * lib/diary/credentials.ts keeps the diary's passkeys in its own keys; LINK_LUA
+ * reads its diary:cred-cids (credential hash → id of each current passkey).
  *
  * The server stores when each entry is dated and how long it is, never its
  * text. An agent's request carries the secret that unwraps the data key, so
@@ -35,6 +40,9 @@ const TIMELINE = 'diary:timeline';
 const BYTES = 'diary:bytes';
 const AGENTS = 'diary:agents';
 const AGENT_USED = 'diary:agent-used';
+const MANAGE = 'diary:manage';
+/** lib/diary/credentials.ts's current passkeys, by credential hash. */
+const CRED_CIDS = 'diary:cred-cids';
 
 /** Entries the diary holds at most: a bound on what a leaked link can pile up. */
 export const DIARY_ENTRIES_MAX = 100_000;
@@ -90,21 +98,28 @@ function safeJson(text: string): unknown {
 }
 
 /**
- * Creates the diary: the recovery record and the first passkey's wrap, in one
- * script, only if no diary exists. The first unlock wins; a later init can
- * never replace the data key everything is encrypted under, even if the
- * recovery record alone went missing while wraps or entries remain.
+ * Creates the diary: the recovery record, the first passkey's wrap and the
+ * manage proof's hash, in one script, only if no diary exists. The first
+ * unlock wins; a later init can never replace the data key everything is
+ * encrypted under, nor the proof hash, even if the recovery record alone went
+ * missing while wraps, entries or the hash remain.
  */
 export const INIT_LUA = `
-if redis.call('EXISTS', KEYS[1], KEYS[2], KEYS[3]) > 0 then return 0 end
+if redis.call('EXISTS', KEYS[1], KEYS[2], KEYS[3], KEYS[4]) > 0 then return 0 end
 redis.call('SET', KEYS[1], ARGV[3])
 redis.call('HSETNX', KEYS[2], ARGV[1], ARGV[2])
+redis.call('SET', KEYS[4], ARGV[4])
 return 1
 `;
 
-/** Adds a passkey's wrap, never replacing one: -1 no diary, 0 exists, 1 added. */
+/**
+ * Adds a passkey's wrap, never replacing one, and only for a passkey that is
+ * still current (not removed or suspended since its session was checked):
+ * -2 no such passkey, -1 no diary, 0 exists, 1 added.
+ */
 export const LINK_LUA = `
 if redis.call('EXISTS', KEYS[1]) == 0 then return -1 end
+if redis.call('HEXISTS', KEYS[3], ARGV[1]) == 0 then return -2 end
 return redis.call('HSETNX', KEYS[2], ARGV[1], ARGV[2])
 `;
 
@@ -168,15 +183,27 @@ export async function getKeyWrap(cid: string): Promise<KeyWrap | null> {
   return value === null ? null : parse(diaryKeyWrapSchema, value, 'key wrap');
 }
 
+/** SHA-256 of the manage proof (base64url), or null before the diary exists. */
+export async function getManageHash(): Promise<string | null> {
+  const value = await db().get(MANAGE);
+  return typeof value === 'string' ? value : null;
+}
+
+/** Whether the first unlock has created the diary (its recovery record exists). */
+export async function diaryCreated(): Promise<boolean> {
+  return (await db().exists(RECOVERY)) > 0;
+}
+
 export async function initDiary(
   cid: string,
   wrap: KeyWrap,
-  recovery: RecoveryRecord
+  recovery: RecoveryRecord,
+  manageHash: string
 ): Promise<'created' | 'exists'> {
   const result = await db().eval(
     INIT_LUA,
-    [RECOVERY, KEYS, TIMELINE],
-    [cid, JSON.stringify(wrap), JSON.stringify(recovery)]
+    [RECOVERY, KEYS, TIMELINE, MANAGE],
+    [cid, JSON.stringify(wrap), JSON.stringify(recovery), manageHash]
   );
   return result === 1 ? 'created' : 'exists';
 }
@@ -184,10 +211,15 @@ export async function initDiary(
 export async function linkKey(
   cid: string,
   wrap: KeyWrap
-): Promise<'linked' | 'exists' | 'uninitialized'> {
-  const result = await db().eval(LINK_LUA, [RECOVERY, KEYS], [cid, JSON.stringify(wrap)]);
+): Promise<'linked' | 'exists' | 'uninitialized' | 'gone'> {
+  const result = await db().eval(
+    LINK_LUA,
+    [RECOVERY, KEYS, CRED_CIDS],
+    [cid, JSON.stringify(wrap)]
+  );
   if (result === 1) return 'linked';
   if (result === 0) return 'exists';
+  if (result === -2) return 'gone';
   return 'uninitialized';
 }
 

@@ -131,7 +131,8 @@ curl -s https://vedant.to/api/keystatic/x                # 401 {"error":"unautho
 A 200 from any of those means the gate is not doing its job. No response carries
 `WWW-Authenticate`.
 
-The diary ([docs/diary.md](diary.md)) shares the passkeys but not the session:
+The diary ([docs/diary.md](diary.md)) has its own passkeys (registered for the diary host,
+never these) and its own session:
 
 ```
 curl -sI https://diary.vedant.to/                       # 200, x-robots-tag: noindex, cache-control: no-store

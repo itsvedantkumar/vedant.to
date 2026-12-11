@@ -13,6 +13,8 @@ import { NoticeText, isErrorNotice, type Notice } from '@/components/diary/notic
 import {
   importDataKey,
   kekFromPrf,
+  manageProof,
+  manageProofHash,
   newDataKeyBytes,
   unwrapForPasskey,
   wrapForPasskey,
@@ -73,8 +75,9 @@ async function postJson(path: string, body: unknown): Promise<Response> {
 
 /**
  * The data key from a fresh unlock: creates the diary on its first unlock,
- * unwraps this passkey's copy otherwise. Throws on a network or crypto
- * failure; the caller turns that into a notice.
+ * unwraps this passkey's copy otherwise. The manage proof is derived from the
+ * raw key before it is zeroed. Throws on a network or crypto failure; the
+ * caller turns that into a notice.
  */
 async function dataKeyFrom(unlocked: Unlocked, prf: ArrayBuffer): Promise<Opened> {
   const kek = await kekFromPrf(prf);
@@ -85,10 +88,16 @@ async function dataKeyFrom(unlocked: Unlocked, prf: ArrayBuffer): Promise<Opened
     try {
       const wrap = await wrapForPasskey(kek, raw, cid);
       const recovery = await wrapForRecovery(RECOVERY_PUBLIC_KEY, raw);
-      const res = await postJson('/api/diary/init', { wrap, recovery });
+      const proof = await manageProof(raw);
+      const manage = await manageProofHash(proof);
+      const res = await postJson('/api/diary/init', { wrap, recovery, manage });
       // 409: another tab created it a moment ago; unlocking again picks it up.
       if (!res.ok) return { ok: false, notice: 'unavailable' };
-      return { ok: true, key: await importDataKey(raw), holder: { kek, wrap, cid } };
+      return {
+        ok: true,
+        key: await importDataKey(raw),
+        holder: { kek, wrap, cid, proof },
+      };
     } finally {
       raw.fill(0);
     }
@@ -105,7 +114,7 @@ async function dataKeyFrom(unlocked: Unlocked, prf: ArrayBuffer): Promise<Opened
     return {
       ok: true,
       key: await importDataKey(raw),
-      holder: { kek, wrap: unlocked.wrap, cid },
+      holder: { kek, wrap: unlocked.wrap, cid, proof: await manageProof(raw) },
     };
   } finally {
     raw.fill(0);
@@ -125,7 +134,8 @@ async function openDiary(credential?: string): Promise<Opened> {
   }
   let opened: Opened;
   if (!unlocked.prf) {
-    opened = { ok: false, notice: 'no-prf' };
+    // Before the diary exists the way out is a fresh setup from the CMS.
+    opened = { ok: false, notice: unlocked.initialized ? 'no-prf' : 'no-prf-first' };
   } else {
     try {
       opened = await dataKeyFrom(unlocked, unlocked.prf);
@@ -200,7 +210,7 @@ export function DiaryApp() {
       setState({ phase: 'enrolling' });
       let credential: string;
       try {
-        credential = await passkeyEnroll(code);
+        credential = await passkeyEnroll({ setup: code });
       } catch (err) {
         const reason = err instanceof EnrollError ? err.reason : 'unavailable';
         // A code that no longer works ends the setup; anything else may be tried again.
@@ -347,6 +357,7 @@ export function DiaryApp() {
       {state.view === 'timeline' ? (
         <Timeline
           dataKey={state.key}
+          proof={state.holder.proof}
           onConnect={() => show('agents', true)}
           onExpired={expired}
         />

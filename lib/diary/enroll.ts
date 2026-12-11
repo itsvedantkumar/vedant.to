@@ -2,19 +2,24 @@
  * Who may add a diary passkey (docs/diary.md, "Passkeys"), shared by
  * /api/diary/enroll/{options,verify}. Node runtime only.
  *
- * - The first passkey: a one-time setup code minted on the site by a CMS
- *   session (app/api/auth/diary-setup), and only while the diary has none.
+ * - Before the diary exists: a one-time setup code minted on the site by a CMS
+ *   session (app/api/auth/diary-setup). Not only for the very first passkey:
+ *   one that could not create the diary (no PRF output at its first unlock)
+ *   must not leave the owner stuck, so a fresh code works until the diary does.
  * - Every later one: a diary session whose passkey unlock is at most
- *   FRESH_UNLOCK_SEC old.
+ *   FRESH_UNLOCK_SEC old, and the manage proof (lib/diary/guard.ts), so a
+ *   stolen session cookie cannot add a passkey of its own.
  */
 
 import type { NextResponse } from 'next/server';
+import { FRESH_UNLOCK_SEC, setupCodeValid } from '@/lib/diary/credentials';
 import {
-  FRESH_UNLOCK_SEC,
-  hasDiaryCredentials,
-  setupCodeValid,
-} from '@/lib/diary/credentials';
-import { diaryError, diaryJson, requireDiarySession } from '@/lib/diary/guard';
+  diaryError,
+  diaryJson,
+  requireDiaryProof,
+  requireDiarySession,
+} from '@/lib/diary/guard';
+import { diaryCreated } from '@/lib/diary/store';
 
 type Req = Parameters<typeof requireDiarySession>[0];
 
@@ -24,16 +29,16 @@ export type EnrollAuth =
 
 /**
  * Checks the setup code without using it up (the verify route burns it once
- * the registration is proven), or the session's unlock time. Store errors
- * propagate to the caller's 503.
+ * the registration is proven), or the session's unlock time and the manage
+ * proof. Store errors propagate to the caller's 503.
  */
 export async function authorizeEnroll(
   req: Req,
   setup: string | undefined
 ): Promise<EnrollAuth> {
   if (setup !== undefined) {
-    if (await hasDiaryCredentials()) {
-      return { ok: false, response: diaryError(409, 'diary already has a passkey') };
+    if (await diaryCreated()) {
+      return { ok: false, response: diaryError(409, 'diary already set up') };
     }
     if (!(await setupCodeValid(setup))) {
       return { ok: false, response: diaryError(401, 'setup code expired') };
@@ -48,6 +53,8 @@ export async function authorizeEnroll(
       response: diaryJson({ error: 'unlock again' }, 401, auth.refresh),
     };
   }
+  const refused = await requireDiaryProof(req);
+  if (refused) return { ok: false, response: refused };
   return { ok: true, via: 'session', refresh: auth.refresh };
 }
 

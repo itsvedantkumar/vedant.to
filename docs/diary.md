@@ -6,16 +6,18 @@ encrypted at rest under one data key the server never stores in a usable form.
 
 ## What is where
 
-| Piece                                          | Where                                                                          |
-| ---------------------------------------------- | ------------------------------------------------------------------------------ |
-| Host routing, headers, 404 for everything else | `proxy.ts` (`diaryProxy`), `next.config.mjs`                                   |
-| Page                                           | `app/diary/` (reached only by the proxy rewrite), `components/diary/`          |
-| Session API (browser)                          | `app/api/diary/{unlock,init,keys,lock,entries,agents}`                         |
-| Agent link (MCP)                               | `app/api/diary/mcp/`, `lib/diary/agent.ts`                                     |
-| Nightly backup                                 | `app/api/diary/backup`, called by the ops Worker (`docs/ops.md`)               |
-| Crypto                                         | `lib/diary/crypto.mjs` (WebCrypto, same code in the browser and on the server) |
-| Storage                                        | `lib/diary/store.ts` (Upstash Redis, every `diary:*` key)                      |
-| Recovery                                       | `scripts/diary-recover.mjs`                                                    |
+| Piece                                          | Where                                                                                                       |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Host routing, headers, 404 for everything else | `proxy.ts` (`diaryProxy`), `next.config.mjs`                                                                |
+| Page                                           | `app/diary/` (reached only by the `beforeFiles` rewrite of `/` in `next.config.mjs`), `components/diary/`   |
+| Session API (browser)                          | `app/api/diary/{unlock,init,keys,lock,entries,agents,enroll,passkeys}`, `lib/diary/guard.ts`                |
+| Diary passkeys                                 | `lib/diary/credentials.ts`, `lib/diary/enroll.ts`                                                           |
+| First passkey's setup code                     | `app/auth/keystatic/diary/` (CMS page), `app/api/auth/diary-setup`                                          |
+| Agent link (MCP)                               | `app/api/diary/mcp/`, `lib/diary/agent.ts`                                                                  |
+| Nightly backup                                 | `app/api/diary/backup`, called by the ops Worker (`docs/ops.md`)                                            |
+| Crypto                                         | `lib/diary/crypto.mjs` (WebCrypto, same code in the browser and on the server)                              |
+| Storage                                        | `lib/diary/store.ts` (Upstash Redis, the diary's `diary:*` keys), `lib/diary/credentials.ts` (its passkeys) |
+| Recovery                                       | `scripts/diary-recover.mjs`                                                                                 |
 
 ## Threat model
 
@@ -30,11 +32,16 @@ the owner can read them, and no log drain exists). Agents that can send a header
 the header form instead, which keeps the secret out of every log. Never add a log drain, a
 viewer seat or a log integration to the Vercel project while URL-form links are on.
 
-The server can see: how many entries exist, when each is dated, how long each is, the
-hash of each passkey's credential id, each agent connection's name, time zone, creation
-and last-use time. It never sees: entry text at rest, the data key, a PRF output, or an
-agent secret at rest (it stores only a hash; a request carries the secret, and the URL
-form puts it in the request path).
+The server can see: how many entries exist, when each is dated, how long each is; each
+diary passkey's credential id, public key, device label (iphone, mac, …), creation and
+last-use time, and the hash of its credential id; each agent connection's name, time zone,
+creation and last-use time. It never sees: entry text at rest, the data key, a PRF output,
+the manage proof at rest (it stores only a hash), or an agent secret at rest (it stores
+only a hash; a request carries the secret, and the URL form puts it in the request path).
+
+A stolen diary session cookie (say, copied from a device left unlocked) reads ciphertext
+and nothing else: every request that changes who can open the diary or deletes anything
+also needs the manage proof (see Keys), which only a page holding the data key can make.
 
 Limits that keep a leaked link from hurting anything but the diary (the same Redis holds
 the CMS login and every rate limit): 60 requests per 10 minutes per connection, 200 adds
@@ -51,8 +58,23 @@ an hour, 20 deletes a day, 100 000 entries and 64 MiB of ciphertext in all.
   when it is created (iCloud Keychain passkeys have it). The first diary passkey is created
   from the CMS: sign in, open `/auth/keystatic/diary` and choose `set up the diary passkey`;
   it opens the diary with a one-time code (10 minutes, in the URL fragment, which never
-  reaches a server) and works only while the diary has no passkey. More passkeys are
-  added from inside the unlocked diary (`agents` → `add another passkey`).
+  reaches a server) and works only until the diary is created, which its first unlock
+  does. Until then a fresh code adds another passkey even on the same device, so a first
+  passkey whose unlock gave no PRF output is not a dead end (the page links back to the
+  setup page). More passkeys are added from inside the unlocked diary (`agents` →
+  `add another passkey`), which needs a passkey unlock from the last 5 minutes and the
+  manage proof; the page then unlocks once with the new passkey alone and wraps the data
+  key for it. Removing one needs the same, and is refused for the passkey this session
+  unlocked with and for the last wrap a current passkey holds (a wrap no passkey owns, or
+  a suspended passkey's, does not count).
+  A passkey whose signature counter goes backwards is suspended: it opens nothing until
+  removed. Removing or suspending a passkey ends every session it opened.
+- **Manage proof**: 32 bytes derived from the data key (HKDF, `diary/manage/v1`). The first
+  unlock stores its SHA-256 (`diary:manage`) with the rest of the diary; every unlock
+  derives it again before the raw key is zeroed and keeps it in the page's memory. The
+  page sends it as `X-Diary-Proof` with every request that adds or removes a passkey,
+  links a key, connects or turns off an agent, or deletes an entry; the server compares
+  its hash in constant time (401 without it, 403 when wrong).
 - **Recovery key**: an offline P-256 key pair. The public half is in
   `lib/diary/recovery-public-key.mjs`; the private half is only in the secrets catalog as
   `vedant-to-diary-recovery-key`. The first unlock stores the data key wrapped to it
@@ -68,9 +90,14 @@ an hour, 20 deletes a day, 100 000 entries and 64 MiB of ciphertext in all.
 
 The browser session (`diary_session`) is separate from the CMS one: its own HMAC key
 derived from `KEYSTATIC_SESSION_SECRET`, host-only, SameSite=Strict, 30 minutes sliding
-and 12 hours at most. Revoking CMS sessions also ends diary sessions. The page forgets the
-data key on reload, on `lock`, when the tab closes and after 15 idle minutes. Connecting an
-agent needs a passkey unlock from the last 5 minutes.
+and 12 hours at most. Revoking CMS sessions also ends diary sessions. Every request checks
+the passkey that opened the session is still current (`diary:cred-cids`), so removing or
+suspending a diary passkey ends its sessions at once. The session alone reads ciphertext;
+whatever changes who can open the diary, or deletes, also needs the manage proof (see
+Keys). The page forgets the data key and the proof on reload, on `lock`, when the tab
+closes and after 15 idle minutes.
+Connecting an agent, and adding or removing a passkey, needs a passkey unlock from the
+last 5 minutes.
 
 ## Connecting an agent
 
