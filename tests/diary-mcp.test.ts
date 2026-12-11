@@ -42,6 +42,8 @@ const NOW = Date.UTC(2026, 11, 11, 14, 12);
 const TZ = 'Asia/Kolkata';
 const HOST = 'diary.localhost:3000';
 const ORIGIN = `http://${HOST}`;
+/** The stored hash of the data-key proof; the agent link never uses it. */
+const MANAGE = 'm'.repeat(43);
 
 type Diary = { id: string; token: string; key: CryptoKey };
 let diary: Diary;
@@ -51,10 +53,12 @@ async function makeDiary(): Promise<Diary> {
   const raw = newDataKeyBytes();
   const { publicJwk } = await generateRecoveryKeyPair();
   const passkeyKek = await kekFromPrf(crypto.getRandomValues(new Uint8Array(32)));
+  await fake.hset('diary:cred-cids', { ['c'.repeat(43)]: 'passkey' });
   await store.initDiary(
     'c'.repeat(43),
     await wrapForPasskey(passkeyKek, raw, 'c'.repeat(43)),
-    await wrapForRecovery(publicJwk, raw)
+    await wrapForRecovery(publicJwk, raw),
+    MANAGE
   );
   const { id, secret, token } = newAgentToken();
   const wrap = await wrapForPasskey(

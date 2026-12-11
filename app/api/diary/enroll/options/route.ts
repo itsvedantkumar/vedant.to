@@ -74,7 +74,13 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       userDisplayName: DIARY_USER_NAME,
       attestationType: 'none',
       // The browser refuses to make a second passkey on a device that has one.
-      excludeCredentials: existing.map((c) => ({ id: c.id, transports: c.transports })),
+      // Not by setup code: the diary does not exist yet, so an earlier passkey
+      // opens nothing, and the owner setting up again (it gave no PRF output)
+      // must be able to replace it on the same device.
+      excludeCredentials:
+        auth.via === 'setup'
+          ? []
+          : existing.map((c) => ({ id: c.id, transports: c.transports })),
       authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
     });
     const nonce = newNonce();

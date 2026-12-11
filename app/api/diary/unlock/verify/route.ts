@@ -19,6 +19,7 @@ import {
   signDiarySession,
 } from '@/lib/diary/session';
 import { getKeyWrap, getRecovery } from '@/lib/diary/store';
+import { limitByIP, makeRatelimit } from '@/lib/ratelimit';
 import { authenticationResponseSchema, parseJson } from '@/lib/validation';
 import { ASSERTION_FAILED } from '@/lib/webauthn/assertion';
 import { getDiaryRelyingParty } from '@/lib/webauthn/config';
@@ -26,6 +27,10 @@ import { burnChallenge, getSessionEpoch } from '@/lib/webauthn/store';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+
+// Each verify spends a challenge and a signature check; capped per IP before
+// either, so a flood of assertions burns neither.
+const ratelimit = makeRatelimit('diary-unlock-verify', 30, '10 m');
 
 /**
  * Finishes a diary unlock with a diary passkey (lib/diary/credentials.ts; the
@@ -66,6 +71,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   if (!parsed.ok) return parsed.response;
 
   try {
+    if (!(await limitByIP(ratelimit, req))) return failed(429, 'too many attempts');
     const challenge = await burnChallenge(nonce);
     if (!challenge || challenge.kind !== 'diary') return failed(400);
 

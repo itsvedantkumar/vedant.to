@@ -43,7 +43,7 @@ export function DiarySetup() {
       res.status === 409
         ? {
             kind: 'failed',
-            text: 'the diary already has a passkey. add more from inside the diary, under agents → passkeys.',
+            text: 'the diary is already set up. add passkeys from inside it, under agents → passkeys.',
           }
         : res.status === 401
           ? { kind: 'failed', text: 'your session ended. log in again.', login: true }

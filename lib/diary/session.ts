@@ -8,12 +8,16 @@
  * - `sub: 'diary'`, which verifySession (lib/auth/session.ts) refuses, and
  *   which verifyDiarySession requires.
  *
- * It shares the session epoch (`ep`): a CMS logout or a passkey removal ends
- * diary sessions too. A diary lock only clears the cookie; it never bumps the
- * shared epoch, which would log the CMS out.
+ * It shares the session epoch (`ep`): a CMS logout or a CMS passkey removal
+ * ends diary sessions too. A diary lock only clears the cookie; it never bumps
+ * the shared epoch, which would log the CMS out. Removing or suspending a
+ * diary passkey ends only the sessions that passkey opened: every request
+ * checks the session's credential hash is still current (lib/diary/guard.ts).
  *
  * The session proves a passkey unlocked the diary recently. It is not what
- * protects the text: that is the data key, which never leaves the browser.
+ * protects the text: that is the data key, which never leaves the browser;
+ * nor does it alone let anything change: that needs the manage proof, which
+ * only a page holding the data key can make.
  *
  * Web Crypto only, like lib/auth/session.ts.
  */

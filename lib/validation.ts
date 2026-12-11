@@ -293,9 +293,13 @@ export const diaryRecoverySchema = z.object({
   at: epochMs,
 });
 
+/** The manage proof (lib/diary/crypto.mjs manageProof) or its SHA-256: 32 bytes. */
+export const diaryProofSchema = b64uExact(43);
+
 export const diaryInitBodySchema = z.object({
   wrap: diaryKeyWrapSchema,
   recovery: diaryRecoverySchema,
+  manage: diaryProofSchema,
 });
 
 export const diaryKeyBodySchema = z.object({ wrap: diaryKeyWrapSchema });

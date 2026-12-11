@@ -8,9 +8,10 @@ export const dynamic = 'force-dynamic';
 
 /**
  * Creates the diary on its first unlock: the data key, wrapped for the
- * unlocking passkey and to the recovery public key, both made in the browser.
- * The wrap is stored under the session's own credential, never one the body
- * names. Only the first init ever succeeds.
+ * unlocking passkey and to the recovery public key, and the SHA-256 of its
+ * manage proof, all made in the browser. The wrap is stored under the
+ * session's own credential, never one the body names. Only the first init
+ * ever succeeds.
  */
 export async function POST(req: NextRequest): Promise<NextResponse> {
   const auth = await requireDiaryAccess(req, { body: 4096 });
@@ -25,11 +26,13 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     const result = await initDiary(
       auth.session.cid,
       parsed.data.wrap,
-      parsed.data.recovery
+      parsed.data.recovery,
+      parsed.data.manage
     );
-    return result === 'created'
-      ? diaryJson({ ok: true }, 201, auth.refresh)
-      : diaryJson({ error: 'already set up' }, 409, auth.refresh);
+    if (result === 'created') return diaryJson({ ok: true }, 201, auth.refresh);
+    // The passkey was replaced after its session was checked: this unlock is over.
+    if (result === 'gone') return diaryJson({ error: 'locked' }, 401, auth.refresh);
+    return diaryJson({ error: 'already set up' }, 409, auth.refresh);
   } catch (err) {
     return diaryUnavailable(err);
   }

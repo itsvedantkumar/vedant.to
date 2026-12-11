@@ -7,6 +7,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  DIARY_PROOF_HEADER,
   agentSecretHash,
   agentWrapId,
   kekFromAgentSecret,
@@ -70,10 +71,10 @@ const agentMessage = (origin: string, token: string) =>
 const agentHeader = (origin: string, token: string) =>
   `URL: ${origin}/api/diary/mcp\nAuthorization: Bearer ${token}`;
 
-async function postAgent(body: unknown): Promise<Response> {
+async function postAgent(body: unknown, proof: string): Promise<Response> {
   return fetch('/api/diary/agents', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', [DIARY_PROOF_HEADER]: proof },
     body: JSON.stringify(body),
   });
 }
@@ -162,7 +163,7 @@ export function AgentsPanel({
       return;
     }
     try {
-      let res = await postAgent(made.body);
+      let res = await postAgent(made.body, holder.proof);
       let error = res.ok ? null : await errorOf(res);
       // Connecting hands out the whole diary: the server wants a passkey
       // unlock from the last few minutes. One fresh unlock, one retry.
@@ -179,7 +180,7 @@ export function AgentsPanel({
           return;
         }
         setConnecting({ kind: 'working', unlocking: false });
-        res = await postAgent(made.body);
+        res = await postAgent(made.body, holder.proof);
         error = res.ok ? null : await errorOf(res);
       }
       if (res.status === 401) {
@@ -255,6 +256,7 @@ export function AgentsPanel({
                 key={agent.id}
                 agent={agent}
                 now={listing.now}
+                proof={holder.proof}
                 onTurnedOff={reload}
                 onExpired={onExpired}
               />
@@ -398,11 +400,14 @@ type TurningOff = 'idle' | 'confirm' | 'working' | 'failed';
 function AgentRow({
   agent,
   now,
+  proof,
   onTurnedOff,
   onExpired,
 }: {
   agent: Agent;
   now: number;
+  /** The manage proof, which turning a connection off needs. */
+  proof: string;
   onTurnedOff: () => void;
   onExpired: () => void;
 }) {
@@ -422,6 +427,7 @@ function AgentRow({
     try {
       const res = await fetch(`/api/diary/agents/${encodeURIComponent(agent.id)}`, {
         method: 'DELETE',
+        headers: { [DIARY_PROOF_HEADER]: proof },
       });
       if (res.status === 401) onExpired();
       else if (res.ok || res.status === 404) onTurnedOff();

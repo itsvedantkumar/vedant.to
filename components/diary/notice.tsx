@@ -9,6 +9,8 @@ export type Notice =
   | Exclude<EnrollFailure, 'unlock-again'>
   | 'idle'
   | 'no-prf'
+  /** No PRF output from the passkey whose first unlock was to create the diary. */
+  | 'no-prf-first'
   | 'not-linked'
   | 'wrong-key'
   | 'unsupported';
@@ -25,7 +27,8 @@ export const isErrorNotice = (notice: Notice) =>
   notice === 'wrong-key' ||
   notice === 'unsupported' ||
   notice === 'setup-expired' ||
-  notice === 'enroll-no-prf';
+  notice === 'enroll-no-prf' ||
+  notice === 'no-prf-first';
 
 const ICLOUD = 'iCloud Keychain (the Passwords app)';
 
@@ -35,19 +38,32 @@ export function NoticeText({ notice }: { notice: Notice }) {
       return <>locked after 15 minutes without activity.</>;
     case 'ended':
       return <>your session ended. unlock again.</>;
+    case 'no-prf-first':
+      return (
+        <>
+          this passkey unlocked, but this browser didn&apos;t get the key that encrypts
+          your diary from it, so the diary wasn&apos;t created. try again with Touch ID on
+          this device, or{' '}
+          <a href={SETUP_URL} className={LINK} rel="noreferrer">
+            set up again from the CMS
+          </a>{' '}
+          and save the new passkey in {ICLOUD}.
+        </>
+      );
     case 'no-prf':
       return (
         <>
-          this diary passkey unlocked, but it can&apos;t make the key that encrypts your
-          diary. open the diary with one that can, then add a passkey saved in {ICLOUD}{' '}
-          under agents → passkeys.
+          this passkey unlocked, but this browser didn&apos;t get the key that encrypts
+          your diary from it. try again with Touch ID on this device rather than through
+          your phone, or in an up-to-date Safari or Chrome.
         </>
       );
     case 'not-linked':
       return (
         <>
-          this passkey isn&apos;t linked to your diary yet. open the diary with one that
-          is, then choose &lsquo;link&rsquo; next to it under agents → passkeys.
+          this passkey isn&apos;t linked to your diary yet. unlock with a passkey that is,
+          then choose &lsquo;link&rsquo; next to this one under agents → passkeys. if none
+          is, the recovery key still opens every entry.
         </>
       );
     case 'wrong-key':
@@ -79,7 +95,7 @@ export function NoticeText({ notice }: { notice: Notice }) {
         </>
       );
     case 'setup-used':
-      return <>the diary already has a passkey. unlock with it.</>;
+      return <>the diary is already set up. unlock with your passkey.</>;
     case 'enroll-no-prf':
       return (
         <>

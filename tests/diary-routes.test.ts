@@ -28,6 +28,8 @@ import {
   importDataKey,
   kekFromAgentSecret,
   kekFromPrf,
+  manageProof,
+  manageProofHash,
   newAgentToken,
   newDataKeyBytes,
   newEntryId,
@@ -89,10 +91,17 @@ setR2({
   },
 });
 
+/**
+ * The data-key proof (X-Diary-Proof) of the diary setUp() created. `call`
+ * sends it unless a test says otherwise, as the open page always does.
+ */
+let diaryProof: string | undefined;
+
 beforeEach(() => {
   fake.reset();
   r2Puts.length = 0;
   resetLimiter();
+  diaryProof = undefined;
 });
 
 afterEach(() => {
@@ -123,6 +132,8 @@ type Call = {
   /** false sends no Content-Length header. */
   length?: boolean;
   headers?: Record<string, string>;
+  /** The X-Diary-Proof header: null sends none; by default, the current diary's. */
+  proof?: string | null;
 };
 
 function call(path: string, c: Call = {}) {
@@ -135,6 +146,8 @@ function call(path: string, c: Call = {}) {
   const origin =
     c.origin === undefined ? (host === DIARY_HOST ? DIARY_URL : DEV_ORIGIN) : c.origin;
   if (origin) headers.set('origin', origin);
+  const proof = c.proof === undefined ? diaryProof : c.proof;
+  if (proof) headers.set('x-diary-proof', proof);
   const method =
     c.method ?? (c.body !== undefined || c.raw !== undefined ? 'POST' : 'GET');
   const text = c.raw ?? (c.body !== undefined ? JSON.stringify(c.body) : undefined);
@@ -234,13 +247,13 @@ async function unlock(a: Authenticator, counter = 0) {
   return { session, res, body: (await res.json()) as Record<string, unknown> };
 }
 
-/** Enrolls `a`, unlocks with it and creates the diary, as the first visit does. */
-async function setUp(a: Authenticator) {
-  await enroll(a);
-  const first = await unlock(a);
-  const { session } = first;
+/**
+ * Creates the diary under `session`, as its first unlock does: a data key
+ * wrapped for passkey `cid` and to the recovery key, and its proof's hash.
+ * Its proof becomes the one `call` sends.
+ */
+async function createDiary(session: string, cid: string) {
   const raw = newDataKeyBytes();
-  const cid = await cidOf(a);
   const wrap = await wrapForPasskey(
     await kekFromPrf(new Uint8Array(32).fill(7)),
     raw,
@@ -248,21 +261,28 @@ async function setUp(a: Authenticator) {
   );
   const { publicJwk } = await generateRecoveryKeyPair();
   const recovery = await wrapForRecovery(publicJwk, raw);
+  const proof = await manageProof(raw);
   const res = await initRoute.POST(
     call('/api/diary/init', {
-      body: { wrap, recovery },
+      body: { wrap, recovery, manage: await manageProofHash(proof) },
       cookies: { diary_session: session },
     })
   );
   assert.equal(res.status, 201);
+  diaryProof = proof;
+  return { raw, key: await importDataKey(raw), wrap, recovery, proof };
+}
+
+/** Enrolls `a`, unlocks with it and creates the diary, as the first visit does. */
+async function setUp(a: Authenticator) {
+  await enroll(a);
+  const first = await unlock(a);
+  const cid = await cidOf(a);
   return {
-    session,
+    session: first.session,
     first: first.body,
-    raw,
-    key: await importDataKey(raw),
     cid,
-    wrap,
-    recovery,
+    ...(await createDiary(first.session, cid)),
   };
 }
 
@@ -634,15 +654,20 @@ test('an unknown passkey or a bad signature does not unlock', async () => {
 
 test('the diary key cannot be replaced once it exists', async () => {
   const device = dev.newAuthenticator(0);
-  const { session, wrap, recovery } = await setUp(device);
+  const { session, wrap, recovery, proof } = await setUp(device);
   const res = await initRoute.POST(
     call('/api/diary/init', {
-      body: { wrap: { ...wrap, ct: 'Z'.repeat(64) }, recovery },
+      body: {
+        wrap: { ...wrap, ct: 'Z'.repeat(64) },
+        recovery,
+        manage: await manageProofHash(await manageProof(newDataKeyBytes())),
+      },
       cookies: { diary_session: session },
     })
   );
   assert.equal(res.status, 409);
   assert.deepEqual(await diaryStore.getKeyWrap(await cidOf(device)), wrap);
+  assert.equal(await diaryStore.getManageHash(), await manageProofHash(proof));
 });
 
 test('a passkey wrap is stored under the session credential and never replaced', async () => {
@@ -1026,13 +1051,15 @@ test('no more than the agent limit can be connected', async () => {
   assert.equal((await diaryStore.listAgents()).length, DIARY_AGENTS_MAX);
 });
 
-test('an agent cannot be connected before the diary exists', async () => {
+test('an agent cannot be connected before the diary exists: there is no proof to give', async () => {
   const device = dev.newAuthenticator(0);
   await enroll(device);
   const { session } = await unlock(device);
-  const res = await connect((await agentBody(newDataKeyBytes())).body, session);
-  assert.equal(res.status, 409);
-  assert.deepEqual(await res.json(), { error: 'not set up' });
+  const res = await connect((await agentBody(newDataKeyBytes())).body, session, {
+    proof: await manageProof(newDataKeyBytes()),
+  });
+  assert.equal(res.status, 403);
+  assert.deepEqual(await res.json(), { error: 'bad proof' });
   assert.deepEqual(await diaryStore.listAgents(), []);
 });
 
@@ -1258,11 +1285,12 @@ function listPasskeys(session: string) {
   );
 }
 
-function removePasskey(id: string, session: string) {
+function removePasskey(id: string, session: string, c: Call = {}) {
   return passkeyRoute.DELETE(
     call(`/api/diary/passkeys/${id}`, {
       method: 'DELETE',
       cookies: { diary_session: session },
+      ...c,
     }),
     idParams(id)
   );
@@ -1343,20 +1371,116 @@ test('the first passkey: a setup code makes it, once, and no session comes with 
   // Never in the CMS store.
   assert.equal(await webauthnStore.getCredential(b64u(device.id)), null);
 
-  // The diary has a passkey now: the code, and any new one, is refused.
+  // Used up: the same code makes nothing more.
   const again = await enrollOptions({ setup: code });
-  assert.equal(again.status, 409);
-  assert.deepEqual(await again.json(), { error: 'diary already has a passkey' });
-  const mint = await mintSetup({ cookies: { ks_session: await cmsSession() } });
-  assert.equal(mint.status, 409);
-
-  // Used up, not just shadowed: with the diary empty again it still fails.
-  await diaryCreds.removeDiaryCredential(b64u(device.id));
-  assert.equal((await enrollOptions({ setup: code })).status, 401);
+  assert.equal(again.status, 401);
+  assert.deepEqual(await again.json(), { error: 'setup code expired' });
 
   // The passkey it made unlocks.
-  await enroll(device);
   await unlock(device);
+});
+
+test('until the diary is created a fresh setup code replaces the passkey; after, nothing adds one', async () => {
+  const first = dev.newAuthenticator(0);
+  assert.equal((await addPasskey(first, { setup: await setupCode() })).status, 201);
+
+  // Its first unlock created no diary (say, the browser gave no PRF output):
+  // the owner sets up again from the CMS, even on the same device.
+  const fresh = await setupCode();
+  const { options } = await startEnroll({ setup: fresh });
+  assert.deepEqual(options.excludeCredentials, []);
+  const second = dev.newAuthenticator(0);
+  assert.equal((await addPasskey(second, { setup: fresh })).status, 201);
+  assert.deepEqual(
+    (await diaryCreds.listDiaryCredentials()).map((c) => c.id),
+    [b64u(second.id)]
+  );
+
+  // A code minted, and a registration started, before the diary existed.
+  const early = await setupCode();
+  const late = await setupCode();
+  const lateStart = await startEnroll({ setup: late });
+
+  const { session } = await unlock(second);
+  await createDiary(session, await cidOf(second));
+
+  const mint = await mintSetup({ cookies: { ks_session: await cmsSession() } });
+  assert.equal(mint.status, 409);
+  assert.deepEqual(await mint.json(), { error: 'diary already set up' });
+  const options409 = await enrollOptions({ setup: early });
+  assert.equal(options409.status, 409);
+  assert.deepEqual(await options409.json(), { error: 'diary already set up' });
+  const verify409 = await enrollVerify(
+    {
+      setup: late,
+      response: registration(dev.newAuthenticator(0), lateStart.options.challenge),
+    },
+    lateStart.nonce
+  );
+  assert.equal(verify409.status, 409);
+  assert.deepEqual(await verify409.json(), { error: 'diary already set up' });
+  assert.equal((await diaryCreds.listDiaryCredentials()).length, 1);
+});
+
+test('before the diary exists, a setup passkey evicts the one before it and ends its sessions', async () => {
+  const owner = dev.newAuthenticator(0);
+  assert.equal((await addPasskey(owner, { setup: await setupCode() })).status, 201);
+  const { session: ownerSession } = await unlock(owner);
+
+  // Someone else holding a CMS session sets up their own passkey.
+  const other = dev.newAuthenticator(0);
+  assert.equal((await addPasskey(other, { setup: await setupCode() })).status, 201);
+  assert.deepEqual(
+    (await diaryCreds.listDiaryCredentials()).map((c) => c.id),
+    [b64u(other.id)]
+  );
+  const ended = await listEntries(ownerSession);
+  assert.equal(ended.status, 401);
+  assert.deepEqual(await ended.json(), { error: 'locked' });
+  // So the evicted passkey's session cannot create the diary either.
+  const init = await initRoute.POST(
+    call('/api/diary/init', { body: {}, cookies: { diary_session: ownerSession } })
+  );
+  assert.equal(init.status, 401);
+
+  // However many setups run, there is one passkey, and the next setup works.
+  for (let i = 0; i < DIARY_PASSKEYS_MAX; i++) {
+    const res = await addPasskey(dev.newAuthenticator(0), { setup: await setupCode() });
+    assert.equal(res.status, 201);
+  }
+  assert.equal((await diaryCreds.listDiaryCredentials()).length, 1);
+  assert.equal(fake.hashes.get('diary:cred-cids')?.size, 1);
+});
+
+test('a diary missing only its recovery record still counts as created', async () => {
+  const { key } = await setUp(dev.newAuthenticator(0));
+  await storeEntry(key, 1_000, 'kept');
+  await fake.del('diary:recovery');
+
+  const mint = await mintSetup({ cookies: { ks_session: await cmsSession() } });
+  assert.equal(mint.status, 409);
+  const code = diaryCreds.newSetupCode();
+  await diaryCreds.putSetupCode(code);
+  const options = await enrollOptions({ setup: code });
+  assert.equal(options.status, 409);
+  assert.deepEqual(await options.json(), { error: 'diary already set up' });
+  const device = dev.newAuthenticator(0);
+  const saved = await diaryCreds.saveDiaryCredential(
+    {
+      id: b64u(device.id),
+      publicKey: b64u(device.cose),
+      counter: 0,
+      transports: ['internal'],
+      deviceType: 'multiDevice',
+      backedUp: true,
+      label: 'test',
+      createdAt: Date.now(),
+      prf: true,
+    },
+    { first: true }
+  );
+  assert.equal(saved, 'diary-exists');
+  assert.equal((await diaryCreds.listDiaryCredentials()).length, 1);
 });
 
 test('a wrong, malformed or expired setup code adds nothing', async () => {
@@ -1490,9 +1614,8 @@ test('another passkey needs a recent unlock, and the page links it with that pas
 
 test('no more than the passkey limit can be added', async () => {
   const first = dev.newAuthenticator(0);
-  await enroll(first);
+  const { session } = await setUp(first);
   for (let i = 1; i < DIARY_PASSKEYS_MAX; i++) await enroll(dev.newAuthenticator(0));
-  const { session } = await unlock(first);
   const res = await enrollOptions({}, { cookies: { diary_session: session } });
   assert.equal(res.status, 409);
   assert.deepEqual(await res.json(), { error: 'too many passkeys' });
@@ -1517,6 +1640,7 @@ test('the passkeys list: names and times, linked or not, never a key', async () 
       'label',
       'lastUsedAt',
       'linked',
+      'suspended',
     ]);
   }
   const byId = new Map(passkeys.map((p) => [p.id, p]));
@@ -1527,6 +1651,7 @@ test('the passkeys list: names and times, linked or not, never a key', async () 
   assert.equal(byId.get(b64u(phone.id))?.linked, false);
   assert.equal(byId.get(b64u(phone.id))?.current, false);
   assert.equal(byId.get(b64u(phone.id))?.lastUsedAt, null);
+  assert.equal(byId.get(b64u(phone.id))?.suspended, false);
 });
 
 test('removing a passkey: a recent unlock, never the one in use, never the last linked', async () => {
@@ -1545,7 +1670,7 @@ test('removing a passkey: a recent unlock, never the one in use, never the last 
   assert.deepEqual(await stale.json(), { error: 'unlock again' });
   mock.timers.reset();
 
-  // An unlinked one goes; a session it minted links nothing afterwards.
+  // An unlinked one goes; the sessions it minted end with it.
   const { session: spareSession } = await unlock(spare);
   const { session: fresh } = await unlock(first);
   assert.equal((await removePasskey(b64u(spare.id), fresh)).status, 200);
@@ -1562,7 +1687,8 @@ test('removing a passkey: a recent unlock, never the one in use, never the last 
       cookies: { diary_session: spareSession },
     })
   );
-  assert.equal(orphan.status, 409);
+  assert.equal(orphan.status, 401);
+  assert.deepEqual(await orphan.json(), { error: 'locked' });
   assert.equal(await diaryStore.getKeyWrap(await cidOf(spare)), null);
 
   // The only linked passkey stays, even asked by another passkey's session.
@@ -1618,4 +1744,267 @@ test('setup codes and enrollment are metered per IP', async () => {
   );
   limiter.answer = (prefix) => ({ success: prefix !== 'diary-enroll' });
   assert.equal((await enrollOptions({ setup: b64u(new Uint8Array(32)) })).status, 429);
+});
+
+// --- a removed or suspended passkey's sessions end ------------------------------------
+
+test('removing a passkey ends every session it opened, at once', async () => {
+  const a = dev.newAuthenticator(0);
+  const { session: first, key } = await setUp(a);
+  const entry = await storeEntry(key, 1_000, 'kept');
+  const b = dev.newAuthenticator(0);
+  assert.equal((await addPasskey(b, { session: first })).status, 201);
+  const { session: bSession } = await unlock(b);
+  assert.equal((await listEntries(bSession)).status, 200);
+
+  const { session: aSession } = await unlock(a);
+  assert.equal((await removePasskey(b64u(b.id), aSession)).status, 200);
+  for (const res of [
+    await listEntries(bSession),
+    await enrollOptions({}, { cookies: { diary_session: bSession } }),
+    await deleteEntry(entry, bSession),
+  ]) {
+    assert.equal(res.status, 401);
+    assert.deepEqual(await res.json(), { error: 'locked' });
+  }
+  const kept = (await (await listEntries(aSession)).json()) as { entries: unknown[] };
+  assert.equal(kept.entries.length, 1);
+});
+
+test('a passkey suspended for a counter regression ends its sessions and shows so', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session } = await setUp(device);
+  const { session: later } = await unlock(device, 3);
+  const replay = await unlockOptions();
+  assert.equal(
+    (await unlockVerify(dev.assertion(device, replay.challenge, 2), replay.nonce)).status,
+    403
+  );
+  for (const s of [session, later]) assert.equal((await listEntries(s)).status, 401);
+
+  const spare = dev.newAuthenticator(0);
+  await enroll(spare);
+  const { session: spareSession } = await unlock(spare);
+  const { passkeys } = (await (await listPasskeys(spareSession)).json()) as {
+    passkeys: { id: string; suspended: boolean }[];
+  };
+  assert.deepEqual(Object.fromEntries(passkeys.map((p) => [p.id, p.suspended])), {
+    [b64u(device.id)]: true,
+    [b64u(spare.id)]: false,
+  });
+});
+
+// --- the data-key proof: a session cookie alone manages nothing --------------------------
+
+test('init stores the hash of the data-key proof, and is refused without one', async () => {
+  const device = dev.newAuthenticator(0);
+  await enroll(device);
+  const { session } = await unlock(device);
+  const raw = newDataKeyBytes();
+  const wrap = await wrapForPasskey(
+    await kekFromPrf(new Uint8Array(32)),
+    raw,
+    await cidOf(device)
+  );
+  const recovery = await wrapForRecovery(
+    (await generateRecoveryKeyPair()).publicJwk,
+    raw
+  );
+  const bare = await initRoute.POST(
+    call('/api/diary/init', {
+      body: { wrap, recovery },
+      cookies: { diary_session: session },
+    })
+  );
+  assert.equal(bare.status, 400);
+  assert.equal(await diaryStore.getRecovery(), null);
+
+  const { proof } = await createDiary(session, await cidOf(device));
+  assert.equal(await fake.get('diary:manage'), await manageProofHash(proof));
+});
+
+test('every route that manages the diary needs the data-key proof', async () => {
+  const owner = dev.newAuthenticator(0);
+  const { session, raw, key, proof } = await setUp(owner);
+  const entry = await storeEntry(key, 1_000, 'kept');
+  const agent = await agentBody(raw);
+  assert.equal((await connect(agent.body, session)).status, 201);
+  const spare = dev.newAuthenticator(0);
+  await enroll(spare);
+  const newcomer = dev.newAuthenticator(0);
+  const cookies = { diary_session: session };
+
+  const routes = (c: Call) =>
+    [
+      [
+        'POST keys',
+        () =>
+          keysRoute.POST(
+            call('/api/diary/keys', {
+              body: { wrap: { ...agent.body.wrap } },
+              cookies,
+              ...c,
+            })
+          ),
+      ],
+      ['POST enroll options', () => enrollOptions({}, { cookies, ...c })],
+      [
+        'POST enroll verify',
+        // A challenge of its own each time: verify spends it before anything else.
+        async () => {
+          const enrolling = await startEnroll({}, { cookies });
+          return enrollVerify(
+            { response: registration(newcomer, enrolling.options.challenge) },
+            enrolling.nonce,
+            { cookies: { ...cookies, diary_chal: enrolling.nonce }, ...c }
+          );
+        },
+      ],
+      ['DELETE passkey', () => removePasskey(b64u(spare.id), session, c)],
+      ['POST agents', async () => connect((await agentBody(raw)).body, session, c)],
+      ['DELETE entry', () => deleteEntry(entry, session, c)],
+      ['DELETE agent', () => turnOff(agent.body.id, session, c)],
+    ] as const;
+
+  const wrong = await manageProof(newDataKeyBytes());
+  for (const [name, run] of routes({ proof: null })) {
+    const res = await run();
+    assert.equal(res.status, 401, name);
+    assert.deepEqual(await res.json(), { error: 'proof required' }, name);
+  }
+  // The first character carries six bits of the proof; the last carries padding.
+  const flipped = `${proof[0] === 'A' ? 'B' : 'A'}${proof.slice(1)}`;
+  for (const bad of [wrong, 'short', flipped]) {
+    for (const [name, run] of routes({ proof: bad })) {
+      const res = await run();
+      assert.equal(res.status, 403, `${name} with ${bad}`);
+      assert.deepEqual(await res.json(), { error: 'bad proof' }, name);
+    }
+  }
+
+  // Nothing changed.
+  assert.equal((await diaryCreds.listDiaryCredentials()).length, 2);
+  assert.equal((await diaryStore.listAgents()).length, 1);
+  assert.equal((await diaryStore.listTimeline({ limit: 10 })).entries.length, 1);
+  assert.equal(await diaryStore.getKeyWrap(await cidOf(spare)), null);
+
+  // The proof itself opens each of them.
+  assert.equal((await removePasskey(b64u(spare.id), session)).status, 200);
+  assert.equal((await deleteEntry(entry, session)).status, 200);
+  assert.equal((await turnOff(agent.body.id, session)).status, 200);
+});
+
+test('a stolen session cookie cannot add a passkey, so it cannot get to removing the owner’s', async () => {
+  const owner = dev.newAuthenticator(0);
+  const { session: stolen } = await setUp(owner);
+  const thief = dev.newAuthenticator(0);
+  const cookies = { diary_session: stolen };
+  const first = await enrollOptions({}, { cookies, proof: null });
+  assert.equal(first.status, 401);
+  assert.deepEqual(await first.json(), { error: 'proof required' });
+  const guessed = await enrollOptions(
+    {},
+    { cookies, proof: await manageProof(newDataKeyBytes()) }
+  );
+  assert.equal(guessed.status, 403);
+  assert.equal((await diaryCreds.listDiaryCredentials()).length, 1);
+  assert.equal(await diaryCreds.getDiaryCredential(b64u(thief.id)), null);
+});
+
+test('the first passkey, by setup code, needs no proof: there is no diary yet', async () => {
+  const code = await setupCode();
+  const device = dev.newAuthenticator(0);
+  assert.equal((await addPasskey(device, { setup: code })).status, 201);
+});
+
+// --- the last-linked rule ---------------------------------------------------------------
+
+test('the last-linked rule counts only wraps of passkeys that can still open the diary', async () => {
+  const owner = dev.newAuthenticator(0);
+  const { raw } = await setUp(owner);
+  // A wrap under a hash no diary passkey has does not count.
+  await fake.hset('diary:keys', {
+    ['S'.repeat(43)]: { v: 1, iv: 'A'.repeat(16), ct: 'B'.repeat(64), at: 1 },
+  });
+  const spare = dev.newAuthenticator(0);
+  await enroll(spare);
+  const { session: spareSession } = await unlock(spare);
+  const stray = await removePasskey(b64u(owner.id), spareSession);
+  assert.equal(stray.status, 409);
+  assert.deepEqual(await stray.json(), { error: 'last linked' });
+
+  // Nor does the wrap of a passkey that is suspended.
+  const spareWrap = await wrapForPasskey(
+    await kekFromPrf(new Uint8Array(32)),
+    raw,
+    await cidOf(spare)
+  );
+  const linked = await keysRoute.POST(
+    call('/api/diary/keys', {
+      body: { wrap: spareWrap },
+      cookies: { diary_session: spareSession },
+    })
+  );
+  assert.equal(linked.status, 201);
+  await unlock(spare, 3);
+  const replay = await unlockOptions();
+  assert.equal(
+    (await unlockVerify(dev.assertion(spare, replay.challenge, 1), replay.nonce)).status,
+    403
+  );
+  const other = dev.newAuthenticator(0);
+  await enroll(other);
+  const { session: otherSession } = await unlock(other);
+  const suspended = await removePasskey(b64u(owner.id), otherSession);
+  assert.equal(suspended.status, 409);
+  assert.deepEqual(await suspended.json(), { error: 'last linked' });
+  assert.ok(await diaryCreds.getDiaryCredential(b64u(owner.id)));
+});
+
+test('a malformed passkey record is left out of the list, not an outage', async () => {
+  const { session } = await setUp(dev.newAuthenticator(0));
+  fake.hsetRaw('diary:creds', b64u(new Uint8Array(16)), 'not json');
+  const res = await listPasskeys(session);
+  assert.equal(res.status, 200);
+  const { passkeys } = (await res.json()) as { passkeys: unknown[] };
+  assert.equal(passkeys.length, 1);
+});
+
+// --- metering and the first-passkey flag -------------------------------------------------
+
+test('verifying a registration or an unlock is metered before the challenge is spent', async () => {
+  const code = await setupCode();
+  const device = dev.newAuthenticator(0);
+  const enrolling = await startEnroll({ setup: code });
+  const body = {
+    setup: code,
+    response: registration(device, enrolling.options.challenge),
+  };
+  limiter.answer = (prefix) => ({ success: prefix !== 'diary-enroll-verify' });
+  assert.equal((await enrollVerify(body, enrolling.nonce)).status, 429);
+  resetLimiter();
+  assert.equal((await enrollVerify(body, enrolling.nonce)).status, 201);
+
+  const { nonce, challenge } = await unlockOptions();
+  const assertion = dev.assertion(device, challenge, 0);
+  limiter.answer = (prefix) => ({ success: prefix !== 'diary-unlock-verify' });
+  assert.equal((await unlockVerify(assertion, nonce)).status, 429);
+  resetLimiter();
+  assert.equal((await unlockVerify(assertion, nonce)).status, 200);
+});
+
+test('only a setup code asks the store for the first passkey', async () => {
+  const firsts: string[] = [];
+  const real = FakeDiaryRedis.prototype.eval;
+  mock.method(fake, 'eval', (script: string, keys: string[], args: string[]) => {
+    if (script === diaryCreds.SAVE_CREDENTIAL_LUA) firsts.push(args[3]);
+    return real.call(fake, script, keys, args);
+  });
+  const device = dev.newAuthenticator(0);
+  assert.equal((await addPasskey(device, { setup: await setupCode() })).status, 201);
+  const { session } = await unlock(device);
+  await createDiary(session, await cidOf(device));
+  const second = dev.newAuthenticator(0);
+  assert.equal((await addPasskey(second, { session })).status, 201);
+  assert.deepEqual(firsts, ['1', '0']);
 });

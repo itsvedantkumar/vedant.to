@@ -7,7 +7,12 @@
 // left unlinked by a failure shows as "not linked", with `link` and `remove`.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { kekFromPrf, unwrapForPasskey, wrapForPasskey } from '@/lib/diary/crypto.mjs';
+import {
+  DIARY_PROOF_HEADER,
+  kekFromPrf,
+  unwrapForPasskey,
+  wrapForPasskey,
+} from '@/lib/diary/crypto.mjs';
 import {
   EnrollError,
   UnlockError,
@@ -32,6 +37,8 @@ type Passkey = {
   lastUsedAt: number | null;
   linked: boolean;
   current: boolean;
+  /** A counter regression suspended it: it opens nothing until removed. */
+  suspended: boolean;
 };
 type PasskeysBody = { passkeys: Passkey[] };
 
@@ -99,7 +106,7 @@ async function linkPasskey(
     const wrap = await wrapForPasskey(kek, raw, unlocked.credential);
     const res = await fetch('/api/diary/keys', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', [DIARY_PROOF_HEADER]: holder.proof },
       body: JSON.stringify({ wrap }),
     });
     if (res.ok) return 'linked';
@@ -140,14 +147,14 @@ export function PasskeysSection({
   /** Makes the passkey; adding needs a fresh unlock: one unlock, one retry. */
   async function enroll(): Promise<string> {
     try {
-      return await passkeyEnroll();
+      return await passkeyEnroll({ proof: holder.proof });
     } catch (err) {
       if (!(err instanceof EnrollError) || err.reason !== 'unlock-again') throw err;
     }
     setAdding({ kind: 'working', step: 'unlocking' });
     await freshUnlock();
     setAdding({ kind: 'working', step: 'creating' });
-    return passkeyEnroll();
+    return passkeyEnroll({ proof: holder.proof });
   }
 
   async function add() {
@@ -261,7 +268,10 @@ function PasskeyRow({
   }, [state.kind]);
 
   const remove = () =>
-    fetch(`/api/diary/passkeys/${encodeURIComponent(passkey.id)}`, { method: 'DELETE' });
+    fetch(`/api/diary/passkeys/${encodeURIComponent(passkey.id)}`, {
+      method: 'DELETE',
+      headers: { [DIARY_PROOF_HEADER]: holder.proof },
+    });
 
   async function confirmRemove() {
     setState({ kind: 'working', action: 'remove' });
@@ -324,12 +334,19 @@ function PasskeyRow({
         {passkey.current && (
           <span className="text-sm text-gray-500 dark:text-zinc-400"> · in use now</span>
         )}
-        {!passkey.linked && (
-          <span className="text-sm text-gray-500 dark:text-zinc-400"> · not linked</span>
+        {passkey.suspended ? (
+          <span className="text-sm text-gray-500 dark:text-zinc-400"> · suspended</span>
+        ) : (
+          !passkey.linked && (
+            <span className="text-sm text-gray-500 dark:text-zinc-400">
+              {' '}
+              · not linked
+            </span>
+          )
         )}
       </p>
       <span className="flex items-baseline gap-x-4">
-        {!passkey.linked && !removing && (
+        {!passkey.linked && !passkey.suspended && !removing && (
           <button
             type="button"
             className={INLINE_ACTION}
@@ -357,6 +374,8 @@ function PasskeyRow({
         {passkey.lastUsedAt === null
           ? 'not used yet'
           : `last used ${when(passkey.lastUsedAt, tz, now)}`}
+        {passkey.suspended &&
+          '. its signature count went backwards, which can mean a copied key, so it opens nothing. remove it.'}
       </p>
       {removing && (
         <div
@@ -367,7 +386,10 @@ function PasskeyRow({
             if (e.key === 'Escape' && !busy) setState({ kind: 'idle' });
           }}
         >
-          <span>remove it? it stops opening the diary at once.</span>
+          <span>
+            remove it? it stops opening the diary at once. a device still open with it
+            locks the next time it&apos;s opened or talks to the diary.
+          </span>
           <span className="flex items-baseline gap-x-4">
             <button
               ref={confirmButton}

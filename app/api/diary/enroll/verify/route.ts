@@ -15,6 +15,7 @@ import {
   requireDiaryHost,
 } from '@/lib/diary/guard';
 import { DIARY_CHALLENGE_COOKIE, clearDiaryChallengeCookie } from '@/lib/diary/session';
+import { limitByIP, makeRatelimit } from '@/lib/ratelimit';
 import { diaryEnrollVerifyBodySchema, parseJson } from '@/lib/validation';
 import { getDiaryRelyingParty } from '@/lib/webauthn/config';
 import { burnChallenge } from '@/lib/webauthn/store';
@@ -23,6 +24,9 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const FAILED = 'registration failed';
+
+// Capped per IP before the challenge is spent, as in unlock/verify.
+const ratelimit = makeRatelimit('diary-enroll-verify', 30, '10 m');
 
 /**
  * Finishes adding a diary passkey. Authorised again here, not only at
@@ -59,6 +63,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   const { setup, response } = parsed.data;
 
   try {
+    if (!(await limitByIP(ratelimit, req))) {
+      return done(diaryError(429, 'too many attempts'));
+    }
     const challenge = await burnChallenge(nonce);
     if (!challenge || challenge.kind !== 'diary-reg')
       return done(diaryError(400, FAILED));
@@ -110,8 +117,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     const error =
       saved === 'exists'
         ? 'already added'
-        : saved === 'not-first'
-          ? 'diary already has a passkey'
+        : saved === 'diary-exists'
+          ? 'diary already set up'
           : 'too many passkeys';
     return answer({ error }, 409);
   } catch (err) {

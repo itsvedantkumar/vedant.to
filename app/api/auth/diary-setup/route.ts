@@ -7,14 +7,10 @@ import {
   sessionSecret,
 } from '@/lib/auth/guard';
 import { DIARY_URL } from '@/lib/constants';
-import {
-  SETUP_TTL_SEC,
-  hasDiaryCredentials,
-  newSetupCode,
-  putSetupCode,
-} from '@/lib/diary/credentials';
+import { SETUP_TTL_SEC, newSetupCode, putSetupCode } from '@/lib/diary/credentials';
 import { DIARY_DEV_HOST } from '@/lib/diary/headers.mjs';
 import { diaryOrigin } from '@/lib/diary/host';
+import { diaryCreated } from '@/lib/diary/store';
 import { runtimeEnv } from '@/lib/env';
 import { limitByIP, makeRatelimit } from '@/lib/ratelimit';
 
@@ -37,9 +33,11 @@ function diaryUrlFor(req: NextRequest): string {
  * Mints the one-time code that lets the diary take its first passkey
  * (docs/diary.md, "Passkeys"). Site host only, CMS session cookie only: the
  * enroll token, which exists to recover the CMS, never sets up the diary.
- * Refused once the diary has a passkey. Only the code's SHA-256 is stored, for
- * SETUP_TTL_SEC; the code travels in the URL fragment, which no server or log
- * sees.
+ * Refused once the diary exists (its first unlock created it); until then a
+ * fresh code may set up again (its passkey replaces the one before), so a
+ * first passkey that could not create the diary is never a dead end. Only
+ * the code's SHA-256 is stored, for SETUP_TTL_SEC; the code travels in the
+ * URL fragment, which no server or log sees.
  */
 export async function POST(req: NextRequest): Promise<NextResponse> {
   if (diaryOrigin(req)) return jsonError(404, 'not found');
@@ -54,8 +52,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     if (!(await limitByIP(ratelimit, req))) return jsonError(429, 'too many attempts');
     const auth = await requireAdmin(req);
     if (!auth.ok) return jsonError(auth.status, auth.error);
-    if (await hasDiaryCredentials()) {
-      return jsonError(409, 'diary already has a passkey');
+    if (await diaryCreated()) {
+      return jsonError(409, 'diary already set up');
     }
     const code = newSetupCode();
     await putSetupCode(code);

@@ -1,9 +1,9 @@
 /**
- * Verifies a passkey assertion against a stored credential: the signature,
- * user verification, the clone-detection counter and the credential's
- * metadata. Shared by the CMS login and the diary unlock, which differ only in
- * the relying party (expected origin) they pass and what they mint after.
- * Node runtime only. Redis errors propagate to the caller.
+ * Verifies a passkey assertion against a stored CMS credential: the
+ * signature, user verification, the clone-detection counter and the
+ * credential's metadata. Used by the CMS login only; the diary has its own
+ * passkeys and its own copy of these checks (lib/diary/credentials.ts
+ * verifyDiaryAssertion). Node runtime only. Redis errors propagate to the caller.
  */
 
 import { verifyAuthenticationResponse } from '@simplewebauthn/server';
