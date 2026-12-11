@@ -1,17 +1,27 @@
 // PostHog browser client; Next runs this once before hydration, production deploys only.
 // Collects: pageviews, page leaves, clicks and submits, exceptions, web vitals, session
 // replay with inputs masked. Excluded: /keystatic, /auth, /api, /whisper
-// (lib/analytics.ts), surveys, network timing, Do Not Track visitors.
+// (lib/analytics.ts), surveys, network timing, Do Not Track visitors. Never
+// starts on the diary host (shouldInitAnalytics).
 // Sent via /ingest (next.config.mjs rewrites): CSP stays same-origin, no third-party host.
 import posthog from 'posthog-js';
-import { isTrackedPath, pathnameOf, syncSessionRecording } from '@/lib/analytics';
+import {
+  isTrackedPath,
+  pathnameOf,
+  shouldInitAnalytics,
+  syncSessionRecording,
+} from '@/lib/analytics';
 
 const key = process.env.NEXT_PUBLIC_POSTHOG_KEY;
 // Vercel builds previews with NODE_ENV=production too; NEXT_PUBLIC_VERCEL_ENV
 // is the discriminator there. Off Vercel, NODE_ENV is all there is, so a
 // local `next build && next start` still exercises the client.
 const deployEnv = process.env.NEXT_PUBLIC_VERCEL_ENV ?? process.env.NODE_ENV;
-const enabled = Boolean(key) && deployEnv === 'production';
+const enabled = shouldInitAnalytics({
+  key,
+  deployEnv,
+  hostname: window.location.hostname,
+});
 
 if (key && enabled) {
   posthog.init(key, {

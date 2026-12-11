@@ -34,7 +34,8 @@
     "legacy:deploy": "node scripts/legacy-deploy.mjs",
     "legacy:verify": "node scripts/legacy-verify.mjs",
     "links": "lychee --accept 200,206,403,429 --timeout 45 --max-retries 3 'content/**/*.mdoc' README.md",
-    "e2e": "node scripts/e2e.mjs"
+    "e2e": "node scripts/e2e.mjs",
+    "e2e:diary": "node --experimental-strip-types --import ./tests/setup.mjs --test --test-timeout=180000 tests/e2e/diary.test.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1124.0",

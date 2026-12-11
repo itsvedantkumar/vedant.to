@@ -18,6 +18,8 @@ older training data: read `node_modules/next/dist/docs/` before using a Next API
   it, then `gitleaks` and `osv-scanner` when installed.
 - `npm run e2e`: browser test of the built site (`tests/e2e/site.test.ts`); needs
   `npm run build` first and Google Chrome installed locally.
+- `npm run e2e:diary`: browser test of the diary (`tests/e2e/diary.test.ts`), after
+  `npm run build`; needs `redis-server` and Chrome. Diary changes need it green before merge.
 - Vercel runs `npm run verify && npm run images:sync && npm run build && npm run e2e`; a
   red step blocks the deploy. On a pull request that build is the `Vercel` status check,
   the only CI (GitHub Actions is locked by billing). Production builds skip `e2e`.
@@ -41,6 +43,7 @@ older training data: read `node_modules/next/dist/docs/` before using a Next API
 
 - `README.md`: setup, gates, publishing, recovery.
 - `docs/auth.md`: `/keystatic` passkey gate and recovery runbook.
+- `docs/diary.md`: the diary: encryption, agent link (MCP), backups, recovery runbook.
 - `docs/ops.md`: Workers, backups, health checks, secrets, redacted lines, legacy archive.
 - `docs/security.md`: scanners and allowlists.
 - `.env.example`: every environment variable.

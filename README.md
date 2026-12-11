@@ -224,6 +224,7 @@ closed until you set their variables; delete them if you don't want them. `legac
 ## Docs
 
 - [docs/auth.md](docs/auth.md): the `/keystatic` gate and recovery.
+- [docs/diary.md](docs/diary.md): the private, agent-written diary, its keys and recovery.
 - [docs/ops.md](docs/ops.md): Workers, backups, health checks, redacted lines, legacy archive.
 - [docs/security.md](docs/security.md): scanners and repository security settings.
 - [.env.example](.env.example): every environment variable.

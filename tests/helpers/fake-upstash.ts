@@ -1,0 +1,330 @@
+// An in-memory stand-in for the Upstash client, for route tests that run in
+// the default suite (and on the Vercel build, where redis-server does not
+// exist). Values JSON round-trip the way Upstash's do, GETDEL is atomic, and
+// the Lua scripts the routes reach are emulated by their documented contracts:
+//
+//   ks:wa:ctr:*     the WebAuthn signature-counter CAS, by the store's own
+//                   counterAdvances()
+//   ks:wa:creds     the credential removal
+//   diary:*         INIT_LUA, LINK_LUA, ADD_ENTRY_LUA, DELETE_ENTRY_LUA and
+//                   ADD_AGENT_LUA, matched by their text in lib/diary/store
+//
+// tests/integration/*.test.ts lock each emulated contract against the real
+// script on redis-server.
+
+type Json = unknown;
+
+/** Upstash parses a reply that is JSON and returns anything else as a string. */
+function deserialize(raw: string): Json {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
+
+type Bound = number | string;
+
+/** A ZRANGE BYSCORE bound: a number, `+inf`/`-inf`, or `(x` for exclusive. */
+function bound(b: Bound): { value: number; open: boolean } {
+  if (typeof b === 'number') return { value: b, open: false };
+  if (b === '+inf') return { value: Infinity, open: false };
+  if (b === '-inf') return { value: -Infinity, open: false };
+  const open = b.startsWith('(');
+  return { value: Number(open ? b.slice(1) : b), open };
+}
+
+export class FakeRedis {
+  strings = new Map<string, string>();
+  sets = new Map<string, Set<string>>();
+  hashes = new Map<string, Map<string, string>>();
+  zsets = new Map<string, Map<string, number>>();
+  /** Bound after the WebAuthn store loads: the counter script's rule, from the store itself. */
+  counterAdvances: ((current: number, next: number) => boolean) | null = null;
+  /** Every command name, in order; tests assert on what a refused request did NOT do. */
+  calls: string[] = [];
+
+  reset(): void {
+    this.strings.clear();
+    this.sets.clear();
+    this.hashes.clear();
+    this.zsets.clear();
+    this.calls.length = 0;
+  }
+
+  async get(key: string): Promise<Json> {
+    this.calls.push('get');
+    const raw = this.strings.get(key);
+    return raw === undefined ? null : deserialize(raw);
+  }
+
+  async set(key: string, value: Json, _opts?: { ex?: number }): Promise<'OK'> {
+    this.calls.push('set');
+    this.strings.set(key, JSON.stringify(value));
+    return 'OK';
+  }
+
+  async getdel(key: string): Promise<Json> {
+    const value = await this.get(key);
+    this.strings.delete(key);
+    return value;
+  }
+
+  async del(...keys: string[]): Promise<number> {
+    this.calls.push('del');
+    let n = 0;
+    for (const k of keys) {
+      if (
+        this.strings.delete(k) ||
+        this.sets.delete(k) ||
+        this.hashes.delete(k) ||
+        this.zsets.delete(k)
+      )
+        n++;
+    }
+    return n;
+  }
+
+  async exists(...keys: string[]): Promise<number> {
+    this.calls.push('exists');
+    return keys.filter(
+      (k) =>
+        this.strings.has(k) || this.sets.has(k) || this.hashes.has(k) || this.zsets.has(k)
+    ).length;
+  }
+
+  async sadd(key: string, ...members: string[]): Promise<number> {
+    this.calls.push('sadd');
+    const set = this.sets.get(key) ?? new Set<string>();
+    this.sets.set(key, set);
+    const before = set.size;
+    for (const m of members) set.add(m);
+    return set.size - before;
+  }
+
+  async scard(key: string): Promise<number> {
+    this.calls.push('scard');
+    return this.sets.get(key)?.size ?? 0;
+  }
+
+  async smembers(key: string): Promise<string[]> {
+    this.calls.push('smembers');
+    return [...(this.sets.get(key) ?? [])];
+  }
+
+  private hash(key: string): Map<string, string> {
+    const hash = this.hashes.get(key) ?? new Map<string, string>();
+    this.hashes.set(key, hash);
+    return hash;
+  }
+
+  async hget(key: string, field: string): Promise<Json> {
+    this.calls.push('hget');
+    const raw = this.hashes.get(key)?.get(field);
+    return raw === undefined ? null : deserialize(raw);
+  }
+
+  /** Upstash answers null when no field exists, else every field, missing ones null. */
+  async hmget(key: string, ...fields: string[]): Promise<Record<string, Json> | null> {
+    this.calls.push('hmget');
+    const hash = this.hashes.get(key);
+    const out: Record<string, Json> = {};
+    let found = false;
+    for (const f of fields) {
+      const raw = hash?.get(f);
+      found ||= raw !== undefined;
+      out[f] = raw === undefined ? null : deserialize(raw);
+    }
+    return found ? out : null;
+  }
+
+  async hgetall(key: string): Promise<Record<string, Json> | null> {
+    this.calls.push('hgetall');
+    const hash = this.hashes.get(key);
+    if (!hash || hash.size === 0) return null;
+    return Object.fromEntries([...hash].map(([f, raw]) => [f, deserialize(raw)]));
+  }
+
+  async hset(key: string, values: Record<string, Json>): Promise<number> {
+    this.calls.push('hset');
+    const hash = this.hash(key);
+    let added = 0;
+    for (const [f, v] of Object.entries(values)) {
+      if (!hash.has(f)) added++;
+      hash.set(f, typeof v === 'string' ? v : JSON.stringify(v));
+    }
+    return added;
+  }
+
+  async hdel(key: string, ...fields: string[]): Promise<number> {
+    this.calls.push('hdel');
+    const hash = this.hashes.get(key);
+    if (!hash) return 0;
+    const n = fields.filter((f) => hash.delete(f)).length;
+    if (hash.size === 0) this.hashes.delete(key);
+    return n;
+  }
+
+  /** Raw string writes, as a Lua script's HSET makes them. */
+  hsetRaw(key: string, field: string, raw: string): void {
+    this.hash(key).set(field, raw);
+  }
+
+  /**
+   * ZRANGE BYSCORE only: with `rev`, `start` is the max and `stop` the min.
+   * `withScores` answers `[member, score, member, score, …]`, as Upstash does.
+   */
+  async zrange(
+    key: string,
+    start: Bound,
+    stop: Bound,
+    opts: {
+      byScore: true;
+      rev?: boolean;
+      offset?: number;
+      count?: number;
+      withScores?: boolean;
+    }
+  ): Promise<(string | number)[]> {
+    this.calls.push('zrange');
+    const lo = bound(opts.rev ? stop : start);
+    const hi = bound(opts.rev ? start : stop);
+    const inRange = (s: number) =>
+      (lo.open ? s > lo.value : s >= lo.value) &&
+      (hi.open ? s < hi.value : s <= hi.value);
+    const pairs = [...(this.zsets.get(key) ?? [])]
+      .filter(([, s]) => inRange(s))
+      .sort(([am, as], [bm, bs]) => as - bs || (am < bm ? -1 : am > bm ? 1 : 0));
+    if (opts.rev) pairs.reverse();
+    const offset = opts.offset ?? 0;
+    const page = pairs.slice(
+      offset,
+      opts.count === undefined ? undefined : offset + opts.count
+    );
+    return opts.withScores ? page.flat() : page.map(([m]) => m);
+  }
+
+  /** Queued commands applied back to back on exec(), as MULTI/EXEC does. */
+  multi() {
+    const queued: (() => Promise<unknown>)[] = [];
+    const tx = {
+      set: (key: string, value: Json) => (queued.push(() => this.set(key, value)), tx),
+      del: (...keys: string[]) => (queued.push(() => this.del(...keys)), tx),
+      sadd: (key: string, ...members: string[]) => (
+        queued.push(() => this.sadd(key, ...members)),
+        tx
+      ),
+      exec: async () => {
+        const out: unknown[] = [];
+        for (const run of queued) out.push(await run());
+        return out;
+      },
+    };
+    return tx;
+  }
+
+  async incr(key: string): Promise<number> {
+    this.calls.push('incr');
+    const next = Number(this.strings.get(key) ?? 0) + 1;
+    this.strings.set(key, String(next));
+    return next;
+  }
+
+  async eval(script: string, keys: string[], args: string[]): Promise<unknown> {
+    this.calls.push('eval');
+    const [key] = keys;
+    if (key === 'ks:wa:creds') {
+      // REMOVE_CREDENTIAL_LUA: -1 not in the set, 0 refused as the last one,
+      // 1 removed with its keys and the session epoch (the last key) bumped.
+      const [, ...owned] = keys;
+      const set = this.sets.get(key);
+      if (!set?.has(args[0])) return -1;
+      if (args[1] !== '1' && set.size <= 1) return 0;
+      set.delete(args[0]);
+      const epoch = owned.length > 3 ? owned.pop() : undefined;
+      await this.del(...owned);
+      if (epoch) await this.incr(epoch);
+      return 1;
+    }
+    if (key.startsWith('ks:wa:ctr:') && this.counterAdvances) {
+      // BUMP_COUNTER_LUA: 1 advanced and stored, 0 regressed, -1 non-numeric.
+      const current = Number(this.strings.get(key) ?? args[1]);
+      const next = Number(args[0]);
+      if (!Number.isFinite(current) || !Number.isFinite(next)) return -1;
+      if (!this.counterAdvances(current, next)) return 0;
+      this.strings.set(key, String(next));
+      return 1;
+    }
+    return this.diaryScript(script, keys, args);
+  }
+
+  private async diaryScript(script: string, keys: string[], args: string[]) {
+    // Dynamic: test files import this fake before they stub @/lib/redis, and a
+    // static import would load the store (and the real client) ahead of the
+    // stub. By the first eval the stub is in place and the store is loaded.
+    const diary = await import('@/lib/diary/store');
+    const diaryExists = () => this.strings.has(keys[0]);
+    switch (script) {
+      case diary.INIT_LUA: {
+        if (diaryExists() || this.hashes.has(keys[1]) || this.zsets.has(keys[2])) {
+          return 0;
+        }
+        this.strings.set(keys[0], args[2]);
+        const wraps = this.hash(keys[1]);
+        if (!wraps.has(args[0])) wraps.set(args[0], args[1]);
+        return 1;
+      }
+      case diary.LINK_LUA: {
+        if (!diaryExists()) return -1;
+        const wraps = this.hash(keys[1]);
+        if (wraps.has(args[0])) return 0;
+        wraps.set(args[0], args[1]);
+        return 1;
+      }
+      case diary.ADD_ENTRY_LUA: {
+        const [id, open, a, max, bytesMax, nudge] = args;
+        if (!diaryExists()) return -1;
+        const timeline = this.zsets.get(keys[2]) ?? new Map<string, number>();
+        if (timeline.size >= Number(max)) return -2;
+        const bytes = Number(this.strings.get(keys[3]) ?? 0);
+        if (bytes + Buffer.byteLength(open) > Number(bytesMax)) return -2;
+        const entries = this.hash(keys[1]);
+        if (entries.has(id)) return 0;
+        const taken = new Set(timeline.values());
+        let at = Number(a);
+        while (taken.has(at)) at++;
+        if (at > Number(a) + Number(nudge)) return -3;
+        const value = `${open},"a":${at}}`;
+        entries.set(id, value);
+        timeline.set(id, at);
+        this.zsets.set(keys[2], timeline);
+        this.strings.set(keys[3], String(bytes + Buffer.byteLength(value)));
+        return 1;
+      }
+      case diary.DELETE_ENTRY_LUA: {
+        const timeline = this.zsets.get(keys[1]);
+        timeline?.delete(args[0]);
+        if (timeline?.size === 0) this.zsets.delete(keys[1]);
+        const entries = this.hashes.get(keys[0]);
+        const value = entries?.get(args[0]);
+        if (value === undefined) return 0;
+        entries?.delete(args[0]);
+        if (entries?.size === 0) this.hashes.delete(keys[0]);
+        const bytes = Number(this.strings.get(keys[2]) ?? 0);
+        this.strings.set(keys[2], String(bytes - Buffer.byteLength(String(value))));
+        return 1;
+      }
+      case diary.ADD_AGENT_LUA: {
+        const [id, record, max] = args;
+        if (!diaryExists()) return -1;
+        const agents = this.hash(keys[1]);
+        if (agents.size >= Number(max)) return -2;
+        if (agents.has(id)) return 0;
+        agents.set(id, record);
+        return 1;
+      }
+      default:
+        throw new Error(`fake redis: no script emulation for ${keys.join(' ')}`);
+    }
+  }
+}

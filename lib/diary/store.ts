@@ -1,0 +1,409 @@
+/**
+ * Redis persistence for the diary. Owns every `diary:*` key string — nothing
+ * else in the codebase should build one. Node runtime only.
+ *
+ * Every value is ciphertext or metadata about ciphertext (docs/diary.md):
+ *
+ *   diary:recovery    string  the data key wrapped to the recovery public key
+ *   diary:keys        hash    credential hash → the data key wrapped for that passkey
+ *   diary:entries     hash    entry id → { v: 1, iv, ct, a: instant ms }
+ *   diary:timeline    zset    entry id, scored by its instant
+ *   diary:bytes       string  ciphertext bytes the entries hold, for the size cap
+ *   diary:agents      hash    agent id → { v, hash, wrap, label, tz, at }
+ *   diary:agent-used  hash    agent id → last use ms
+ *
+ * The server stores when each entry is dated and how long it is, never its
+ * text. An agent's request carries the secret that unwraps the data key, so
+ * the server reads and seals for that request alone (lib/diary/agent.ts).
+ */
+
+import { z } from 'zod';
+import { redis } from '@/lib/redis';
+import {
+  DIARY_AGENTS_MAX,
+  diaryAgentRecordSchema,
+  diaryKeyWrapSchema,
+  diaryRecoverySchema,
+  diaryStoredEntrySchema,
+} from '@/lib/validation';
+import type { KeyWrap, RecoveryRecord, Sealed } from '@/lib/diary/crypto.mjs';
+
+const RECOVERY = 'diary:recovery';
+const KEYS = 'diary:keys';
+const ENTRIES = 'diary:entries';
+const TIMELINE = 'diary:timeline';
+const BYTES = 'diary:bytes';
+const AGENTS = 'diary:agents';
+const AGENT_USED = 'diary:agent-used';
+
+/** Entries the diary holds at most: a bound on what a leaked link can pile up. */
+export const DIARY_ENTRIES_MAX = 100_000;
+/**
+ * Ciphertext bytes the entries may hold together. The same Redis holds the
+ * CMS login and every rate limit, so a leaked link must not be able to fill
+ * it; years of daily writing take a few megabytes.
+ */
+export const DIARY_BYTES_MAX = 64 * 1024 * 1024;
+
+export type StoredEntry = z.output<typeof diaryStoredEntrySchema>;
+/** A stored entry as served; one whose stored value is malformed is left out. */
+export type ListedEntry = { id: string } & StoredEntry;
+export type AgentRecord = z.output<typeof diaryAgentRecordSchema>;
+export type ListedAgent = { id: string; used: number | null } & AgentRecord;
+
+/** A stored value failed its schema: never served, never overwritten blind. */
+export class DiaryDataError extends Error {
+  constructor(what: string) {
+    super(`diary data malformed: ${what}`);
+    this.name = 'DiaryDataError';
+  }
+}
+
+function db() {
+  if (!redis) {
+    throw new Error('Upstash Redis is not configured — the diary is unavailable');
+  }
+  return redis;
+}
+
+/**
+ * Upstash parses stored JSON for us on read; a value that was stored as a
+ * string comes back as one. Either way the schema decides.
+ */
+function parse<S extends z.ZodType>(
+  schema: S,
+  value: unknown,
+  what: string
+): z.output<S> {
+  const raw = typeof value === 'string' ? safeJson(value) : value;
+  const result = schema.safeParse(raw);
+  if (!result.success) throw new DiaryDataError(what);
+  return result.data;
+}
+
+function safeJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Creates the diary: the recovery record and the first passkey's wrap, in one
+ * script, only if no diary exists. The first unlock wins; a later init can
+ * never replace the data key everything is encrypted under, even if the
+ * recovery record alone went missing while wraps or entries remain.
+ */
+export const INIT_LUA = `
+if redis.call('EXISTS', KEYS[1], KEYS[2], KEYS[3]) > 0 then return 0 end
+redis.call('SET', KEYS[1], ARGV[3])
+redis.call('HSETNX', KEYS[2], ARGV[1], ARGV[2])
+return 1
+`;
+
+/** Adds a passkey's wrap, never replacing one: -1 no diary, 0 exists, 1 added. */
+export const LINK_LUA = `
+if redis.call('EXISTS', KEYS[1]) == 0 then return -1 end
+return redis.call('HSETNX', KEYS[2], ARGV[1], ARGV[2])
+`;
+
+/**
+ * Adds an entry under a fresh id: -1 no diary, -2 full, -3 no free instant,
+ * 0 id taken, 1 added. Instants are unique so the timeline pages exactly by
+ * them: when another entry has this instant (two entries "at 7:30 pm"), the
+ * entry takes the first free millisecond within ARGV[6] after it; its sealed
+ * text and displayed time are unchanged. ARGV[2] is the stored JSON without
+ * its closing brace; the script appends the instant it chose. The hash, the
+ * timeline and the byte count change together or not at all.
+ */
+export const ADD_ENTRY_LUA = `
+if redis.call('EXISTS', KEYS[1]) == 0 then return -1 end
+if redis.call('ZCARD', KEYS[3]) >= tonumber(ARGV[4]) then return -2 end
+if tonumber(redis.call('GET', KEYS[4]) or '0') + #ARGV[2] > tonumber(ARGV[5]) then return -2 end
+if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 1 then return 0 end
+local want = tonumber(ARGV[3])
+local at = want
+local taken = redis.call('ZRANGEBYSCORE', KEYS[3], want, want + tonumber(ARGV[6]), 'WITHSCORES')
+for i = 2, #taken, 2 do
+  local score = tonumber(taken[i])
+  if score > at then break end
+  if score == at then at = at + 1 end
+end
+if at > want + tonumber(ARGV[6]) then return -3 end
+local value = ARGV[2] .. ',"a":' .. string.format('%.0f', at) .. '}'
+redis.call('HSET', KEYS[2], ARGV[1], value)
+redis.call('ZADD', KEYS[3], at, ARGV[1])
+redis.call('INCRBY', KEYS[4], #value)
+return 1
+`;
+
+/** How far (ms) an entry's instant may move to make room for another at the same instant. */
+const NUDGE_MAX = 1000;
+
+/** Removes an entry from all three keys: 1 removed, 0 there was none. */
+export const DELETE_ENTRY_LUA = `
+local value = redis.call('HGET', KEYS[1], ARGV[1])
+redis.call('ZREM', KEYS[2], ARGV[1])
+if not value then return 0 end
+redis.call('HDEL', KEYS[1], ARGV[1])
+redis.call('DECRBY', KEYS[3], #value)
+return 1
+`;
+
+/** Adds an agent connection: -1 no diary, -2 at the limit, 0 id taken, 1 added. */
+export const ADD_AGENT_LUA = `
+if redis.call('EXISTS', KEYS[1]) == 0 then return -1 end
+if redis.call('HLEN', KEYS[2]) >= tonumber(ARGV[3]) then return -2 end
+return redis.call('HSETNX', KEYS[2], ARGV[1], ARGV[2])
+`;
+
+export async function getRecovery(): Promise<RecoveryRecord | null> {
+  const value = await db().get(RECOVERY);
+  return value === null ? null : parse(diaryRecoverySchema, value, 'recovery');
+}
+
+export async function getKeyWrap(cid: string): Promise<KeyWrap | null> {
+  const value = await db().hget(KEYS, cid);
+  return value === null ? null : parse(diaryKeyWrapSchema, value, 'key wrap');
+}
+
+export async function initDiary(
+  cid: string,
+  wrap: KeyWrap,
+  recovery: RecoveryRecord
+): Promise<'created' | 'exists'> {
+  const result = await db().eval(
+    INIT_LUA,
+    [RECOVERY, KEYS, TIMELINE],
+    [cid, JSON.stringify(wrap), JSON.stringify(recovery)]
+  );
+  return result === 1 ? 'created' : 'exists';
+}
+
+export async function linkKey(
+  cid: string,
+  wrap: KeyWrap
+): Promise<'linked' | 'exists' | 'uninitialized'> {
+  const result = await db().eval(LINK_LUA, [RECOVERY, KEYS], [cid, JSON.stringify(wrap)]);
+  if (result === 1) return 'linked';
+  if (result === 0) return 'exists';
+  return 'uninitialized';
+}
+
+/**
+ * Stores a sealed entry at instant `a`, or the first free millisecond after
+ * it. Refused before Redis sees it when its ciphertext is larger than a read
+ * may accept, so one stored entry can never make the diary unreadable.
+ */
+export async function addEntry(
+  id: string,
+  a: number,
+  sealed: Sealed
+): Promise<'added' | 'exists' | 'too-long' | 'busy' | 'full' | 'uninitialized'> {
+  const value: StoredEntry = { v: 1, iv: sealed.iv, ct: sealed.ct, a };
+  if (!diaryStoredEntrySchema.safeParse(value).success) return 'too-long';
+  const open = JSON.stringify({ v: 1, iv: sealed.iv, ct: sealed.ct }).slice(0, -1);
+  const result = await db().eval(
+    ADD_ENTRY_LUA,
+    [RECOVERY, ENTRIES, TIMELINE, BYTES],
+    [
+      id,
+      open,
+      String(a),
+      String(DIARY_ENTRIES_MAX),
+      String(DIARY_BYTES_MAX),
+      String(NUDGE_MAX),
+    ]
+  );
+  if (result === 1) return 'added';
+  if (result === 0) return 'exists';
+  if (result === -2) return 'full';
+  if (result === -3) return 'busy';
+  return 'uninitialized';
+}
+
+export async function deleteEntry(id: string): Promise<boolean> {
+  return (await db().eval(DELETE_ENTRY_LUA, [ENTRIES, TIMELINE, BYTES], [id])) === 1;
+}
+
+/** A stored entry, or null when its value is malformed: one bad record never hides the rest. */
+function listed(id: string, value: unknown): ListedEntry | null {
+  const raw = typeof value === 'string' ? safeJson(value) : value;
+  const result = diaryStoredEntrySchema.safeParse(raw);
+  return result.success ? { id, ...result.data } : null;
+}
+
+/** The stored entries for `ids`, in that order; ids with no readable entry are skipped. */
+async function entriesFor(ids: string[]): Promise<ListedEntry[]> {
+  if (ids.length === 0) return [];
+  const values = (await db().hmget<Record<string, unknown>>(ENTRIES, ...ids)) ?? {};
+  return ids.flatMap((id) => {
+    const entry = values[id] == null ? null : listed(id, values[id]);
+    return entry ? [entry] : [];
+  });
+}
+
+/**
+ * Ciphertext a timeline page carries at most, so a page of long entries
+ * stays well under the platform's response size limit.
+ */
+const PAGE_BYTES_MAX = 2_000_000;
+
+/**
+ * Up to `limit` entries dated before `before` (ms, exclusive), newest first,
+ * and at most PAGE_BYTES_MAX of ciphertext (never fewer than one entry).
+ * `next` is where the following page starts, or null on the last page; it
+ * comes from the timeline itself, so skipped or just-deleted entries never
+ * end the paging early.
+ */
+export async function listTimeline(opts: {
+  before?: number;
+  limit: number;
+}): Promise<{ entries: ListedEntry[]; next: number | null }> {
+  const max: '+inf' | `(${number}` =
+    opts.before === undefined ? '+inf' : `(${opts.before}`;
+  const flat = await db().zrange<(string | number)[]>(TIMELINE, max, '-inf', {
+    byScore: true,
+    rev: true,
+    offset: 0,
+    count: opts.limit,
+    withScores: true,
+  });
+  const ids: string[] = [];
+  for (let i = 0; i < flat.length; i += 2) ids.push(String(flat[i]));
+  const entries = await entriesFor(ids);
+  let bytes = 0;
+  for (let i = 0; i < entries.length; i++) {
+    bytes += entries[i].ct.length;
+    if (bytes > PAGE_BYTES_MAX && i > 0) {
+      return { entries: entries.slice(0, i), next: entries[i - 1].a };
+    }
+  }
+  const next = ids.length === opts.limit ? Number(flat[flat.length - 1]) : null;
+  return { entries, next };
+}
+
+/** Entries dated in [start, end) ms, oldest first, at most `limit`. */
+export async function entriesBetween(
+  start: number,
+  end: number,
+  limit: number
+): Promise<ListedEntry[]> {
+  const ids = await db().zrange<string[]>(TIMELINE, start, `(${end}`, {
+    byScore: true,
+    offset: 0,
+    count: limit,
+  });
+  return entriesFor(ids);
+}
+
+/** The instants (ms) of entries dated in [start, end), oldest first; no ciphertext read. */
+export async function instantsBetween(start: number, end: number): Promise<number[]> {
+  const flat = await db().zrange<(string | number)[]>(TIMELINE, start, `(${end}`, {
+    byScore: true,
+    withScores: true,
+  });
+  const out: number[] = [];
+  for (let i = 1; i < flat.length; i += 2) out.push(Number(flat[i]));
+  return out;
+}
+
+/** Every readable entry, oldest first. */
+export async function allEntries(): Promise<ListedEntry[]> {
+  const all = (await db().hgetall<Record<string, unknown>>(ENTRIES)) ?? {};
+  return Object.entries(all)
+    .flatMap(([id, value]) => {
+      const entry = listed(id, value);
+      return entry ? [entry] : [];
+    })
+    .sort((x, y) => x.a - y.a || (x.id < y.id ? -1 : 1));
+}
+
+export async function addAgent(
+  id: string,
+  record: AgentRecord
+): Promise<'added' | 'exists' | 'full' | 'uninitialized'> {
+  const result = await db().eval(
+    ADD_AGENT_LUA,
+    [RECOVERY, AGENTS],
+    [id, JSON.stringify(record), String(DIARY_AGENTS_MAX)]
+  );
+  if (result === 1) return 'added';
+  if (result === 0) return 'exists';
+  if (result === -2) return 'full';
+  return 'uninitialized';
+}
+
+export async function getAgent(id: string): Promise<AgentRecord | null> {
+  const value = await db().hget(AGENTS, id);
+  return value === null ? null : parse(diaryAgentRecordSchema, value, `agent ${id}`);
+}
+
+/** Every connection, newest first, with when it was last used. */
+export async function listAgents(): Promise<ListedAgent[]> {
+  const client = db();
+  const [agents, used] = await Promise.all([
+    client.hgetall<Record<string, unknown>>(AGENTS),
+    client.hgetall<Record<string, unknown>>(AGENT_USED),
+  ]);
+  return Object.entries(agents ?? {})
+    .map(([id, value]) => {
+      const last = Number(used?.[id]);
+      return {
+        id,
+        ...parse(diaryAgentRecordSchema, value, `agent ${id}`),
+        used: Number.isFinite(last) && last > 0 ? last : null,
+      };
+    })
+    .sort((x, y) => y.at - x.at);
+}
+
+/** Records a connection's use; best effort, never in the way of the request. */
+export async function touchAgent(id: string, at: number): Promise<void> {
+  await db().hset(AGENT_USED, { [id]: at });
+}
+
+/** Turns a connection off: its wrap is gone, so its secret opens nothing. */
+export async function removeAgent(id: string): Promise<boolean> {
+  const client = db();
+  const [removed] = await Promise.all([
+    client.hdel(AGENTS, id),
+    client.hdel(AGENT_USED, id),
+  ]);
+  return removed === 1;
+}
+
+export type DiaryExport = {
+  v: 2;
+  exportedAt: string;
+  recovery: RecoveryRecord | null;
+  keys: Record<string, KeyWrap>;
+  entries: ListedEntry[];
+};
+
+/**
+ * The whole diary, ciphertext only, for the nightly backup. Agent
+ * connections stay out: a backup plus an old, turned-off link must not open
+ * the diary. The recovery key opens everything in it.
+ */
+export async function exportAll(): Promise<DiaryExport> {
+  const client = db();
+  const [recovery, keys, entries] = await Promise.all([
+    client.get(RECOVERY),
+    client.hgetall<Record<string, unknown>>(KEYS),
+    allEntries(),
+  ]);
+  return {
+    v: 2,
+    exportedAt: new Date().toISOString(),
+    recovery: recovery === null ? null : parse(diaryRecoverySchema, recovery, 'recovery'),
+    keys: Object.fromEntries(
+      Object.entries(keys ?? {}).map(([k, v]) => [
+        k,
+        parse(diaryKeyWrapSchema, v, `key wrap ${k}`),
+      ])
+    ),
+    entries,
+  };
+}

@@ -8,6 +8,13 @@ test('keeps a /keystatic path with its query', () => {
   assert.equal(safeNext('/keystatic/branch/main?x=1'), '/keystatic/branch/main?x=1');
 });
 
+test('keeps the diary setup page, and only that page under /auth', () => {
+  assert.equal(safeNext('/auth/keystatic/diary'), '/auth/keystatic/diary');
+  assert.equal(safeNext('/auth/keystatic/diary/x'), '/keystatic');
+  assert.equal(safeNext('/auth/keystatic/diary?x=1'), '/keystatic');
+  assert.equal(safeNext('/auth/keystatic'), '/keystatic');
+});
+
 test('falls back when next is missing', () => {
   assert.equal(safeNext(null), '/keystatic');
   assert.equal(safeNext(''), '/keystatic');

@@ -1,0 +1,64 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { diaryJson, diaryUnavailable, requireDiaryAccess } from '@/lib/diary/guard';
+import { addAgent, listAgents } from '@/lib/diary/store';
+import { DIARY_BODY_MAX, diaryAgentCreateBodySchema, parseJson } from '@/lib/validation';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+/**
+ * How recent the passkey unlock must be to connect an agent. A link reads and
+ * writes the whole diary, so a session left open, refreshed for hours, is not
+ * enough to mint one.
+ */
+const CONNECT_FRESH_SEC = 5 * 60;
+
+/** The connections, newest first: names and times only, never the hash or wrap. */
+export async function GET(req: NextRequest): Promise<NextResponse> {
+  const auth = await requireDiaryAccess(req, { read: true });
+  if (!auth.ok) return auth.response;
+  try {
+    const agents = (await listAgents()).map(({ id, label, tz, at, used }) => ({
+      id,
+      label,
+      tz,
+      at,
+      used,
+    }));
+    return diaryJson({ agents }, 200, auth.refresh);
+  } catch (err) {
+    return diaryUnavailable(err);
+  }
+}
+
+/**
+ * Connects an agent. The browser made the link's secret, wrapped the data key
+ * under it and sends only the secret's hash and that wrap; the secret itself
+ * never reaches the server until an agent uses the link.
+ */
+export async function POST(req: NextRequest): Promise<NextResponse> {
+  const auth = await requireDiaryAccess(req, { body: DIARY_BODY_MAX });
+  if (!auth.ok) return auth.response;
+  if (Math.floor(Date.now() / 1000) - auth.session.auth > CONNECT_FRESH_SEC) {
+    return diaryJson({ error: 'unlock again' }, 401, auth.refresh);
+  }
+  const parsed = await parseJson(req, diaryAgentCreateBodySchema, {
+    invalid: { includeIssues: false },
+  });
+  if (!parsed.ok) return parsed.response;
+
+  const { id, hash, wrap, label, tz } = parsed.data;
+  try {
+    const result = await addAgent(id, { v: 1, hash, wrap, label, tz, at: Date.now() });
+    if (result === 'added') return diaryJson({ ok: true }, 201, auth.refresh);
+    const error =
+      result === 'exists'
+        ? 'already exists'
+        : result === 'full'
+          ? 'too many agents'
+          : 'not set up';
+    return diaryJson({ error }, 409, auth.refresh);
+  } catch (err) {
+    return diaryUnavailable(err);
+  }
+}

@@ -1,6 +1,8 @@
 // Next 16 renamed the middleware.ts file convention to proxy.ts; this is that file.
 import { NextRequest, NextResponse } from 'next/server';
 import { SESSION_COOKIE, verifySession } from '@/lib/auth/session';
+import { DIARY_REFERRER, DIARY_ROBOTS } from '@/lib/diary/headers.mjs';
+import { isDiaryHost } from '@/lib/diary/host';
 import { authEnv, isProduction } from '@/lib/env';
 
 // The gate decides on the session cookie alone: an HMAC check, no network. A
@@ -52,6 +54,78 @@ function makeNonce(): string {
 }
 
 /**
+ * CSP for the diary host (docs/diary.md). Stricter than the CMS's: the diary
+ * talks to nothing but its own API, so no third-party origin appears anywhere,
+ * and `connect-src 'self'` is what keeps analytics out even if a script tried.
+ * The page is force-dynamic (app/diary/layout.tsx), so a nonce is safe here.
+ */
+function buildDiaryCSP(nonce?: string): string {
+  if (!nonce) {
+    return "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+  }
+  return [
+    "default-src 'self'",
+    `script-src 'self' 'nonce-${nonce}'${DEV_EVAL}`,
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "font-src 'self'",
+    "connect-src 'self'",
+    "frame-ancestors 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+    "object-src 'none'",
+  ].join('; ');
+}
+
+/** Paths on the diary host that go through untouched (besides the page itself). */
+const DIARY_PASSTHROUGH = /^\/(?:api\/diary\/|_next\/|icon\.png$|apple-icon\.png$)/;
+
+/**
+ * Everything the diary host serves. The page lives at the internal route
+ * /diary, which next.config.mjs maps `/` to on this host (a direct /diary is
+ * a 404 here); the diary API passes through; every other path, the public
+ * site and the PostHog proxy included, is a 404 here. Every response is off
+ * the record.
+ */
+function diaryProxy(req: NextRequest): NextResponse {
+  const { pathname } = req.nextUrl;
+  const isRead = req.method === 'GET' || req.method === 'HEAD';
+  let res: NextResponse;
+  let csp = buildDiaryCSP();
+
+  if (pathname === '/' && isRead) {
+    const nonce = makeNonce();
+    csp = buildDiaryCSP(nonce);
+    const requestHeaders = new Headers(req.headers);
+    requestHeaders.set('x-nonce', nonce);
+    requestHeaders.set('Content-Security-Policy', csp);
+    res = NextResponse.next({ request: { headers: requestHeaders } });
+  } else if (pathname === '/') {
+    res = new NextResponse('method not allowed', {
+      status: 405,
+      headers: { Allow: 'GET, HEAD' },
+    });
+  } else if (pathname === '/robots.txt' && isRead) {
+    res = new NextResponse('User-agent: *\nDisallow: /\n', {
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+    });
+  } else if (DIARY_PASSTHROUGH.test(pathname)) {
+    res = NextResponse.next();
+  } else {
+    res = new NextResponse('not found', { status: 404 });
+  }
+
+  res.headers.set('Content-Security-Policy', csp);
+  res.headers.set('Cache-Control', 'no-store');
+  res.headers.set('X-Robots-Tag', DIARY_ROBOTS);
+  res.headers.set('Referrer-Policy', DIARY_REFERRER);
+  return res;
+}
+
+/** What the four CMS entries of the matcher below cover. */
+const CMS_PATH = /^\/(?:api\/)?keystatic(?:\/|$)/;
+
+/**
  * Allows the request through to the actual Keystatic route render. The nonce
  * is forwarded on the *request* headers (not just the response) because
  * Next.js reads it from there to nonce its own internally-generated inline
@@ -92,6 +166,11 @@ function isNavigation(req: NextRequest): boolean {
 }
 
 export async function proxy(req: NextRequest): Promise<NextResponse> {
+  if (isDiaryHost(req.headers.get('host'))) return diaryProxy(req);
+  // The diary matcher below names a host pattern, not the exact host, so a
+  // look-alike host can land here on any path; the gate is for the CMS only.
+  if (!CMS_PATH.test(req.nextUrl.pathname)) return NextResponse.next();
+
   const secret = authEnv().KEYSTATIC_SESSION_SECRET;
 
   // Fail closed: a gate that cannot verify a session denies everyone.
@@ -124,5 +203,17 @@ export const config = {
   // next.config.mjs now. Matching by prefix rather than by file extension keeps
   // /keystatic/*.png gated too — excluding assets by extension would drop auth
   // on those requests.
-  matcher: ['/keystatic', '/keystatic/:path*', '/api/keystatic', '/api/keystatic/:path*'],
+  matcher: [
+    '/keystatic',
+    '/keystatic/:path*',
+    '/api/keystatic',
+    '/api/keystatic/:path*',
+    // The diary host (site.config.mjs diaryUrl), every path but build output.
+    // A literal because Next reads matchers statically; isDiaryHost() decides
+    // exactly, and anything else that matched passes untouched (CMS_PATH).
+    {
+      source: '/((?!_next/static|_next/image).*)',
+      has: [{ type: 'host', value: 'diary\\..+' }],
+    },
+  ],
 };

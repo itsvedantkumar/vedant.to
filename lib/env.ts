@@ -120,6 +120,7 @@ const r2Schema = z.object({
   R2_ACCESS_KEY_ID: optional(secret),
   R2_SECRET_ACCESS_KEY: optional(secret),
   WHISPER_BUCKET_NAME: optional(z.string().min(1).max(256)),
+  R2_BACKUP_BUCKET_NAME: optional(z.string().min(1).max(256)),
 });
 
 export type R2Credentials = {
@@ -132,6 +133,7 @@ export function r2Env(): {
   credentials: R2Credentials | null;
   partiallyConfigured: boolean;
   whisperBucketName?: string;
+  backupBucketName?: string;
 } {
   const env = parseGroup('r2', r2Schema);
   const accountId = env.R2_ACCOUNT_ID;
@@ -145,7 +147,19 @@ export function r2Env(): {
         : null,
     partiallyConfigured: setCount > 0 && setCount < 3,
     whisperBucketName: env.WHISPER_BUCKET_NAME,
+    backupBucketName: env.R2_BACKUP_BUCKET_NAME,
   };
+}
+
+// --- diary -------------------------------------------------------------------
+
+const diarySchema = z.object({
+  /** Bearer token the ops Worker sends to POST /api/diary/backup. */
+  DIARY_BACKUP_TOKEN: optional(z.string().min(32).max(256)),
+});
+
+export function diaryEnv(): z.output<typeof diarySchema> {
+  return parseGroup('diary', diarySchema);
 }
 
 // --- keystatic auth ----------------------------------------------------------

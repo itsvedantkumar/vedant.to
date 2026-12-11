@@ -87,6 +87,11 @@ type Net = {
   siteStatus: number;
   resendStatus: number;
   logUrl: string;
+  diaryBackupStatus: number;
+  diaryAuth: string | null;
+  diaryStatus: number;
+  diaryRobots: string | null;
+  diaryRedirect: string | null;
   urls: string[];
   mails: { subject: string; text: string }[];
 };
@@ -98,7 +103,13 @@ let backups: FakeBucket;
 let logs: string[];
 const realFetch = globalThis.fetch;
 
-function env(extra: { GITHUB_WEBHOOK_SECRET?: string } = {}) {
+type Extra = {
+  GITHUB_WEBHOOK_SECRET?: string;
+  DIARY_URL?: string;
+  DIARY_BACKUP_TOKEN?: string;
+};
+
+function env(extra: Extra = {}) {
   return {
     ...extra,
     ASSETS: assets,
@@ -114,6 +125,12 @@ function env(extra: { GITHUB_WEBHOOK_SECRET?: string } = {}) {
   };
 }
 
+const DIARY_URL = 'https://diary.site.test';
+const DIARY = { DIARY_URL, DIARY_BACKUP_TOKEN: 'diary-token' };
+const DIARY_BACKUP_BYTES = 2345;
+// A failure body the Worker must never echo into its logs or alerts.
+const DIARY_ERROR_BODY = 'diary-error-body-do-not-log';
+
 beforeEach(() => {
   mock.timers.enable({ apis: ['Date'], now: NOW });
   counter = { n: 0 };
@@ -127,6 +144,11 @@ beforeEach(() => {
     siteStatus: 200,
     resendStatus: 200,
     logUrl: 'https://vercel.com/team/proj/build-log',
+    diaryBackupStatus: 200,
+    diaryAuth: null,
+    diaryStatus: 200,
+    diaryRobots: 'noindex, nofollow, noarchive',
+    diaryRedirect: null,
     urls: [],
     mails: [],
   };
@@ -137,6 +159,23 @@ beforeEach(() => {
     counter.n += 1;
     const url = new URL(String(input));
     net.urls.push(url.href);
+    if (url.hostname === 'diary.site.test') {
+      if (url.pathname === '/api/diary/backup' && init?.method === 'POST') {
+        net.diaryAuth = new Headers(init.headers).get('authorization');
+        if (net.diaryBackupStatus !== 200) {
+          return new Response(DIARY_ERROR_BODY, { status: net.diaryBackupStatus });
+        }
+        // The diary server writes its export into the same backup bucket.
+        const key = `backups/diary-${TODAY}.json`;
+        backups.seed(key, 'diary export');
+        return Response.json({ key, bytes: DIARY_BACKUP_BYTES, days: 3 });
+      }
+      if (url.pathname === '/') {
+        net.diaryRedirect = init?.redirect ?? null;
+        const headers = net.diaryRobots ? { 'x-robots-tag': net.diaryRobots } : undefined;
+        return new Response('', { status: net.diaryStatus, headers });
+      }
+    }
     if (url.hostname === 'site.test') {
       return new Response('<title>Test Site</title>', { status: net.siteStatus });
     }
@@ -169,9 +208,9 @@ afterEach(() => {
   mock.restoreAll();
 });
 
-async function run(cron: string): Promise<void> {
+async function run(cron: string, extra: Extra = {}): Promise<void> {
   const pending: Promise<unknown>[] = [];
-  await worker.scheduled({ cron }, env(), {
+  await worker.scheduled({ cron }, env(extra), {
     waitUntil: (p: Promise<unknown>) => pending.push(p),
   });
   await Promise.all(pending);
@@ -196,6 +235,15 @@ function seedSnapshots(ages: number[]): void {
 
 function snapshotKeys(): string[] {
   return [...backups.objects.keys()].filter((k) => k.startsWith('backups/repo-')).sort();
+}
+
+function seedDiaryBackups(ages: number[]): void {
+  for (const age of ages)
+    backups.seed(`backups/diary-${daysAgo(age)}.json`, `diary ${age}`);
+}
+
+function diaryKeys(): string[] {
+  return [...backups.objects.keys()].filter((k) => k.startsWith('backups/diary-')).sort();
 }
 
 const range = (from: number, to: number) =>
@@ -272,6 +320,84 @@ test('a listing too big for the subrequest limit stops and reports partial', asy
     failures.some((f) => /^mirror: .*subrequest/.test(f)),
     failures.join('; ')
   );
+  assert.equal(net.mails.length, 1);
+});
+
+test('a configured diary is backed up with its bearer token and pruned on its own', async () => {
+  seedSnapshots(range(1, 40));
+  seedDiaryBackups(range(40, 49));
+  await run(BACKUP_CRON, DIARY);
+  assert.ok(net.urls.includes(`${DIARY_URL}/api/diary/backup`));
+  assert.equal(net.diaryAuth, 'Bearer diary-token');
+  const summary = backupSummary();
+  assert.deepEqual(summary.diary, {
+    key: `backups/diary-${TODAY}.json`,
+    bytes: DIARY_BACKUP_BYTES,
+  });
+  assert.deepEqual(summary.failures, []);
+  assert.equal(net.mails.length, 0);
+  // Each stem keeps its own newest 7 and its own 30 days.
+  assert.deepEqual(
+    diaryKeys(),
+    [TODAY, ...range(40, 45).map(daysAgo)].map((d) => `backups/diary-${d}.json`).sort()
+  );
+  assert.deepEqual(
+    snapshotKeys(),
+    [TODAY, ...range(1, 30).map(daysAgo)].map((d) => `backups/repo-${d}.tar.gz`).sort()
+  );
+  for (const batch of backups.deletes) {
+    const stems = new Set(batch.map((k) => /^backups\/(repo|diary)-/.exec(k)?.[1]));
+    assert.equal(stems.size, 1, batch.join(', '));
+  }
+});
+
+async function diaryBackupFails(status: number): Promise<void> {
+  net.diaryBackupStatus = status;
+  seedDiaryBackups(range(40, 49));
+  await run(BACKUP_CRON, DIARY);
+  const summary = backupSummary();
+  assert.deepEqual(summary.failures, [`diary: HTTP ${status}`]);
+  assert.equal(net.mails.length, 1);
+  assert.match(net.mails[0].text, new RegExp(`^diary: HTTP ${status}$`, 'm'));
+  // No copy today, so the old ones stay.
+  assert.equal(diaryKeys().length, 10);
+  assert.ok(![...logs, net.mails[0].text].some((l) => l.includes(DIARY_ERROR_BODY)));
+}
+
+test('a diary backup refused with 401 fails the run with one alert', async () => {
+  await diaryBackupFails(401);
+});
+
+test('a diary backup answering 500 fails the run with one alert', async () => {
+  await diaryBackupFails(500);
+});
+
+test('a diary without its token or URL is not backed up and is not a failure', async () => {
+  await run(BACKUP_CRON, { DIARY_URL });
+  assert.equal(backupSummary().diary, 'not configured');
+  await run(BACKUP_CRON, { DIARY_BACKUP_TOKEN: 'diary-token' });
+  assert.ok(!net.urls.some((u) => u.startsWith(DIARY_URL)));
+  for (const line of logs.filter((l) => l.startsWith('{"job":"backup"'))) {
+    assert.deepEqual(JSON.parse(line).failures, []);
+  }
+  assert.equal(net.mails.length, 0);
+});
+
+test('a run that prunes both stems, backs up the diary and alerts stays under 50', async () => {
+  seedSnapshots(range(1, 60));
+  seedDiaryBackups(range(1, 60));
+  // Too many assets to list: the mirror spends every subrequest left and fails.
+  for (const i of range(0, 59_999))
+    assets.seed(`i/${String(i).padStart(6, '0')}.webp`, 'x');
+  await run(BACKUP_CRON, DIARY);
+  assert.ok(counter.n <= SUBREQUEST_LIMIT, `${counter.n} subrequests`);
+  const summary = backupSummary();
+  assert.equal(summary.pruned, 30);
+  assert.deepEqual(summary.diary, {
+    key: `backups/diary-${TODAY}.json`,
+    bytes: DIARY_BACKUP_BYTES,
+  });
+  assert.equal(diaryKeys().length, 31);
   assert.equal(net.mails.length, 1);
 });
 
@@ -380,6 +506,33 @@ test('an undelivered alert does not flip the stored state', async () => {
   assert.equal(net.mails.length, 2);
   assert.match(net.mails[1].subject, /failing/);
   assert.ok(backups.puts.includes('health/state.json'));
+});
+
+test('a healthy diary host is probed without following redirects', async () => {
+  await run(HEALTH_CRON, { DIARY_URL });
+  assert.ok(net.urls.includes(`${DIARY_URL}/`));
+  assert.equal(net.diaryRedirect, 'manual');
+  assert.equal(net.mails.length, 0);
+});
+
+test('a diary host without noindex fails the health check', async () => {
+  net.diaryRobots = null;
+  await run(HEALTH_CRON, { DIARY_URL });
+  assert.equal(net.mails.length, 1);
+  assert.match(net.mails[0].text, /^diary: noindex missing$/m);
+});
+
+test('a diary host that redirects fails the health check', async () => {
+  net.diaryStatus = 308;
+  await run(HEALTH_CRON, { DIARY_URL });
+  assert.equal(net.mails.length, 1);
+  assert.match(net.mails[0].text, /^diary: HTTP 308$/m);
+});
+
+test('no DIARY_URL means no diary probe', async () => {
+  await run(HEALTH_CRON);
+  assert.ok(!net.urls.some((u) => u.startsWith(DIARY_URL)));
+  assert.equal(net.mails.length, 0);
 });
 
 // The GitHub webhook: `deployment_status` events, signed with a shared secret.

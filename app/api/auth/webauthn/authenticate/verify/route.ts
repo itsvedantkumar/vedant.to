@@ -1,4 +1,3 @@
-import { verifyAuthenticationResponse } from '@simplewebauthn/server';
 import { NextRequest, NextResponse } from 'next/server';
 import {
   checkContentType,
@@ -9,29 +8,19 @@ import {
 import {
   CHALLENGE_COOKIE,
   SESSION_TTL_SEC,
-  b64UrlToBytes,
   clearChallengeCookie,
   sessionCookie,
   signSession,
 } from '@/lib/auth/session';
+import { ASSERTION_FAILED, verifyPasskeyAssertion } from '@/lib/webauthn/assertion';
 import { getRelyingParty } from '@/lib/webauthn/config';
-import {
-  burnChallenge,
-  getCredential,
-  getSessionEpoch,
-  isRedisUnavailable,
-  updateCredential,
-  suspendCredential,
-  bumpCounter,
-} from '@/lib/webauthn/store';
+import { burnChallenge, getSessionEpoch, isRedisUnavailable } from '@/lib/webauthn/store';
 import { authenticationResponseSchema, parseJson } from '@/lib/validation';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-// Never echo the library's exception text: it distinguishes "no such credential"
-// from "bad signature", which is an enumeration oracle.
-const GENERIC = 'authentication failed';
+const GENERIC = ASSERTION_FAILED;
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
   if (!checkOrigin(req)) return jsonError(403, 'bad origin');
@@ -61,82 +50,25 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     );
 
   try {
-    // Atomic read+delete — a replayed assertion finds no challenge.
+    // Atomic read+delete — a replayed assertion finds no challenge. A diary
+    // challenge is refused here, as a CMS one is by the diary.
     const challenge = await burnChallenge(nonce);
     if (!challenge || challenge.kind !== 'auth') return failed(400);
 
-    const cred = await getCredential(response.id);
-    if (!cred || cred.suspended) return failed(401);
-
-    const { rpID, origins } = getRelyingParty(req);
-
-    let verification;
-    try {
-      verification = await verifyAuthenticationResponse({
-        response,
-        expectedChallenge: challenge.challenge,
-        expectedOrigin: origins,
-        expectedRPID: rpID,
-        requireUserVerification: true,
-        credential: {
-          id: cred.id,
-          publicKey: b64UrlToBytes(cred.publicKey),
-          // Deliberately 0, not cred.counter: that disables the library's own
-          // counter check (@simplewebauthn/server v13 throws
-          // `Response counter value N was lower than expected M` *before* it
-          // verifies the signature, so an unsigned forged assertion could trip
-          // it). We redo the comparison below, after the signature is proven.
-          counter: 0,
-          transports: cred.transports,
-        },
-      });
-    } catch {
-      // Any verification failure is just a 401. Suspension is never inferred
-      // from the library's exception text: the wording is not API surface, so
-      // a reworded upstream message would silently disable clone detection and
-      // an unrelated error mentioning "counter" would brick a real hardware key.
-      return failed(401);
-    }
-
-    if (!verification.verified) return failed(401);
-
-    // Clone detection, on verified data only. Per WebAuthn §6.1.1, a signature
-    // counter that fails to advance means the same credential is in use from
-    // two places — disable it rather than merely refusing this attempt.
-    // Caveat: synced passkeys (iCloud Keychain, Google Password Manager) always
-    // report signCount 0; zero on both sides is spec-legal and must NOT suspend,
-    // so this only ever fires for hardware keys that do maintain a counter.
-    // The compare and the write happen in one Redis script. Doing them here
-    // would race: two concurrent assertions could both read the old counter,
-    // both accept, and both write — precisely the cloned-authenticator case.
-    const newCounter = verification.authenticationInfo.newCounter;
-    const bump = await bumpCounter(cred.id, newCounter, cred.counter);
-    if (bump === 'regressed') {
-      // suspendCredential writes a separate key (suspKey), not credKey, so the
-      // metadata write below — on a concurrent request signing the accepted
-      // counter — can never race it back to unset. See lib/webauthn/store.ts.
-      await suspendCredential(cred.id);
-      return failed(403, 'credential suspended');
-    }
-    if (bump === 'error') {
-      // Couldn't establish whether the counter advanced. Refuse this attempt
-      // rather than accept on faith; it's retryable and suspends nothing.
-      return failed(401);
-    }
-
-    // Metadata only. The counter is NOT re-written here: bumpCounter already
-    // committed it atomically, and this path is a non-atomic get+set that would
-    // clobber a concurrent bump with a stale value.
-    await updateCredential(cred.id, {
-      lastUsedAt: Date.now(),
-      backedUp: verification.authenticationInfo.credentialBackedUp,
-      deviceType: verification.authenticationInfo.credentialDeviceType,
+    const result = await verifyPasskeyAssertion({
+      response,
+      expectedChallenge: challenge.challenge,
+      rp: getRelyingParty(req),
     });
+    if (!result.ok) return failed(result.status, result.error);
 
     // Minted under the current epoch, so the next logout or passkey removal
     // revokes it (requireAdmin compares the two).
     const ep = await getSessionEpoch();
-    const token = await signSession({ m: 'passkey', cid: cred.id, ep }, secret);
+    const token = await signSession(
+      { m: 'passkey', cid: result.credentialId, ep },
+      secret
+    );
     return NextResponse.json(
       { ok: true },
       {

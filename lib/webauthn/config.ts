@@ -1,11 +1,14 @@
 /**
- * Relying-party identity + capability checks for the /keystatic passkey gate.
- * Node runtime only (imported by app/api/auth/**).
+ * Relying-party identity + capability checks for the /keystatic passkey gate
+ * and the diary unlock. Node runtime only (imported by app/api/auth/** and
+ * app/api/diary/**).
  */
 
 import { redis } from '@/lib/redis';
 import { authEnv, runtimeEnv } from '@/lib/env';
-import { SITE_HOST, SITE_NAME } from '@/lib/constants';
+import { DIARY_HOST, SITE_HOST, SITE_NAME } from '@/lib/constants';
+import { DIARY_DEV_HOST } from '@/lib/diary/headers.mjs';
+import { diaryOrigin } from '@/lib/diary/host';
 
 const PROD_RP_ID = authEnv().KEYSTATIC_RP_ID || SITE_HOST;
 
@@ -17,6 +20,13 @@ const PROD_RP_ID = authEnv().KEYSTATIC_RP_ID || SITE_HOST;
 export const WEBAUTHN_USER_ID = new TextEncoder().encode('keystatic-admin');
 export const WEBAUTHN_USER_NAME = `admin@${SITE_HOST}`;
 export const WEBAUTHN_USER_DISPLAY_NAME = SITE_NAME;
+
+/**
+ * The diary's one owner. Its passkeys live under their own relying party (the
+ * diary host), so the OS lists them apart from the CMS's.
+ */
+export const DIARY_USER_ID = new TextEncoder().encode('diary-owner');
+export const DIARY_USER_NAME = 'diary';
 
 export type RelyingParty = {
   rpID: string;
@@ -55,6 +65,22 @@ export function getRelyingParty(req: {
     rpName,
     origins: ['http://localhost:3000', 'http://localhost:3001'],
   };
+}
+
+/**
+ * The diary's relying party: rpID is the diary host itself, never the apex,
+ * so its passkeys answer only pages on the diary host. A page anywhere else
+ * on the site cannot ask the browser for a diary passkey, or for its PRF
+ * output. The diary origin is the only expected origin. Null off the diary
+ * host. Outside production the diary is diary.localhost.
+ */
+export function getDiaryRelyingParty(req: {
+  headers: { get(name: string): string | null };
+}): RelyingParty | null {
+  const origin = diaryOrigin(req);
+  if (!origin) return null;
+  const rpID = runtimeEnv().VERCEL_ENV === 'production' ? DIARY_HOST : DIARY_DEV_HOST;
+  return { rpID, rpName: 'diary', origins: [origin] };
 }
 
 /** Passkeys need Redis for credential + challenge storage. */

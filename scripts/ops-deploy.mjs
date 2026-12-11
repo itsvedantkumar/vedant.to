@@ -11,8 +11,11 @@
 // One-time secrets (prompted, never on argv):
 //   npx --yes wrangler@4.169.1 secret put RESEND_API_KEY --config ops/worker/wrangler.generated.jsonc
 //   npx --yes wrangler@4.169.1 secret put GITHUB_WEBHOOK_SECRET --config ops/worker/wrangler.generated.jsonc
+//   npx --yes wrangler@4.169.1 secret put DIARY_BACKUP_TOKEN --config ops/worker/wrangler.generated.jsonc
 // The second must equal the secret of the repo's `deployment_status` webhook,
 // which points at https://<worker>.<account subdomain>.workers.dev/github.
+// The third must equal the diary deployment's DIARY_BACKUP_TOKEN; without it
+// the nightly run skips the diary backup.
 
 import { spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
@@ -50,6 +53,7 @@ const config = {
   ],
   vars: {
     SITE_URL: site.url,
+    DIARY_URL: site.diaryUrl,
     SITE_HOST: siteHost,
     SITE_NAME: site.name,
     REPO: `${site.github.owner}/${site.github.repo}`,

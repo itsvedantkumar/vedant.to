@@ -3,11 +3,12 @@
 //
 //   BACKUP_CRON  daily   pull the repo tarball from codeload.github.com into
 //                        the private backup bucket, prune old copies once
-//                        today's is stored, mirror the public assets bucket
-//                        into `r2-assets/`.
-//   HEALTH_CRON  4x/day  probe the live site and the latest Production
-//                        deployment on GitHub; email once when it starts
-//                        failing and once when it recovers.
+//                        today's is stored, ask the diary to write its
+//                        encrypted export there too and prune those, then
+//                        mirror the public assets bucket into `r2-assets/`.
+//   HEALTH_CRON  4x/day  probe the live site, the diary host and the latest
+//                        Production deployment on GitHub; email once when it
+//                        starts failing and once when it recovers.
 //
 // One route, `POST /github`, takes GitHub's `deployment_status` webhook so a
 // failed Production deploy emails within a minute instead of at the next
@@ -16,8 +17,9 @@
 //
 // No identity lives here. `scripts/ops-deploy.mjs` derives every var from
 // site.config.mjs and the R2 bucket names from the environment, then deploys
-// with a generated wrangler config. The two secrets, RESEND_API_KEY and
-// GITHUB_WEBHOOK_SECRET, are set once with `wrangler secret put`.
+// with a generated wrangler config. The secrets, RESEND_API_KEY,
+// GITHUB_WEBHOOK_SECRET and DIARY_BACKUP_TOKEN, are set once with
+// `wrangler secret put`.
 //
 // Free-plan limits shape the code: 50 subrequests and 10 ms CPU per run.
 // Every fetch and every R2 call is a subrequest, so the backup run counts
@@ -77,12 +79,14 @@ async function runBackup(env) {
     key,
     bytes: 0,
     pruned: 0,
+    diary: null,
+    diaryPruned: 0,
     mirrored: 0,
     mirrorPending: 0,
     failures: [],
   };
-  // The tarball fetch, its put and a possible alert are always spent.
-  const budget = { left: SUBREQUEST_LIMIT - 3 };
+  // The tarball fetch, its put, the diary call and a possible alert are always spent.
+  const budget = { left: SUBREQUEST_LIMIT - 4 };
 
   try {
     // codeload directly: the REST tarball endpoint is rate limited per IP and
@@ -109,10 +113,46 @@ async function runBackup(env) {
   // Without today's copy, pruning would only shrink what is left.
   if (summary.bytes > 0) {
     try {
-      summary.pruned = await pruneOldBackups(env, today, budget);
+      summary.pruned = await pruneOldBackups(env, today, budget, 'repo-', '.tar.gz');
     } catch (err) {
       summary.failures.push(`prune: ${message(err)}`);
     }
+  }
+
+  if (env.DIARY_BACKUP_TOKEN && env.DIARY_URL) {
+    let stored = false;
+    try {
+      const res = await fetch(`${env.DIARY_URL}/api/diary/backup`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${env.DIARY_BACKUP_TOKEN}` },
+        signal: AbortSignal.timeout(30_000),
+      });
+      // Status only: the body of a failure is never logged or mailed.
+      if (res.status !== 200) {
+        summary.failures.push(`diary: HTTP ${res.status}`);
+      } else {
+        const { key: diaryKey, bytes } = await res.json();
+        summary.diary = { key: diaryKey, bytes };
+        stored = true;
+      }
+    } catch (err) {
+      summary.failures.push(`diary: ${err instanceof Error ? err.name : String(err)}`);
+    }
+    if (stored) {
+      try {
+        summary.diaryPruned = await pruneOldBackups(
+          env,
+          today,
+          budget,
+          'diary-',
+          '.json'
+        );
+      } catch (err) {
+        summary.failures.push(`diary prune: ${message(err)}`);
+      }
+    }
+  } else {
+    summary.diary = 'not configured';
   }
 
   try {
@@ -132,21 +172,22 @@ async function runBackup(env) {
 }
 
 /**
- * Delete dated snapshots older than KEEP_DAYS, always keeping the newest
- * KEEP_MIN. Returns the count removed.
+ * Delete `${stem}<YYYY-MM-DD>${ext}` snapshots older than KEEP_DAYS, always
+ * keeping the newest KEEP_MIN of that stem. Returns the count removed.
  */
-async function pruneOldBackups(env, today, budget) {
+async function pruneOldBackups(env, today, budget, stem, ext) {
   const cutoff = new Date(`${today}T00:00:00Z`);
   cutoff.setUTCDate(cutoff.getUTCDate() - KEEP_DAYS);
-  const listed = await listAll(env.BACKUPS, `${BACKUP_PREFIX}repo-`, budget);
+  const prefix = `${BACKUP_PREFIX}${stem}`;
+  const listed = await listAll(env.BACKUPS, prefix, budget);
   if (!listed.complete) throw new Error('listing cut short by the subrequest limit');
   const dated = listed.objects
-    .map((o) => ({ key: o.key, m: /repo-(\d{4}-\d{2}-\d{2})\.tar\.gz$/.exec(o.key) }))
-    .filter((o) => o.m)
-    .sort((a, b) => b.m[1].localeCompare(a.m[1]));
+    .map((o) => ({ key: o.key, date: o.key.slice(prefix.length, -ext.length) }))
+    .filter((o) => o.key.endsWith(ext) && /^\d{4}-\d{2}-\d{2}$/.test(o.date))
+    .sort((a, b) => b.date.localeCompare(a.date));
   const stale = dated
     .slice(KEEP_MIN)
-    .filter((o) => new Date(`${o.m[1]}T00:00:00Z`) < cutoff);
+    .filter((o) => new Date(`${o.date}T00:00:00Z`) < cutoff);
   if (stale.length === 0) return 0;
   if (budget.left < 1) throw new Error('no subrequest left for the delete');
   budget.left -= 1;
@@ -205,8 +246,8 @@ async function listAll(bucket, prefix, budget) {
 /** @param {Env} env */
 async function runHealth(env) {
   const failures = [];
-  const checks = await Promise.all(
-    HEALTH_PATHS.map(async (path) => {
+  const checks = await Promise.all([
+    ...HEALTH_PATHS.map(async (path) => {
       const url = `${env.SITE_URL}${path}`;
       try {
         const res = await fetch(url, {
@@ -222,8 +263,9 @@ async function runHealth(env) {
       } catch (err) {
         return `${path}: ${message(err)}`;
       }
-    })
-  );
+    }),
+    ...(env.DIARY_URL ? [checkDiary(env)] : []),
+  ]);
   for (const c of checks) if (c) failures.push(c);
   const deploy = await checkDeploy(env);
   const prev = await readState(env);
@@ -242,6 +284,27 @@ async function runHealth(env) {
     JSON.stringify({ job: 'health', failing: failures.length > 0, failures, at: now })
   );
   await settle(env, prev, failures, now, { deploy: failedDeploy });
+}
+
+/**
+ * The diary host's failing line, or null. A redirect is a failure, not
+ * something to follow: the host must answer itself, and every response it
+ * gives must keep search engines out.
+ */
+async function checkDiary(env) {
+  try {
+    const res = await fetch(`${env.DIARY_URL}/`, {
+      redirect: 'manual',
+      headers: { 'User-Agent': `${env.SITE_NAME}-ops-worker` },
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (res.status !== 200) return `diary: HTTP ${res.status}`;
+    if (!(res.headers.get('x-robots-tag') ?? '').includes('noindex'))
+      return 'diary: noindex missing';
+    return null;
+  } catch (err) {
+    return `diary: ${message(err)}`;
+  }
 }
 
 /**
@@ -612,6 +675,8 @@ function message(err) {
  * @property {string} ALERT_FROM verified Resend sender
  * @property {string} ALERT_TO   securityContact from site.config
  * @property {string} [RESEND_API_KEY] secret
+ * @property {string} [DIARY_URL]  diary origin; unset skips its backup and probe
+ * @property {string} [DIARY_BACKUP_TOKEN] secret, the diary's backup bearer token
  * @property {string} [GITHUB_WEBHOOK_SECRET] secret, shared with the repo's
  *   `deployment_status` webhook; without it `POST /github` answers 503
  */

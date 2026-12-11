@@ -1,117 +1,38 @@
 // Browser test of the production build: `npm run e2e` (scripts/e2e.mjs).
 //
-// Starts `next start` on 127.0.0.1 with throwaway secrets, then drives a
-// headless browser through the home page, a blog post and the CMS login gate.
-// Analytics and every third-party host are answered with an empty 204, so a
-// run sends nothing out and depends on nothing outside the build except the
-// asset host, whose images test 2 checks.
+// Starts `next start` on localhost with throwaway secrets, then drives a
+// headless browser through the home page, a blog post, the CMS login gate and
+// the diary host as a stranger sees it. Analytics and every third-party host
+// are answered with an empty 204, so a run sends nothing out and depends on
+// nothing outside the build except the asset host, whose images test 2 checks.
 import { after, afterEach, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, type ChildProcess } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { createServer } from 'node:net';
 import { join } from 'node:path';
-import {
-  chromium as playwright,
-  type Browser,
-  type BrowserContext,
-  type Page,
-  type Route,
-} from 'playwright-core';
+import type { Browser, BrowserContext, Page, Route } from 'playwright-core';
 import { ASSETS_URL, SITE_NAME } from '@/lib/constants';
 import { getPublishedPosts } from '@/lib/posts';
+import { freePort, launchBrowser, startServer, type Server } from '@/tests/e2e/server';
 
 const root = process.cwd();
 const assetOrigin = new URL(ASSETS_URL).origin;
 
-let server: ChildProcess | undefined;
+let server: Server | undefined;
 let browser: Browser | undefined;
 let context: BrowserContext;
-
-function freePort(): Promise<number> {
-  const { promise, resolve, reject } = Promise.withResolvers<number>();
-  const probe = createServer();
-  probe.once('error', reject);
-  probe.listen(0, '127.0.0.1', () => {
-    const address = probe.address();
-    probe.close(() =>
-      typeof address === 'object' && address
-        ? resolve(address.port)
-        : reject(new Error('no port'))
-    );
-  });
-  return promise;
-}
-
-/** What `next start` wrote to stderr, printed when a test fails. */
-let serverStderr = '';
+let diaryOrigin: string;
 let anyFailed = false;
-
-async function startServer(port: number): Promise<string> {
-  const base = `http://127.0.0.1:${port}`;
-  let exited: string | null = null;
-  server = spawn(
-    process.execPath,
-    [
-      join(root, 'node_modules/next/dist/bin/next'),
-      'start',
-      '-H',
-      '127.0.0.1',
-      '-p',
-      String(port),
-    ],
-    {
-      cwd: root,
-      env: {
-        ...process.env,
-        NODE_ENV: 'production',
-        KEYSTATIC_SESSION_SECRET: randomBytes(32).toString('hex'),
-        KEYSTATIC_GITHUB_CLIENT_ID: 'e2e',
-        KEYSTATIC_GITHUB_CLIENT_SECRET: 'e2e',
-        KEYSTATIC_SECRET: randomBytes(32).toString('hex'),
-      },
-      stdio: ['ignore', 'ignore', 'pipe'],
-    }
-  );
-  server.stderr?.on('data', (chunk) => (serverStderr += chunk));
-  server.once('exit', (code, signal) => (exited = `exited with ${signal ?? code}`));
-
-  // A real server process: no event says it is ready, so poll it.
-  const deadline = Date.now() + 60_000;
-  while (Date.now() < deadline) {
-    if (exited) throw new Error(`next start ${exited}:\n${serverStderr}`);
-    try {
-      const res = await fetch(`${base}/`);
-      await res.body?.cancel();
-      return base;
-    } catch {
-      await new Promise((r) => setTimeout(r, 250));
-    }
-  }
-  throw new Error(`next start did not answer within 60 s:\n${serverStderr}`);
-}
-
-async function launchBrowser(): Promise<Browser> {
-  if (!process.env.VERCEL) return playwright.launch({ channel: 'chrome' });
-  // Imported only in the Vercel build: loading it rewrites LD_LIBRARY_PATH and
-  // HOME for the Amazon Linux build image, which a local run must not get.
-  const { default: chromium } = await import('@sparticuz/chromium');
-  return playwright.launch({
-    args: chromium.args,
-    executablePath: await chromium.executablePath(),
-  });
-}
 
 before(async () => {
   const port = await freePort();
-  const base = await startServer(port);
+  server = await startServer(port);
   browser = await launchBrowser();
-  context = await browser.newContext({ baseURL: base });
-  const siteHost = `127.0.0.1:${port}`;
+  context = await browser.newContext({ baseURL: server.base });
+  diaryOrigin = `http://diary.localhost:${port}`;
+  const localHosts = [`localhost:${port}`, `diary.localhost:${port}`];
   await context.route('**/*', (route) => {
     const url = new URL(route.request().url());
-    const local = url.host === siteHost && !url.pathname.startsWith('/ingest/');
+    const local = localHosts.includes(url.host) && !url.pathname.startsWith('/ingest/');
     return local || url.origin === assetOrigin
       ? route.continue()
       : route.fulfill({ status: 204 });
@@ -127,8 +48,9 @@ after(async () => {
   try {
     await browser?.close();
   } finally {
-    server?.kill('SIGTERM');
-    if (anyFailed && serverStderr) console.error(`next start stderr:\n${serverStderr}`);
+    server?.stop();
+    if (anyFailed && server?.stderr())
+      console.error(`next start stderr:\n${server.stderr()}`);
   }
 });
 
@@ -230,5 +152,72 @@ test('the CMS is behind the login page', async () => {
   await page.getByRole('heading', { name: 'unlock keystatic' }).waitFor();
   await page.getByRole('link', { name: 'manage devices' }).waitFor();
   assert.deepEqual(pageErrors, []);
+  await page.close();
+});
+
+test('the diary passkey setup page sends a stranger to the login page first', async () => {
+  const { page, pageErrors } = await openPage();
+  await page.goto('/auth/keystatic/diary');
+  const url = new URL(page.url());
+  assert.equal(url.pathname, '/auth/keystatic');
+  assert.equal(url.searchParams.get('next'), '/auth/keystatic/diary');
+  await page.getByRole('heading', { name: 'unlock keystatic' }).waitFor();
+  assert.equal(
+    await page.getByRole('button', { name: 'set up the diary passkey' }).count(),
+    0
+  );
+  assert.deepEqual(pageErrors, []);
+  await page.close();
+});
+
+test('the diary host shows a stranger one unlock button, off the record', async () => {
+  const { page, pageErrors, consoleErrors } = await openPage();
+  const requests: string[] = [];
+  page.on('request', (r) => requests.push(r.url()));
+  const res = await page.goto(`${diaryOrigin}/`);
+  assert.equal(res?.status(), 200);
+  const headers = res?.headers() ?? {};
+  assert.equal(headers['x-robots-tag'], 'noindex, nofollow, noarchive');
+  assert.equal(headers['cache-control'], 'no-store');
+  assert.equal(headers['referrer-policy'], 'no-referrer');
+  assert.match(headers['content-security-policy'] ?? '', /'nonce-[^']+'/);
+  assert.match(headers['content-security-policy'] ?? '', /connect-src 'self';/);
+
+  const unlock = page.getByRole('button', { name: 'unlock the diary with your passkey' });
+  await unlock.waitFor();
+  // It hydrated under the nonce CSP: React moved focus to the button.
+  await page.waitForFunction(() => document.activeElement?.tagName === 'BUTTON');
+  assert.equal(await page.locator('main button').count(), 1);
+  assert.equal((await page.locator('main').innerText()).trim(), 'unlock →');
+  assert.equal(await page.locator('meta[property^="og:"]').count(), 0);
+  assert.equal(
+    await page.locator('meta[name="robots"]').getAttribute('content'),
+    'noindex, nofollow, nocache'
+  );
+
+  await page.waitForLoadState('networkidle');
+  assert.deepEqual(
+    requests.filter((u) => /\/ingest\/|posthog/.test(u)),
+    [],
+    'analytics requested on the diary host'
+  );
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(consoleErrors, []);
+
+  // page.request skips the context's routes, which answer /ingest/ with a
+  // 204 before the server could; the server's own answer is what counts.
+  for (const path of ['/blog', '/keystatic', '/ingest/e', '/diary', '/api/keystatic/x']) {
+    const other = await page.request.get(`${diaryOrigin}${path}`, { maxRedirects: 0 });
+    assert.equal(other.status(), 404, path);
+  }
+  const robots = await page.request.get(`${diaryOrigin}/robots.txt`);
+  assert.equal(await robots.text(), 'User-agent: *\nDisallow: /\n');
+  await page.close();
+});
+
+test('the diary does not exist on the site host', async () => {
+  const { page } = await openPage();
+  assert.equal((await page.goto('/diary'))?.status(), 404);
+  assert.equal((await page.goto('/api/diary/entries'))?.status(), 404);
   await page.close();
 });

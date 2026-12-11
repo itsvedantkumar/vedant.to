@@ -85,7 +85,9 @@ export type SessionStanding = 'current' | 'revoked' | 'unavailable';
  * is 'current', so local development keeps working without Upstash, as the
  * token limiter does.
  */
-export async function sessionStanding(session: SessionPayload): Promise<SessionStanding> {
+export async function sessionStanding(session: {
+  ep?: number;
+}): Promise<SessionStanding> {
   const timeout = Promise.withResolvers<never>();
   const timer = setTimeout(
     () => timeout.reject(new Error('session epoch read timed out')),

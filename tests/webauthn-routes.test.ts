@@ -26,14 +26,6 @@
 // outside a Next request scope.
 import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  createHash,
-  generateKeyPairSync,
-  randomBytes,
-  sign,
-  type KeyObject,
-} from 'node:crypto';
-import { isoCBOR } from '@simplewebauthn/server/helpers';
 import type {
   AuthenticationResponseJSON,
   RegistrationResponseJSON,
@@ -41,116 +33,12 @@ import type {
 import { stub } from '@/tests/alias-hook.mjs';
 import { afterTasks } from '@/tests/fakes/next-server';
 import { setRedis } from '@/tests/fakes/redis';
-
-// --- in-memory Upstash client --------------------------------------------------
-
-type Json = unknown;
-
-class FakeRedis {
-  strings = new Map<string, string>();
-  sets = new Map<string, Set<string>>();
-  /** Bound after the store loads: the counter script's rule, from the store itself. */
-  counterAdvances: ((current: number, next: number) => boolean) | null = null;
-
-  reset(): void {
-    this.strings.clear();
-    this.sets.clear();
-  }
-
-  // Upstash serialises with JSON.stringify and parses replies back, so a value
-  // that does not survive JSON does not survive here either.
-  async get(key: string): Promise<Json> {
-    const raw = this.strings.get(key);
-    return raw === undefined ? null : JSON.parse(raw);
-  }
-
-  async set(key: string, value: Json, _opts?: { ex?: number }): Promise<'OK'> {
-    this.strings.set(key, JSON.stringify(value));
-    return 'OK';
-  }
-
-  async getdel(key: string): Promise<Json> {
-    const value = await this.get(key);
-    this.strings.delete(key);
-    return value;
-  }
-
-  async del(...keys: string[]): Promise<number> {
-    let n = 0;
-    for (const k of keys) if (this.strings.delete(k) || this.sets.delete(k)) n++;
-    return n;
-  }
-
-  async sadd(key: string, ...members: string[]): Promise<number> {
-    const set = this.sets.get(key) ?? new Set<string>();
-    this.sets.set(key, set);
-    const before = set.size;
-    for (const m of members) set.add(m);
-    return set.size - before;
-  }
-
-  async scard(key: string): Promise<number> {
-    return this.sets.get(key)?.size ?? 0;
-  }
-
-  async smembers(key: string): Promise<string[]> {
-    return [...(this.sets.get(key) ?? [])];
-  }
-
-  /** Queued commands applied back to back on exec(), as MULTI/EXEC does. */
-  multi() {
-    const queued: (() => Promise<unknown>)[] = [];
-    const tx = {
-      set: (key: string, value: Json) => (queued.push(() => this.set(key, value)), tx),
-      del: (...keys: string[]) => (queued.push(() => this.del(...keys)), tx),
-      sadd: (key: string, ...members: string[]) => (
-        queued.push(() => this.sadd(key, ...members)),
-        tx
-      ),
-      exec: async () => {
-        const out: unknown[] = [];
-        for (const run of queued) out.push(await run());
-        return out;
-      },
-    };
-    return tx;
-  }
-
-  async incr(key: string): Promise<number> {
-    const next = Number(this.strings.get(key) ?? 0) + 1;
-    this.strings.set(key, String(next));
-    return next;
-  }
-
-  /**
-   * BUMP_COUNTER_LUA's contract: 1 advanced and stored, 0 regressed, -1 non-numeric.
-   * REMOVE_CREDENTIAL_LUA's contract: -1 not in the set, 0 refused as the last
-   * one, 1 removed with its keys and the session epoch (the last key) bumped.
-   */
-  async eval(_script: string, keys: string[], args: string[]): Promise<number> {
-    const [key] = keys;
-    if (key === 'ks:wa:creds') {
-      const [, ...owned] = keys;
-      const set = this.sets.get(key);
-      if (!set?.has(args[0])) return -1;
-      if (args[1] !== '1' && set.size <= 1) return 0;
-      set.delete(args[0]);
-      const epoch = owned.length > 3 ? owned.pop() : undefined;
-      await this.del(...owned);
-      if (epoch) await this.incr(epoch);
-      return 1;
-    }
-    if (!key.startsWith('ks:wa:ctr:') || !this.counterAdvances) {
-      throw new Error(`fake redis: no script emulation for ${key}`);
-    }
-    const current = Number(this.strings.get(key) ?? args[1]);
-    const next = Number(args[0]);
-    if (!Number.isFinite(current) || !Number.isFinite(next)) return -1;
-    if (!this.counterAdvances(current, next)) return 0;
-    this.strings.set(key, String(next));
-    return 1;
-  }
-}
+import { FakeRedis } from '@/tests/helpers/fake-upstash';
+import {
+  b64u,
+  softAuthenticator,
+  type Authenticator,
+} from '@/tests/helpers/webauthn-authenticator';
 
 const fake = new FakeRedis();
 stub('next/server', '@/tests/fakes/next-server');
@@ -188,107 +76,10 @@ beforeEach(() => {
 // Outside production getRelyingParty pins rpID 'localhost' and these origins.
 const RP_ID = 'localhost';
 const ORIGIN = 'http://localhost:3000';
-
-const FLAG_UP = 0x01;
-const FLAG_UV = 0x04;
-const FLAG_AT = 0x40;
-
-const b64u = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64url');
-const sha256 = (data: Uint8Array | string) => createHash('sha256').update(data).digest();
-
-type Authenticator = {
-  id: Uint8Array;
-  privateKey: KeyObject;
-  /** COSE_Key (EC2, ES256, P-256) as the attestation carries it. */
-  cose: Uint8Array;
-  /** Signature counter this device reports at registration. */
-  counter: number;
-};
-
-function newAuthenticator(counter: number): Authenticator {
-  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
-  const jwk = publicKey.export({ format: 'jwk' });
-  const coord = (v: string | undefined) =>
-    new Uint8Array(Buffer.from(v ?? '', 'base64url'));
-  const cose = isoCBOR.encode(
-    new Map<number, number | Uint8Array>([
-      [1, 2], // kty: EC2
-      [3, -7], // alg: ES256
-      [-1, 1], // crv: P-256
-      [-2, coord(jwk.x)],
-      [-3, coord(jwk.y)],
-    ])
-  );
-  return { id: new Uint8Array(randomBytes(16)), privateKey, cose, counter };
-}
-
-function clientData(type: 'webauthn.create' | 'webauthn.get', challenge: string): Buffer {
-  return Buffer.from(
-    JSON.stringify({ type, challenge, origin: ORIGIN, crossOrigin: false })
-  );
-}
-
-function authData(flags: number, counter: number, attested?: Uint8Array): Buffer {
-  const ctr = Buffer.alloc(4);
-  ctr.writeUInt32BE(counter);
-  return Buffer.concat([
-    sha256(RP_ID),
-    Buffer.from([flags]),
-    ctr,
-    attested ?? Buffer.alloc(0),
-  ]);
-}
-
-/** What navigator.credentials.create() returns, attestation 'none'. */
-function attest(a: Authenticator, challenge: string): RegistrationResponseJSON {
-  const idLen = Buffer.alloc(2);
-  idLen.writeUInt16BE(a.id.length);
-  const attested = Buffer.concat([Buffer.alloc(16), idLen, a.id, a.cose]); // zero AAGUID
-  const attestationObject = isoCBOR.encode(
-    new Map<string, string | Uint8Array | Map<string, never>>([
-      ['fmt', 'none'],
-      ['attStmt', new Map<string, never>()],
-      [
-        'authData',
-        new Uint8Array(authData(FLAG_UP | FLAG_UV | FLAG_AT, a.counter, attested)),
-      ],
-    ])
-  );
-  return {
-    id: b64u(a.id),
-    rawId: b64u(a.id),
-    response: {
-      clientDataJSON: b64u(clientData('webauthn.create', challenge)),
-      attestationObject: b64u(attestationObject),
-      transports: ['internal'],
-    },
-    clientExtensionResults: {},
-    type: 'public-key',
-  };
-}
-
-/** What navigator.credentials.get() returns, signed over `challenge` at `counter`. */
-function assertion(
-  a: Authenticator,
-  challenge: string,
-  counter: number
-): AuthenticationResponseJSON {
-  const data = authData(FLAG_UP | FLAG_UV, counter);
-  const cdj = clientData('webauthn.get', challenge);
-  // ES256, DER-encoded: what a platform authenticator emits.
-  const signature = sign('sha256', Buffer.concat([data, sha256(cdj)]), a.privateKey);
-  return {
-    id: b64u(a.id),
-    rawId: b64u(a.id),
-    response: {
-      clientDataJSON: b64u(cdj),
-      authenticatorData: b64u(data),
-      signature: b64u(signature),
-    },
-    clientExtensionResults: {},
-    type: 'public-key',
-  };
-}
+const { newAuthenticator, attest, assertion } = softAuthenticator({
+  rpId: RP_ID,
+  origin: ORIGIN,
+});
 
 // --- requests -------------------------------------------------------------------
 

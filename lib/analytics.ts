@@ -1,5 +1,23 @@
 // Pure helpers for the PostHog client in instrumentation-client.ts. No
 // posthog import here so tests can load this without a browser.
+import { DIARY_HOST } from '@/lib/constants';
+import { DIARY_DEV_HOST } from '@/lib/diary/headers.mjs';
+
+/**
+ * Whether the PostHog client starts at all. Never on the diary host: session
+ * replay records the DOM, and a diary page is full of private text that
+ * input masking does not cover. The diary's CSP
+ * (`connect-src 'self'`) and the missing /ingest proxy there are the other
+ * two locks on the same door.
+ */
+export function shouldInitAnalytics(opts: {
+  key: string | undefined;
+  deployEnv: string | undefined;
+  hostname: string;
+}): boolean {
+  if (opts.hostname === DIARY_HOST || opts.hostname === DIARY_DEV_HOST) return false;
+  return Boolean(opts.key) && opts.deployEnv === 'production';
+}
 
 /**
  * Route prefixes that never reach PostHog: the CMS, its login, APIs, and the

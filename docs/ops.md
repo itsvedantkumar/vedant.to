@@ -17,6 +17,14 @@ GitHub Actions is not used.
 What the backup does not cover: the whisper bucket (`WHISPER_BUCKET_NAME`). Reader messages
 exist only there and in the notification mail.
 
+The diary ([docs/diary.md](diary.md)) rides on the same Worker. The backup run, after the repo
+tarball, calls `POST <DIARY_URL>/api/diary/backup` with `DIARY_BACKUP_TOKEN`; the app writes
+the encrypted export to `backups/diary-YYYY-MM-DD.json` and the Worker prunes those by the
+same rule (newest 7 always kept). A non-200 is a failure line (`diary: HTTP <status>`) and
+one alert. The health run fetches the diary host's `/` without following redirects and fails
+unless it is 200 with an `x-robots-tag` containing `noindex`. Unset `DIARY_URL` skips both;
+an unset token skips only the backup.
+
 ## Limits
 
 The Worker runs on Cloudflare's free plan: 50 subrequests and 10 ms CPU per invocation.
@@ -154,7 +162,8 @@ npx --yes vercel@59.11.0 redeploy <production deployment url>
 
 A sensitive value cannot be read back from Vercel; keep any value you will need again (the
 whisper quiz, the redacted-lines map) in a password manager. The ops Worker's secrets are
-`RESEND_API_KEY` and `GITHUB_WEBHOOK_SECRET` (see [Deploy](#deploy)).
+`RESEND_API_KEY`, `GITHUB_WEBHOOK_SECRET` and `DIARY_BACKUP_TOKEN` (see [Deploy](#deploy)).
+`DIARY_BACKUP_TOKEN` must equal the Vercel Production value of the same name.
 
 ## Redacted lines (/sidequests)
 
