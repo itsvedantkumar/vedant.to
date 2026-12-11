@@ -61,8 +61,11 @@ export type StoredCredential = {
 };
 
 export type ChallengeRecord = {
-  /** 'diary' challenges unlock the diary only; 'auth' ones log into the CMS only. */
-  kind: 'reg' | 'auth' | 'diary';
+  /**
+   * 'diary' challenges unlock the diary only, 'diary-reg' ones add a diary
+   * passkey only; 'auth' ones log into the CMS only.
+   */
+  kind: 'reg' | 'auth' | 'diary' | 'diary-reg';
   challenge: string;
   ip: string;
 };

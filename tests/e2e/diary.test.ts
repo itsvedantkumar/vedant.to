@@ -2,22 +2,23 @@
 // after `npm run build` (docs/diary.md).
 //
 // A real redis-server behind the Upstash bridge, `next start`, and Chrome with
-// a virtual passkey authenticator (CDP WebAuthn): the first unlock creates the
-// diary, V connects an agent, the agent writes through its link over MCP
+// a virtual passkey authenticator (CDP WebAuthn). The page opens with a
+// one-time setup code (written straight into Redis, as the CMS would mint
+// it), makes the diary's passkey and unlocks with it, which creates the
+// diary; V connects an agent, the agent writes through its link over MCP
 // (from Node, as an agent would), and the page shows what it wrote. The raw
-// store holds only ciphertext; deleting, turning the agent off, idle-locking
+// store holds only ciphertext; deleting, turning the agent off, adding a
+// second passkey on another authenticator, removing the first, idle-locking
 // and a passkey without PRF follow. Every non-local request is answered with
 // an empty 204, and any analytics request fails the run.
 // E2E_SCREENSHOTS=<dir> saves a PNG of each screen, light and dark (not
 // DIARY_*: tests/setup.mjs clears that prefix).
 import { after, afterEach, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { verifyRegistrationResponse } from '@simplewebauthn/server';
-import type { RegistrationResponseJSON } from '@simplewebauthn/server';
-import type { Browser, BrowserContext, Page } from 'playwright-core';
+import type { Browser, BrowserContext, CDPSession, Page } from 'playwright-core';
 import { dayBounds, dayIn, formatDay, formatTime, isoIn } from '@/lib/diary/day';
 import { DIARY_DEV_HOST } from '@/lib/diary/headers.mjs';
 import { freePort, launchBrowser, startServer, type Server } from '@/tests/e2e/server';
@@ -26,7 +27,6 @@ import {
   startLocalUpstash,
   type LocalUpstash,
 } from '@/tests/helpers/upstash-bridge';
-import type * as WebauthnStore from '@/lib/webauthn/store';
 
 if (redisMissing)
   throw new Error('npm run e2e:diary needs redis-server (brew install redis)');
@@ -49,16 +49,11 @@ let local: LocalUpstash;
 let server: Server;
 let browser: Browser;
 let origin: string;
-let store: typeof WebauthnStore;
 let anyFailed = false;
 const analytics: string[] = [];
 
 before(async () => {
   local = await startLocalUpstash();
-  // Dynamic import: lib/redis.ts reads these at import time.
-  process.env.UPSTASH_REDIS_REST_URL = local.url;
-  process.env.UPSTASH_REDIS_REST_TOKEN = 'local-test';
-  store = await import('@/lib/webauthn/store');
   const port = await freePort();
   server = await startServer(port, {
     UPSTASH_REDIS_REST_URL: local.url,
@@ -88,15 +83,39 @@ after(async () => {
   assert.deepEqual(analytics, [], 'analytics requested on the diary host');
 });
 
-const b64u = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64url');
+type Opened = {
+  context: BrowserContext;
+  page: Page;
+  errors: string[];
+  cdp: CDPSession;
+  authenticator: string;
+  code: string;
+};
 
-type Opened = { context: BrowserContext; page: Page; errors: string[] };
+/** A virtual platform authenticator on the page, with or without PRF. */
+async function addAuthenticator(cdp: CDPSession, hasPrf: boolean): Promise<string> {
+  const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', {
+    options: {
+      protocol: 'ctap2',
+      ctap2Version: 'ctap2_1',
+      transport: 'internal',
+      hasResidentKey: true,
+      hasUserVerification: true,
+      isUserVerified: true,
+      automaticPresenceSimulation: true,
+      hasPrf,
+    },
+  });
+  return authenticatorId;
+}
 
 /**
- * A fresh context on the diary in Kolkata, with its own virtual authenticator
- * holding one passkey enrolled the way the CMS does it.
+ * A fresh context on an empty diary in Kolkata, with its own virtual
+ * authenticator, opened with a one-time setup code the way the CMS hands it
+ * over: only the code's SHA-256 in Redis, the code in the URL fragment.
  */
 async function openDiary(hasPrf: boolean): Promise<Opened> {
+  await local.raw.send(['FLUSHALL']);
   const context = await browser.newContext({
     timezoneId: ZONE,
     viewport: { width: 1280, height: 800 },
@@ -125,68 +144,19 @@ async function openDiary(hasPrf: boolean): Promise<Opened> {
 
   const cdp = await context.newCDPSession(page);
   await cdp.send('WebAuthn.enable');
-  await cdp.send('WebAuthn.addVirtualAuthenticator', {
-    options: {
-      protocol: 'ctap2',
-      ctap2Version: 'ctap2_1',
-      transport: 'internal',
-      hasResidentKey: true,
-      hasUserVerification: true,
-      isUserVerified: true,
-      automaticPresenceSimulation: true,
-      hasPrf,
-    },
-  });
+  const authenticator = await addAuthenticator(cdp, hasPrf);
 
-  await page.goto(`${origin}/`);
-  const challenge = b64u(randomBytes(32));
-  const response = await page.evaluate(
-    async ({ challenge, rpId }) => {
-      const bytes = (s: string) =>
-        Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) =>
-          c.charCodeAt(0)
-        );
-      const cred = (await navigator.credentials.create({
-        publicKey: {
-          challenge: bytes(challenge),
-          rp: { id: rpId, name: 'diary e2e' },
-          user: {
-            id: bytes('a2V5c3RhdGljLWFkbWlu'),
-            name: 'admin',
-            displayName: 'admin',
-          },
-          pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
-          authenticatorSelection: {
-            residentKey: 'required',
-            userVerification: 'required',
-          },
-          extensions: { prf: {} },
-        },
-      })) as PublicKeyCredential;
-      return cred.toJSON() as unknown;
-    },
-    { challenge, rpId: DIARY_DEV_HOST }
-  );
-  const { verified, registrationInfo } = await verifyRegistrationResponse({
-    response: response as RegistrationResponseJSON,
-    expectedChallenge: challenge,
-    expectedOrigin: origin,
-    expectedRPID: DIARY_DEV_HOST,
-  });
-  assert.ok(verified && registrationInfo, 'seeding the passkey failed');
-  const { credential } = registrationInfo;
-  await store.saveCredential({
-    id: credential.id,
-    publicKey: b64u(credential.publicKey),
-    counter: credential.counter,
-    transports: credential.transports,
-    deviceType: registrationInfo.credentialDeviceType,
-    backedUp: registrationInfo.credentialBackedUp,
-    label: hasPrf ? 'e2e prf' : 'e2e no prf',
-    createdAt: Date.now(),
-    lastUsedAt: null,
-  });
-  return { context, page, errors };
+  const code = randomBytes(32).toString('base64url');
+  const hash = createHash('sha256').update(code).digest('base64url');
+  await local.raw.send([
+    'SET',
+    `diary:setup:${hash}`,
+    JSON.stringify({ exp: Date.now() + 600_000 }),
+    'EX',
+    '600',
+  ]);
+  await page.goto(`${origin}/#setup=${code}`);
+  return { context, page, errors, cdp, authenticator, code };
 }
 
 /** The screen as it is, light and dark. */
@@ -210,18 +180,25 @@ async function sessionCookie(context: BrowserContext): Promise<string | undefine
 
 const unlockButton = (page: Page) =>
   page.getByRole('button', { name: 'unlock the diary with your passkey' });
+const createButton = (page: Page) =>
+  page.getByRole('button', { name: 'create your diary passkey' });
 
 /**
- * Unlocks and waits for the open diary; a notice instead fails with its
- * words, and a hang with the page's errors.
+ * Clicks `button` (unlock, by default) and waits for the open diary; a notice
+ * instead fails with its words, and a hang with the page's errors.
  */
-async function unlock(page: Page, errors: string[]): Promise<void> {
-  await unlockButton(page).click();
+async function unlock(
+  page: Page,
+  errors: string[],
+  button = unlockButton(page)
+): Promise<void> {
+  await button.click();
   const opened = page.getByRole('button', { name: 'lock', exact: true });
-  // The idle notice is what the page said before this unlock, not its answer.
+  // The idle notice is what the page said before this unlock, and "passkey
+  // saved" is progress, not its answer.
   const notice = page
     .locator('main > p[role]')
-    .filter({ hasNotText: 'locked after 15 minutes' });
+    .filter({ hasNotText: /locked after 15 minutes|passkey saved/ });
   try {
     await opened.or(notice).first().waitFor({ timeout: 15_000 });
   } catch (err) {
@@ -307,19 +284,34 @@ function mcpClient(link: string) {
 }
 
 test('an agent writes through its link; the page reads it and the server holds only ciphertext', async () => {
-  const { context, page, errors } = await openDiary(true);
+  const { context, page, errors, cdp, authenticator, code } = await openDiary(true);
   const verifyBodies: string[] = [];
+  const enrollBodies: string[] = [];
   const agentBodies: string[] = [];
   page.on('request', (r) => {
     if (r.url().endsWith('/api/diary/unlock/verify'))
       verifyBodies.push(r.postData() ?? '');
+    if (r.url().endsWith('/api/diary/enroll/verify'))
+      enrollBodies.push(r.postData() ?? '');
     if (r.url().endsWith('/api/diary/agents') && r.method() === 'POST')
       agentBodies.push(r.postData() ?? '');
   });
 
-  await unlockButton(page).waitFor();
-  await shot(page, '1-locked');
-  await unlock(page, errors);
+  // The setup code leaves the address bar at once.
+  await createButton(page).waitFor();
+  await page.waitForURL((url) => url.hash === '', { timeout: 5_000 });
+  assert.ok(!page.url().includes(code), 'the setup code stayed in the URL');
+  await shot(page, '1-setup');
+  // Make the diary's passkey, then unlock with it: that first unlock creates the diary.
+  await unlock(page, errors, createButton(page));
+  assert.equal(enrollBodies.length, 1);
+  assert.match(enrollBodies[0], /"clientExtensionResults":\{"prf":\{"enabled":true\}\}/);
+  assert.equal(await local.raw.send(['HLEN', 'diary:creds']), 1);
+  assert.deepEqual(
+    await local.raw.send(['KEYS', 'diary:setup:*']),
+    [],
+    'code not used up'
+  );
   assert.ok(await local.raw.send(['GET', 'diary:recovery']), 'no recovery record');
   assert.equal(await page.getByRole('heading', { level: 1 }).innerText(), 'diary');
   await page.getByRole('heading', { name: 'nothing written yet' }).waitFor();
@@ -430,6 +422,34 @@ test('an agent writes through its link; the page reads it and the server holds o
   const gone = await agent.post({ id: 99, method: 'tools/list', params: {} });
   assert.equal(gone.status, 404);
   assert.equal((await fetch(link)).status, 404);
+
+  // A second passkey, as from another device: the first authenticator goes,
+  // a new one makes the passkey, and the page links it with that one alone.
+  await cdp.send('WebAuthn.removeVirtualAuthenticator', {
+    authenticatorId: authenticator,
+  });
+  await addAuthenticator(cdp, true);
+  const passkeys = page.getByRole('region', { name: 'passkeys' });
+  await passkeys.getByRole('listitem').first().waitFor();
+  assert.equal(await passkeys.getByRole('listitem').count(), 1);
+  await page.getByRole('button', { name: 'add another passkey' }).click();
+  await page
+    .getByText('added. that passkey opens the diary now.')
+    .waitFor({ timeout: 15_000 });
+  await passkeys.getByRole('listitem').nth(1).waitFor();
+  assert.equal(await passkeys.getByText('not linked').count(), 0);
+  assert.equal(await local.raw.send(['HLEN', 'diary:creds']), 2);
+  assert.equal(await local.raw.send(['HLEN', 'diary:keys']), 2);
+  await shot(page, '6-passkeys');
+
+  // The first one, whose device is gone, can be removed; the one in use can't be.
+  const removeButtons = passkeys.getByRole('button', { name: /^remove / });
+  assert.equal(await removeButtons.count(), 1);
+  await removeButtons.click();
+  await passkeys.getByRole('button', { name: 'yes, remove' }).click();
+  await passkeys.getByRole('listitem').nth(1).waitFor({ state: 'detached' });
+  assert.equal(await local.raw.send(['HLEN', 'diary:creds']), 1);
+  assert.equal(await local.raw.send(['HLEN', 'diary:keys']), 1);
   await page.getByRole('button', { name: 'diary', exact: true }).click();
   await day.waitFor();
 
@@ -461,15 +481,27 @@ test('an agent writes through its link; the page reads it and the server holds o
   await context.close();
 });
 
-test('a passkey without PRF unlocks nothing and says what to do', async () => {
-  const { context, page, errors } = await openDiary(false);
-  const locked = page.waitForResponse((r) => r.url().endsWith('/api/diary/lock'));
-  await unlockButton(page).click();
-  await page.getByText(/can.t make the key that encrypts your diary/).waitFor();
+test('a passkey without PRF is refused before it is saved, and says what to do', async () => {
+  const { context, page, errors, code } = await openDiary(false);
+  await createButton(page).click();
+  await page
+    .getByText(/can.t make the key that encrypts your diary, so it wasn.t saved/)
+    .waitFor();
   assert.equal(await page.getByRole('button', { name: 'lock', exact: true }).count(), 0);
-  await locked;
+  assert.equal(await local.raw.send(['HLEN', 'diary:creds']), 0);
   assert.equal(await sessionCookie(context), undefined);
-  await shot(page, '6-no-prf');
-  assert.deepEqual(errors, []);
+  // The code still works: the owner can try again with a passkey that has PRF.
+  const hash = createHash('sha256').update(code).digest('base64url');
+  assert.equal(await local.raw.send(['EXISTS', `diary:setup:${hash}`]), 1);
+  await createButton(page).waitFor();
+  await shot(page, '8-no-prf');
+  // The refusal is the one expected failure: 400 from the verify step.
+  const unexpected = errors.filter(
+    (e) =>
+      e !== '400 POST /api/diary/enroll/verify' &&
+      !/Failed to load resource: the server responded with a status of 400/.test(e)
+  );
+  assert.deepEqual(unexpected, []);
+  assert.ok(errors.includes('400 POST /api/diary/enroll/verify'));
   await context.close();
 });

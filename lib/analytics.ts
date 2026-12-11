@@ -5,8 +5,8 @@ import { DIARY_DEV_HOST } from '@/lib/diary/headers.mjs';
 
 /**
  * Whether the PostHog client starts at all. Never on the diary host: session
- * replay records the DOM, and a diary page is a contenteditable full of
- * private text that input masking does not cover. The diary's CSP
+ * replay records the DOM, and a diary page is full of private text that
+ * input masking does not cover. The diary's CSP
  * (`connect-src 'self'`) and the missing /ingest proxy there are the other
  * two locks on the same door.
  */

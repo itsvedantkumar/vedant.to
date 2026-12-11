@@ -1,0 +1,58 @@
+// FakeRedis (tests/helpers/fake-upstash.ts) plus the diary passkey scripts of
+// lib/diary/credentials.ts, emulated by their documented contracts and
+// matched by their text. tests/integration/diary-credentials.test.ts runs the
+// real scripts against redis-server.
+import { FakeRedis } from '@/tests/helpers/fake-upstash';
+
+export class FakeDiaryRedis extends FakeRedis {
+  override async eval(script: string, keys: string[], args: string[]): Promise<unknown> {
+    // Dynamic for the reason FakeRedis gives: a static import would load the
+    // real Redis client before the test stubs @/lib/redis.
+    const creds = await import('@/lib/diary/credentials');
+    const field = (name: string) => this.hashes.get(keys[1])?.get(name);
+    switch (script) {
+      case creds.SAVE_CREDENTIAL_LUA: {
+        this.calls.push('eval');
+        const [id, value, counter, first, max] = args;
+        const n = this.hashes.get(keys[0])?.size ?? 0;
+        if (first === '1' && n > 0) return -1;
+        if (n >= Number(max)) return -2;
+        if (this.hashes.get(keys[0])?.has(id)) return 0;
+        this.hsetRaw(keys[0], id, value);
+        this.hashes.get(keys[1])?.delete(`u:${id}`);
+        this.hashes.get(keys[1])?.delete(`s:${id}`);
+        this.hsetRaw(keys[1], `c:${id}`, counter);
+        return 1;
+      }
+      case creds.USE_CREDENTIAL_LUA: {
+        this.calls.push('eval');
+        const [id, next, now] = args;
+        if (!this.hashes.get(keys[0])?.has(id)) return -2;
+        if (field(`s:${id}`) !== undefined) return -3;
+        const cur = Number(field(`c:${id}`));
+        const n = Number(next);
+        if (!Number.isFinite(cur) || !Number.isFinite(n)) return -1;
+        if ((n > 0 || cur > 0) && n <= cur) {
+          this.hsetRaw(keys[1], `s:${id}`, '1');
+          return 0;
+        }
+        this.hsetRaw(keys[1], `c:${id}`, next);
+        this.hsetRaw(keys[1], `u:${id}`, now);
+        return 1;
+      }
+      case creds.REMOVE_CREDENTIAL_LUA: {
+        this.calls.push('eval');
+        const [id, cid] = args;
+        if (!this.hashes.get(keys[0])?.has(id)) return -1;
+        const wraps = this.hashes.get(keys[2]);
+        if (wraps?.has(cid) && wraps.size <= 1) return 0;
+        await this.hdel(keys[0], id);
+        await this.hdel(keys[1], `c:${id}`, `u:${id}`, `s:${id}`);
+        await this.hdel(keys[2], cid);
+        return 1;
+      }
+      default:
+        return super.eval(script, keys, args);
+    }
+  }
+}

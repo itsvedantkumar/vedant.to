@@ -466,6 +466,75 @@ test('an entry that does not open is reported unreadable, not a crash', async ()
   assert.equal(entriesOf(found).length, 1);
 });
 
+test('the largest entry an agent can send is stored and the diary still reads', async () => {
+  await tool('add_entry', { text: 'before' });
+  // JSON escapes each control character to 6 bytes: the worst case for size.
+  const text = `x${'\u0001'.repeat(19_999)}`;
+  const saved = await tool('add_entry', { text });
+  assert.equal(saved.isError, undefined, saved.content[0].text);
+  const read = await tool('read_entries');
+  assert.deepEqual(
+    entriesOf(read).map((e) => e.text),
+    ['before', text]
+  );
+  assert.equal(entriesOf(await tool('search_entries', { query: 'before' })).length, 1);
+  assert.equal((await store.listTimeline({ limit: 10 })).entries.length, 2);
+  assert.equal((await store.exportAll()).entries.length, 2);
+});
+
+test('an entry at a taken instant costs one store script, not one per millisecond', async () => {
+  await tool('add_entry', { text: 'first', at: '2026-12-10T08:30' });
+  fake.calls.length = 0;
+  const second = await tool('add_entry', { text: 'second', at: '2026-12-10T08:30' });
+  assert.equal(second.isError, undefined);
+  assert.equal(fake.calls.filter((c) => c === 'eval').length, 1);
+  assert.deepEqual(
+    entriesOf(await tool('read_entries', { from: '2026-12-10', to: '2026-12-10' })).map(
+      (e) => [e.text, e.time]
+    ),
+    [
+      ['first', '8:30 am'],
+      ['second', '8:30 am'],
+    ]
+  );
+});
+
+test('impossible dates are refused, never rolled into the next month', async () => {
+  for (const at of ['2026-02-30T10:00Z', '2026-02-30T10:00', '2026-12-10T24:00Z']) {
+    const r = await tool('add_entry', { text: 'when?', at });
+    assert.equal(r.isError, true, at);
+  }
+  assert.deepEqual(await store.allEntries(), []);
+});
+
+test('the last calendar day is a valid range end', async () => {
+  await tool('add_entry', { text: 'today' });
+  const read = await tool('read_entries', { from: '2026-12-01', to: '9999-12-31' });
+  assert.deepEqual(
+    entriesOf(read).map((e) => e.text),
+    ['today']
+  );
+  const days = await tool('list_days', { to: '9999-12-31' });
+  assert.equal(days.isError, undefined);
+});
+
+test('a read stops at its size budget and says there is more', async () => {
+  for (let i = 0; i < 15; i++) {
+    await tool('add_entry', {
+      text: `${String(i).padStart(2, '0')}${'w'.repeat(19_990)}`,
+      at: `2026-12-10T${String(i + 5).padStart(2, '0')}:00`,
+    });
+  }
+  const read = await tool('read_entries', { from: '2026-12-10', to: '2026-12-10' });
+  const shown = entriesOf(read);
+  assert.ok(shown.length >= 1 && shown.length < 15, String(shown.length));
+  assert.equal(read.structuredContent?.more, true);
+  assert.match(read.content[0].text, /There are more in this range/);
+  const found = await tool('search_entries', { query: 'www', limit: 100 });
+  assert.ok(entriesOf(found).length < 15);
+  assert.match(found.content[0].text, /More entries match/);
+});
+
 // --- who may call ---------------------------------------------------------------
 
 test('every bad token is the same 404, with no store reads beyond the lookup', async () => {

@@ -8,8 +8,8 @@ export const dynamic = 'force-dynamic';
 
 /**
  * A page of the timeline, newest first: sealed entries dated before `before`
- * (ms, exclusive). `more` when a full page came back, so the next page starts
- * at the last entry's `a`.
+ * (ms, exclusive). `next` is the `before` of the following page, null on the
+ * last one.
  */
 export async function GET(req: NextRequest): Promise<NextResponse> {
   const auth = await requireDiaryAccess(req, { read: true });
@@ -20,12 +20,8 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   if (!query.ok) return query.response;
 
   try {
-    const entries = await listTimeline(query.data);
-    return diaryJson(
-      { entries, more: entries.length === query.data.limit },
-      200,
-      auth.refresh
-    );
+    const { entries, next } = await listTimeline(query.data);
+    return diaryJson({ entries, next }, 200, auth.refresh);
   } catch (err) {
     return diaryUnavailable(err);
   }

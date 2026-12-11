@@ -155,6 +155,21 @@ test('the CMS is behind the login page', async () => {
   await page.close();
 });
 
+test('the diary passkey setup page sends a stranger to the login page first', async () => {
+  const { page, pageErrors } = await openPage();
+  await page.goto('/auth/keystatic/diary');
+  const url = new URL(page.url());
+  assert.equal(url.pathname, '/auth/keystatic');
+  assert.equal(url.searchParams.get('next'), '/auth/keystatic/diary');
+  await page.getByRole('heading', { name: 'unlock keystatic' }).waitFor();
+  assert.equal(
+    await page.getByRole('button', { name: 'set up the diary passkey' }).count(),
+    0
+  );
+  assert.deepEqual(pageErrors, []);
+  await page.close();
+});
+
 test('the diary host shows a stranger one unlock button, off the record', async () => {
   const { page, pageErrors, consoleErrors } = await openPage();
   const requests: string[] = [];

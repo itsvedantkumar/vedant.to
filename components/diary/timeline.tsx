@@ -28,7 +28,10 @@ export const browserZone = () => Intl.DateTimeFormat().resolvedOptions().timeZon
 /** An entry once opened; `text` is null when it could not be read. */
 type Shown = { id: string; a: number; text: string | null; via: string | null };
 
-type EntriesPage = { entries: ListedEntry[]; more: boolean };
+type EntriesPage = { entries: ListedEntry[]; next: number | null };
+
+/** The server no longer takes this session (12-hour cap, revoked): the page locks. */
+class SessionEnded extends Error {}
 
 type Listing =
   | { kind: 'loading' }
@@ -36,7 +39,8 @@ type Listing =
   | {
       kind: 'ready';
       entries: Shown[];
-      more: boolean;
+      /** Where the next older page starts; null when none is left. */
+      next: number | null;
       older: 'idle' | 'loading' | 'failed';
       /** The browser's day when the timeline loaded: "today" and "yesterday" labels. */
       today: string;
@@ -58,14 +62,15 @@ async function readEntry(key: CryptoKey, entry: ListedEntry): Promise<Shown> {
 async function fetchPage(
   key: CryptoKey,
   before?: number
-): Promise<{ entries: Shown[]; more: boolean }> {
+): Promise<{ entries: Shown[]; next: number | null }> {
   const query = before === undefined ? '' : `?before=${before}`;
   const res = await fetch(`/api/diary/entries${query}`);
+  if (res.status === 401) throw new SessionEnded();
   if (!res.ok) throw new Error(String(res.status));
   const page: EntriesPage = await res.json();
   return {
     entries: await Promise.all(page.entries.map((e) => readEntry(key, e))),
-    more: page.more,
+    next: page.next,
   };
 }
 
@@ -90,9 +95,11 @@ function previousDay(day: string): string {
 export function Timeline({
   dataKey,
   onConnect,
+  onExpired,
 }: {
   dataKey: CryptoKey;
   onConnect: () => void;
+  onExpired: () => void;
 }) {
   const [listing, setListing] = useState<Listing>({ kind: 'loading' });
   const [tz] = useState(browserZone);
@@ -109,32 +116,35 @@ export function Timeline({
             today: dayIn(Date.now(), tz),
           });
       },
-      () => {
-        if (live) setListing({ kind: 'failed' });
+      (err) => {
+        if (!live) return;
+        if (err instanceof SessionEnded) onExpired();
+        else setListing({ kind: 'failed' });
       }
     );
     return () => {
       live = false;
     };
-  }, [dataKey, tz]);
+  }, [dataKey, tz, onExpired]);
 
   const loadOlder = useCallback(async () => {
-    if (listing.kind !== 'ready' || listing.entries.length === 0) return;
+    if (listing.kind !== 'ready' || listing.next === null) return;
     const shown = listing.entries;
     setListing({ ...listing, older: 'loading' });
     try {
-      const page = await fetchPage(dataKey, shown[shown.length - 1].a);
+      const page = await fetchPage(dataKey, listing.next);
       const seen = new Set(shown.map((e) => e.id));
       setListing({
         ...listing,
         entries: [...shown, ...page.entries.filter((e) => !seen.has(e.id))],
-        more: page.more,
+        next: page.next,
         older: 'idle',
       });
-    } catch {
-      setListing({ ...listing, older: 'failed' });
+    } catch (err) {
+      if (err instanceof SessionEnded) onExpired();
+      else setListing({ ...listing, older: 'failed' });
     }
-  }, [dataKey, listing]);
+  }, [dataKey, listing, onExpired]);
 
   const removed = useCallback((id: string) => {
     setListing((l) =>
@@ -181,13 +191,19 @@ export function Timeline({
           </h2>
           <ol className="space-y-1">
             {entries.map((entry) => (
-              <EntryRow key={entry.id} entry={entry} tz={tz} onDeleted={removed} />
+              <EntryRow
+                key={entry.id}
+                entry={entry}
+                tz={tz}
+                onDeleted={removed}
+                onExpired={onExpired}
+              />
             ))}
           </ol>
         </section>
       ))}
 
-      {(listing.more || listing.older === 'failed') && (
+      {(listing.next !== null || listing.older === 'failed') && (
         <div className="mt-12 flex flex-col items-center gap-3">
           <button
             type="button"
@@ -237,10 +253,12 @@ function EntryRow({
   entry,
   tz,
   onDeleted,
+  onExpired,
 }: {
   entry: Shown;
   tz: string;
   onDeleted: (id: string) => void;
+  onExpired: () => void;
 }) {
   const [deleting, setDeleting] = useState<Deleting>('idle');
   const askButton = useRef<HTMLButtonElement>(null);
@@ -261,6 +279,7 @@ function EntryRow({
       });
       // 404: already gone (another tab, or the agent deleted it).
       if (res.ok || res.status === 404) onDeleted(entry.id);
+      else if (res.status === 401) onExpired();
       else setDeleting('failed');
     } catch {
       setDeleting('failed');

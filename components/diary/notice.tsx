@@ -1,21 +1,20 @@
-// What the diary says when it cannot open, in plain words.
+// What the diary says when it cannot open, or cannot add a passkey, in plain words.
 
 import { SITE_URL } from '@/lib/constants';
+import type { EnrollFailure, UnlockFailure } from '@/lib/diary/unlock';
 import { FOCUS_RING } from '@/lib/styles';
 
 export type Notice =
+  | UnlockFailure
+  | Exclude<EnrollFailure, 'unlock-again'>
   | 'idle'
   | 'no-prf'
   | 'not-linked'
   | 'wrong-key'
-  | 'no-passkeys'
-  | 'cancelled'
-  | 'refused'
-  | 'unavailable'
   | 'unsupported';
 
-/** The CMS's passkey page; adding a passkey there makes it usable here too. */
-const ENROLL_URL = `${SITE_URL}/auth/keystatic/enroll`;
+/** The CMS page that mints the diary's one-time setup link (app/auth/keystatic/diary). */
+const SETUP_URL = `${SITE_URL}/auth/keystatic/diary`;
 
 const LINK = `underline underline-offset-2 ${FOCUS_RING}`;
 
@@ -24,29 +23,31 @@ export const isErrorNotice = (notice: Notice) =>
   notice === 'refused' ||
   notice === 'unavailable' ||
   notice === 'wrong-key' ||
-  notice === 'unsupported';
+  notice === 'unsupported' ||
+  notice === 'setup-expired' ||
+  notice === 'enroll-no-prf';
+
+const ICLOUD = 'iCloud Keychain (the Passwords app)';
 
 export function NoticeText({ notice }: { notice: Notice }) {
   switch (notice) {
     case 'idle':
       return <>locked after 15 minutes without activity.</>;
+    case 'ended':
+      return <>your session ended. unlock again.</>;
     case 'no-prf':
       return (
         <>
-          your passkey unlocked, but it can&apos;t make the key that encrypts your diary.
-          passkeys saved in iCloud Keychain (the Passwords app) can. add one at{' '}
-          <a href={ENROLL_URL} className={LINK} rel="noreferrer">
-            manage devices
-          </a>
-          ; when your Mac asks where to save it, choose iCloud Keychain. then come back.
+          this diary passkey unlocked, but it can&apos;t make the key that encrypts your
+          diary. open the diary with one that can, then add a passkey saved in {ICLOUD}{' '}
+          under agents → passkeys.
         </>
       );
     case 'not-linked':
       return (
         <>
-          this passkey isn&apos;t set up for your diary yet. open the diary with the
-          passkey you used first, then choose &lsquo;add another passkey&rsquo; under
-          agents.
+          this passkey isn&apos;t linked to your diary yet. open the diary with one that
+          is, then choose &lsquo;link&rsquo; next to it under agents → passkeys.
         </>
       );
     case 'wrong-key':
@@ -54,21 +55,44 @@ export function NoticeText({ notice }: { notice: Notice }) {
         <>
           this passkey couldn&apos;t open your diary here. try Touch ID on this device
           rather than through your phone. nothing is lost: the recovery key can still open
-          every page.
+          every entry.
         </>
       );
     case 'no-passkeys':
       return (
         <>
-          no passkeys yet. add one at{' '}
-          <a href={ENROLL_URL} className={LINK} rel="noreferrer">
-            manage devices
+          the diary has no passkey yet. make one once, from the CMS:{' '}
+          <a href={SETUP_URL} className={LINK} rel="noreferrer">
+            set up the diary passkey
           </a>
-          , then come back.
+          . it brings you back here.
         </>
       );
+    case 'setup-expired':
+      return (
+        <>
+          this setup link has expired or was already used. get a new one at{' '}
+          <a href={SETUP_URL} className={LINK} rel="noreferrer">
+            set up the diary passkey
+          </a>
+          .
+        </>
+      );
+    case 'setup-used':
+      return <>the diary already has a passkey. unlock with it.</>;
+    case 'enroll-no-prf':
+      return (
+        <>
+          that passkey can&apos;t make the key that encrypts your diary, so it wasn&apos;t
+          saved. try again, and when asked where to save it, choose {ICLOUD}.
+        </>
+      );
+    case 'enroll-exists':
+      return <>this device already has a diary passkey.</>;
+    case 'enroll-full':
+      return <>the diary has ten passkeys, the most it can hold. remove one first.</>;
     case 'cancelled':
-      return <>unlock cancelled.</>;
+      return <>cancelled.</>;
     case 'refused':
       return <>that passkey didn&apos;t work.</>;
     case 'unavailable':

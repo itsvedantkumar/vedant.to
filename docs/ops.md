@@ -22,8 +22,8 @@ tarball, calls `POST <DIARY_URL>/api/diary/backup` with `DIARY_BACKUP_TOKEN`; th
 the encrypted export to `backups/diary-YYYY-MM-DD.json` and the Worker prunes those by the
 same rule (newest 7 always kept). A non-200 is a failure line (`diary: HTTP <status>`) and
 one alert. The health run fetches the diary host's `/` without following redirects and fails
-unless it is 200 with an `x-robots-tag` containing `noindex`. Unset `DIARY_URL` or token skips
-both.
+unless it is 200 with an `x-robots-tag` containing `noindex`. Unset `DIARY_URL` skips both;
+an unset token skips only the backup.
 
 ## Limits
 

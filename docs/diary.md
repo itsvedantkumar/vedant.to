@@ -19,25 +19,40 @@ encrypted at rest under one data key the server never stores in a usable form.
 
 ## Threat model
 
-Protected: the text of every entry, against anyone who reads the database, a backup, a log
-or the network. Not protected: anyone who can deploy code to the site (a malicious
+Protected: the text of every entry, against anyone who reads the database or a backup, or
+watches the network. Not protected: anyone who can deploy code to the site (a malicious
 deployment could read what the browser or an agent request decrypts), and anyone holding a
 live agent link (it reads and writes, by the owner's choice).
+
+An agent link in its URL form (`/api/diary/mcp/<id>.<secret>`) is visible to anyone who
+can read the site's request logs on Vercel, for as long as the plan keeps them (today only
+the owner can read them, and no log drain exists). Agents that can send a header should use
+the header form instead, which keeps the secret out of every log. Never add a log drain, a
+viewer seat or a log integration to the Vercel project while URL-form links are on.
 
 The server can see: how many entries exist, when each is dated, how long each is, the
 hash of each passkey's credential id, each agent connection's name, time zone, creation
 and last-use time. It never sees: entry text at rest, the data key, a PRF output, or an
-agent secret (it stores only a hash of it).
+agent secret at rest (it stores only a hash; a request carries the secret, and the URL
+form puts it in the request path).
+
+Limits that keep a leaked link from hurting anything but the diary (the same Redis holds
+the CMS login and every rate limit): 60 requests per 10 minutes per connection, 200 adds
+an hour, 20 deletes a day, 100 000 entries and 64 MiB of ciphertext in all.
 
 ## Keys
 
 - **Data key**: 32 random bytes made in the browser on the first unlock. Entries are
   AES-GCM under it, each bound to its id (`diary/entry/v2|<id>`).
-- **Passkeys**: the WebAuthn PRF output of each passkey derives a key-encryption key
-  (HKDF, `diary/kek/v1`) that wraps the data key (`diary:keys`). A passkey without PRF
-  unlocks the session but opens nothing; the page says how to add one that has it (iCloud
-  Keychain passkeys do). A passkey added for the CMS but not yet linked shows "not set up":
-  open the diary with a linked passkey and choose `add another passkey`.
+- **Passkeys**: the diary has its own passkeys, registered for the diary host only (rpID =
+  the diary host), so no page on the main site or another subdomain can ask them for
+  anything. The WebAuthn PRF output of each passkey derives a key-encryption key (HKDF,
+  `diary/kek/v1`) that wraps the data key (`diary:keys`). A passkey without PRF is refused
+  when it is created (iCloud Keychain passkeys have it). The first diary passkey is created
+  from the CMS: sign in, open `/auth/keystatic/diary` and choose `set up the diary passkey`;
+  it opens the diary with a one-time code (10 minutes, in the URL fragment, which never
+  reaches a server) and works only while the diary has no passkey. More passkeys are
+  added from inside the unlocked diary (`agents` → `add another passkey`).
 - **Recovery key**: an offline P-256 key pair. The public half is in
   `lib/diary/recovery-public-key.mjs`; the private half is only in the secrets catalog as
   `vedant-to-diary-recovery-key`. The first unlock stores the data key wrapped to it
@@ -62,7 +77,8 @@ agent needs a passkey unlock from the last 5 minutes.
 Unlock the diary, choose `connect an agent`, name it, and copy the line it shows once. Paste
 that line to the agent (Instinct takes MCP servers by URL). The link is an MCP server
 (streamable HTTP); opening it with a plain GET returns instructions for agents that only
-speak HTTP. Header form: `Authorization: Bearer <id>.<secret>` on `/api/diary/mcp`.
+speak HTTP. Header form, preferred where the agent allows it (see Threat model):
+`Authorization: Bearer <id>.<secret>` on `/api/diary/mcp`.
 
 Tools: `add_entry`, `read_entries`, `list_days`, `search_entries`, `delete_entry`. Times are
 in the time zone the browser had when the connection was made. Adds and deletes are rate
@@ -87,14 +103,16 @@ Without any passkey, with the recovery key:
    `npx --yes wrangler@4.169.1 r2 object get <backup bucket>/backups/diary-<date>.json --remote --file /tmp/diary.json`
 2. Decrypt, through `mcp__secrets_run` with env `DIARY_RECOVERY_PRIVATE_KEY` mapped to
    `vedant-to-diary-recovery-key`:
-   `node scripts/diary-recover.mjs /tmp/diary.json ~/Documents/diary-recovered-<date> --tz <zone>`
+   `node scripts/diary-recover.mjs /tmp/diary.json /Users/<you>/Documents/diary-recovered-<date> --tz <zone>`
+   (an absolute path outside any git checkout: `secrets run` does not expand `~`, and the
+   script refuses to write inside a repository).
    One Markdown file per day, each entry under its time.
 3. Delete `/tmp/diary.json`.
 
 ## Local development and tests
 
 - `npm run dev`, then open `http://diary.localhost:3000` (the dev rpID is
-  `diary.localhost`; production uses the site's rpID from the diary origin only).
+  `diary.localhost`; production uses the diary host).
 - `npm run e2e:diary` after `npm run build`: real Redis (`redis-server` on `PATH`), the
   production server, Chrome with a virtual passkey, an agent connection driven over MCP.
   Diary changes need it green before merge.

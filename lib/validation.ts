@@ -262,8 +262,14 @@ const b64uExact = (n: number) => z.string().length(n).regex(B64U);
 const b64uUpTo = (max: number) => z.string().min(1).max(max).regex(B64U);
 const epochMs = z.number().int().min(0).max(8.64e15);
 
-/** Base64url ciphertext of one entry: its text (≤ 4 bytes a character) in JSON with its tag. */
-export const DIARY_ENTRY_CT_MAX = 110_000;
+/**
+ * Base64url ciphertext of one entry, at its worst: JSON.stringify writes a
+ * control character or lone surrogate as `\uXXXX`, 6 bytes for each of
+ * DIARY_TEXT_MAX code units, plus `at`, `via`, framing and the GCM tag.
+ * The write side checks it too (lib/diary/store.ts addEntry), so a stored
+ * entry can never fail the read schema on size.
+ */
+export const DIARY_ENTRY_CT_MAX = 161_000;
 /** Bytes a diary request body may carry: a few wrapped keys and framing. */
 export const DIARY_BODY_MAX = 8_000;
 /** Bytes an agent request body may carry: one entry's text, JSON-escaped, and framing. */
@@ -286,9 +292,6 @@ export const diaryRecoverySchema = z.object({
   ct: b64uExact(64),
   at: epochMs,
 });
-
-export const diarySealedSchema = (max: number) =>
-  z.object({ iv: b64uExact(16), ct: b64uUpTo(max) });
 
 export const diaryInitBodySchema = z.object({
   wrap: diaryKeyWrapSchema,
@@ -333,7 +336,7 @@ export const diaryAgentCreateBodySchema = z.object({
 /** `GET /api/diary/entries?before=<ms>&limit=<n>`: a page of the timeline. */
 export const diaryTimelineQuerySchema = z.object({
   before: z.coerce.number().int().min(0).max(8.64e15).optional(),
-  limit: z.coerce.number().int().min(1).max(500).default(200),
+  limit: z.coerce.number().int().min(1).max(200).default(100),
 });
 
 /** `<id>.<secret>` in the agent link's path. */
@@ -342,12 +345,14 @@ export const diaryAgentTokenSchema = z
   .regex(/^[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{43}$/);
 
 // MCP tool arguments (app/api/diary/mcp). Days and times are in the
-// connection's zone; `at` may carry its own offset.
+// connection's zone; `at` may carry its own offset. Every field is range
+// checked here, so Date.parse never rolls "February 30" into March.
 const wallOrOffset = z
   .string()
   .regex(
-    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})?$/
-  );
+    /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?$/
+  )
+  .refine((s) => isCalendarDay(s.slice(0, 10)), 'not a calendar day');
 
 export const diaryAddEntryArgsSchema = z.object({
   text: z.string().trim().min(1).max(DIARY_TEXT_MAX),
@@ -394,4 +399,59 @@ export const mcpRequestMetaSchema = z
 export const mcpToolCallParamsSchema = z.object({
   name: z.string().max(100),
   arguments: z.record(z.string(), z.unknown()).default({}),
+});
+
+// --- diary passkeys (lib/diary/credentials.ts, app/api/diary/{enroll,passkeys}) ---
+
+/** Diary passkeys at once. */
+export const DIARY_PASSKEYS_MAX = 10;
+
+/** A WebAuthn credential id, base64url. Interpolated into Redis fields. */
+export const diaryCredentialIdSchema = b64uUpTo(512);
+
+/** The one-time setup code: 32 random bytes. */
+export const diarySetupCodeSchema = b64uExact(43);
+
+/** A diary passkey as stored in `diary:creds`; counter and last use live beside it. */
+export const diaryCredentialRecordSchema = z.object({
+  id: diaryCredentialIdSchema,
+  publicKey: b64uUpTo(4096),
+  counter: z.number().int().min(0),
+  transports: transports.optional(),
+  deviceType: z.string().max(32),
+  backedUp: z.boolean(),
+  label: z.string().max(64),
+  createdAt: epochMs,
+  prf: z.boolean(),
+});
+
+/** A setup code's record under `diary:setup:<hash>`: when it stops working. */
+export const diarySetupRecordSchema = z.object({ exp: epochMs });
+
+/** `credential`: the one passkey the browser may offer (linking a new one). */
+export const diaryUnlockOptionsBodySchema = z.object({
+  credential: diaryCredentialIdSchema.optional(),
+});
+
+/** `setup` for the first passkey; without it, the diary session authorises. */
+export const diaryEnrollOptionsBodySchema = z.object({
+  setup: diarySetupCodeSchema.optional(),
+});
+
+/**
+ * A diary passkey's registration. Keeps the PRF extension's `enabled` flag,
+ * which decides whether it is saved; any PRF result is stripped.
+ */
+const diaryRegistrationResponseSchema = registrationResponseSchema.extend({
+  clientExtensionResults: z
+    .object({
+      credProps: z.object({ rk: z.boolean().optional() }).optional(),
+      prf: z.object({ enabled: z.boolean().optional() }).optional(),
+    })
+    .default({}),
+});
+
+export const diaryEnrollVerifyBodySchema = z.object({
+  setup: diarySetupCodeSchema.optional(),
+  response: diaryRegistrationResponseSchema,
 });

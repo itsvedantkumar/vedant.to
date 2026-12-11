@@ -3,10 +3,12 @@
 // The whole diary page (docs/diary.md). Locked, it is one button. Unlocked,
 // it holds the data key in memory only, as a non-extractable CryptoKey that
 // a reload, a closed tab or 15 idle minutes throws away. Agents write the
-// entries; this page reads them, deletes them, and connects agents.
+// entries; this page reads them, deletes them, and connects agents. Opened
+// with a one-time `#setup=<code>` from the CMS, it first makes the diary's
+// own passkey.
 
 import { browserSupportsWebAuthn } from '@simplewebauthn/browser';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { NoticeText, isErrorNotice, type Notice } from '@/components/diary/notice';
 import {
   importDataKey,
@@ -18,14 +20,25 @@ import {
 } from '@/lib/diary/crypto.mjs';
 import { IDLE_CHECK_MS, idleExpired } from '@/lib/diary/idle';
 import { RECOVERY_PUBLIC_KEY } from '@/lib/diary/recovery-public-key.mjs';
-import { passkeyUnlock, postLock, UnlockError, type KeyHolder } from '@/lib/diary/unlock';
+import {
+  EnrollError,
+  UnlockError,
+  passkeyEnroll,
+  passkeyUnlock,
+  postLock,
+  readSetupFragment,
+  type KeyHolder,
+  type Unlocked,
+} from '@/lib/diary/unlock';
 import { FOCUS_RING } from '@/lib/styles';
 import { AgentsPanel } from '@/components/diary/agents';
 import { QUIET_BUTTON, Timeline } from '@/components/diary/timeline';
 
 type State =
   | { phase: 'locked'; notice?: Notice }
-  | { phase: 'unlocking' }
+  | { phase: 'enrolling' }
+  /** `confirming`: the passkey was just made; this unlock is its first use. */
+  | { phase: 'unlocking'; confirming: boolean }
   | {
       phase: 'open';
       key: CryptoKey;
@@ -34,6 +47,21 @@ type State =
       /** The agents view opened from the empty diary: straight to connecting. */
       connect: boolean;
     };
+
+type Opened =
+  { ok: true; key: CryptoKey; holder: KeyHolder } | { ok: false; notice: Notice };
+
+/**
+ * The setup code in this page's URL fragment, read once per page load. The
+ * page removes the fragment from the address bar as soon as it has it; this
+ * keeps the code for the setup screen.
+ */
+let fragmentCode: string | null | undefined;
+function setupCodeSnapshot(): string | null {
+  if (fragmentCode === undefined) fragmentCode = readSetupFragment(window.location.hash);
+  return fragmentCode;
+}
+const noSubscription = () => () => {};
 
 async function postJson(path: string, body: unknown): Promise<Response> {
   return fetch(path, {
@@ -44,27 +72,12 @@ async function postJson(path: string, body: unknown): Promise<Response> {
 }
 
 /**
- * Turns a fresh passkey unlock into the data key: creates the diary on its
- * first unlock, unwraps this passkey's copy otherwise. Every failure ends the
- * session it just opened and says why.
+ * The data key from a fresh unlock: creates the diary on its first unlock,
+ * unwraps this passkey's copy otherwise. Throws on a network or crypto
+ * failure; the caller turns that into a notice.
  */
-async function openDiary(): Promise<
-  { ok: true; key: CryptoKey; holder: KeyHolder } | { ok: false; notice: Notice }
-> {
-  let unlocked;
-  try {
-    unlocked = await passkeyUnlock();
-  } catch (err) {
-    return { ok: false, notice: err instanceof UnlockError ? err.reason : 'unavailable' };
-  }
-  const fail = (notice: Notice) => {
-    postLock();
-    return { ok: false as const, notice };
-  };
-  if (!unlocked.prf) return fail('no-prf');
-
-  const kek = await kekFromPrf(unlocked.prf);
-  new Uint8Array(unlocked.prf).fill(0);
+async function dataKeyFrom(unlocked: Unlocked, prf: ArrayBuffer): Promise<Opened> {
+  const kek = await kekFromPrf(prf);
   const cid = unlocked.credential;
 
   if (!unlocked.initialized) {
@@ -74,19 +87,19 @@ async function openDiary(): Promise<
       const recovery = await wrapForRecovery(RECOVERY_PUBLIC_KEY, raw);
       const res = await postJson('/api/diary/init', { wrap, recovery });
       // 409: another tab created it a moment ago; unlocking again picks it up.
-      if (!res.ok) return fail('unavailable');
+      if (!res.ok) return { ok: false, notice: 'unavailable' };
       return { ok: true, key: await importDataKey(raw), holder: { kek, wrap, cid } };
     } finally {
       raw.fill(0);
     }
   }
 
-  if (!unlocked.wrap) return fail('not-linked');
+  if (!unlocked.wrap) return { ok: false, notice: 'not-linked' };
   let raw: Uint8Array<ArrayBuffer>;
   try {
     raw = await unwrapForPasskey(kek, unlocked.wrap, cid);
   } catch {
-    return fail('wrong-key');
+    return { ok: false, notice: 'wrong-key' };
   }
   try {
     return {
@@ -99,23 +112,62 @@ async function openDiary(): Promise<
   }
 }
 
+/**
+ * Turns a passkey unlock into the data key. `credential` offers that one
+ * passkey alone. Every failure ends the session it just opened and says why.
+ */
+async function openDiary(credential?: string): Promise<Opened> {
+  let unlocked;
+  try {
+    unlocked = await passkeyUnlock(credential);
+  } catch (err) {
+    return { ok: false, notice: err instanceof UnlockError ? err.reason : 'unavailable' };
+  }
+  let opened: Opened;
+  if (!unlocked.prf) {
+    opened = { ok: false, notice: 'no-prf' };
+  } else {
+    try {
+      opened = await dataKeyFrom(unlocked, unlocked.prf);
+    } catch {
+      opened = { ok: false, notice: 'unavailable' };
+    } finally {
+      new Uint8Array(unlocked.prf).fill(0);
+    }
+  }
+  if (!opened.ok) postLock();
+  return opened;
+}
+
+const BIG_BUTTON = `border border-gray-200 dark:border-zinc-800 rounded-lg px-6 py-3 text-sm text-gray-800 dark:text-zinc-200 hover:border-gray-400 dark:hover:border-zinc-600 disabled:opacity-40 transition-colors tracking-tight ${FOCUS_RING}`;
+const STATUS_TEXT =
+  'max-w-[40ch] text-center text-sm leading-relaxed text-gray-500 dark:text-zinc-400';
+
 export function DiaryApp() {
   const [state, setState] = useState<State>({ phase: 'locked' });
+  const setupCode = useSyncExternalStore(noSubscription, setupCodeSnapshot, () => null);
+  /** The setup code was used, or turned out not to work: back to unlocking. */
+  const [setupOver, setSetupOver] = useState(false);
   const lastActivity = useRef(0);
-  const unlockButton = useRef<HTMLButtonElement>(null);
+  const mainButton = useRef<HTMLButtonElement>(null);
+
+  // Fragments never reach a server or a log, but the address bar, history
+  // and a shared screen do: the code leaves the URL at once.
+  useEffect(() => {
+    if (setupCode) {
+      history.replaceState(history.state, '', location.pathname + location.search);
+    }
+  }, [setupCode]);
 
   const lock = useCallback((notice?: Notice) => {
     setState({ phase: 'locked', notice });
     postLock();
   }, []);
 
-  const unlock = useCallback(async () => {
-    if (!browserSupportsWebAuthn()) {
-      setState({ phase: 'locked', notice: 'unsupported' });
-      return;
-    }
-    setState({ phase: 'unlocking' });
-    const opened = await openDiary();
+  const expired = useCallback(() => lock('ended'), [lock]);
+
+  const open = useCallback(async (credential?: string) => {
+    const opened = await openDiary(credential);
     if (!opened.ok) {
       setState({ phase: 'locked', notice: opened.notice });
       return;
@@ -129,6 +181,43 @@ export function DiaryApp() {
       connect: false,
     });
   }, []);
+
+  const unlock = useCallback(async () => {
+    if (!browserSupportsWebAuthn()) {
+      setState({ phase: 'locked', notice: 'unsupported' });
+      return;
+    }
+    setState({ phase: 'unlocking', confirming: false });
+    await open();
+  }, [open]);
+
+  const createPasskey = useCallback(
+    async (code: string) => {
+      if (!browserSupportsWebAuthn()) {
+        setState({ phase: 'locked', notice: 'unsupported' });
+        return;
+      }
+      setState({ phase: 'enrolling' });
+      let credential: string;
+      try {
+        credential = await passkeyEnroll(code);
+      } catch (err) {
+        const reason = err instanceof EnrollError ? err.reason : 'unavailable';
+        // A code that no longer works ends the setup; anything else may be tried again.
+        if (reason === 'setup-expired' || reason === 'setup-used') setSetupOver(true);
+        setState({
+          phase: 'locked',
+          notice: reason === 'unlock-again' ? 'refused' : reason,
+        });
+        return;
+      }
+      setSetupOver(true);
+      // The first unlock with the new passkey creates the diary.
+      setState({ phase: 'unlocking', confirming: true });
+      await open(credential);
+    },
+    [open]
+  );
 
   const isOpen = state.phase === 'open';
 
@@ -174,29 +263,52 @@ export function DiaryApp() {
     return () => window.removeEventListener('pagehide', onHide);
   }, [isOpen]);
 
+  const settingUp = setupCode !== null && !setupOver;
+
   useEffect(() => {
-    if (state.phase === 'locked') unlockButton.current?.focus();
-  }, [state.phase]);
+    if (state.phase === 'locked') mainButton.current?.focus();
+  }, [state.phase, settingUp]);
 
   if (state.phase !== 'open') {
     const notice = state.phase === 'locked' ? state.notice : undefined;
+    const busy = state.phase !== 'locked';
     return (
       <main className="min-h-screen flex flex-col items-center justify-center gap-6 p-8">
-        <button
-          ref={unlockButton}
-          type="button"
-          onClick={unlock}
-          disabled={state.phase === 'unlocking'}
-          aria-label="unlock the diary with your passkey"
-          className={`border border-gray-200 dark:border-zinc-800 rounded-lg px-6 py-3 text-sm text-gray-800 dark:text-zinc-200 hover:border-gray-400 dark:hover:border-zinc-600 disabled:opacity-40 transition-colors tracking-tight ${FOCUS_RING}`}
-        >
-          {state.phase === 'unlocking' ? 'waiting for passkey…' : 'unlock →'}
-        </button>
-        {notice && (
-          <p
-            role={isErrorNotice(notice) ? 'alert' : 'status'}
-            className="max-w-[40ch] text-center text-sm leading-relaxed text-gray-500 dark:text-zinc-400"
+        {settingUp && setupCode ? (
+          <>
+            <button
+              ref={mainButton}
+              type="button"
+              onClick={() => createPasskey(setupCode)}
+              disabled={busy}
+              className={BIG_BUTTON}
+            >
+              {busy ? 'waiting for passkey…' : 'create your diary passkey'}
+            </button>
+            <p className={STATUS_TEXT}>
+              the diary gets its own passkey. when asked where to save it, choose iCloud
+              Keychain (the Passwords app): it&apos;s what can encrypt your diary.
+            </p>
+          </>
+        ) : (
+          <button
+            ref={mainButton}
+            type="button"
+            onClick={unlock}
+            disabled={busy}
+            aria-label="unlock the diary with your passkey"
+            className={BIG_BUTTON}
           >
+            {busy ? 'waiting for passkey…' : 'unlock →'}
+          </button>
+        )}
+        {state.phase === 'unlocking' && state.confirming && (
+          <p role="status" className={STATUS_TEXT}>
+            passkey saved. confirm with it once more to open your diary.
+          </p>
+        )}
+        {notice && (
+          <p role={isErrorNotice(notice) ? 'alert' : 'status'} className={STATUS_TEXT}>
             <NoticeText notice={notice} />
           </p>
         )}
@@ -233,9 +345,17 @@ export function DiaryApp() {
         </nav>
       </header>
       {state.view === 'timeline' ? (
-        <Timeline dataKey={state.key} onConnect={() => show('agents', true)} />
+        <Timeline
+          dataKey={state.key}
+          onConnect={() => show('agents', true)}
+          onExpired={expired}
+        />
       ) : (
-        <AgentsPanel holder={state.holder} startConnecting={state.connect} />
+        <AgentsPanel
+          holder={state.holder}
+          startConnecting={state.connect}
+          onExpired={expired}
+        />
       )}
     </main>
   );

@@ -8,6 +8,7 @@
  *   diary:keys        hash    credential hash → the data key wrapped for that passkey
  *   diary:entries     hash    entry id → { v: 1, iv, ct, a: instant ms }
  *   diary:timeline    zset    entry id, scored by its instant
+ *   diary:bytes       string  ciphertext bytes the entries hold, for the size cap
  *   diary:agents      hash    agent id → { v, hash, wrap, label, tz, at }
  *   diary:agent-used  hash    agent id → last use ms
  *
@@ -31,13 +32,21 @@ const RECOVERY = 'diary:recovery';
 const KEYS = 'diary:keys';
 const ENTRIES = 'diary:entries';
 const TIMELINE = 'diary:timeline';
+const BYTES = 'diary:bytes';
 const AGENTS = 'diary:agents';
 const AGENT_USED = 'diary:agent-used';
 
 /** Entries the diary holds at most: a bound on what a leaked link can pile up. */
 export const DIARY_ENTRIES_MAX = 100_000;
+/**
+ * Ciphertext bytes the entries may hold together. The same Redis holds the
+ * CMS login and every rate limit, so a leaked link must not be able to fill
+ * it; years of daily writing take a few megabytes.
+ */
+export const DIARY_BYTES_MAX = 64 * 1024 * 1024;
 
 export type StoredEntry = z.output<typeof diaryStoredEntrySchema>;
+/** A stored entry as served; one whose stored value is malformed is left out. */
 export type ListedEntry = { id: string } & StoredEntry;
 export type AgentRecord = z.output<typeof diaryAgentRecordSchema>;
 export type ListedAgent = { id: string; used: number | null } & AgentRecord;
@@ -50,19 +59,10 @@ export class DiaryDataError extends Error {
   }
 }
 
-class DiaryUnavailableError extends Error {
-  constructor() {
-    super('Upstash Redis is not configured — the diary is unavailable');
-    this.name = 'DiaryUnavailableError';
-  }
-}
-
-export function isDiaryUnavailable(err: unknown): boolean {
-  return err instanceof DiaryUnavailableError;
-}
-
 function db() {
-  if (!redis) throw new DiaryUnavailableError();
+  if (!redis) {
+    throw new Error('Upstash Redis is not configured — the diary is unavailable');
+  }
   return redis;
 }
 
@@ -92,12 +92,13 @@ function safeJson(text: string): unknown {
 /**
  * Creates the diary: the recovery record and the first passkey's wrap, in one
  * script, only if no diary exists. The first unlock wins; a later init can
- * never replace the data key everything is encrypted under.
+ * never replace the data key everything is encrypted under, even if the
+ * recovery record alone went missing while wraps or entries remain.
  */
 export const INIT_LUA = `
-if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+if redis.call('EXISTS', KEYS[1], KEYS[2], KEYS[3]) > 0 then return 0 end
 redis.call('SET', KEYS[1], ARGV[3])
-redis.call('HSET', KEYS[2], ARGV[1], ARGV[2])
+redis.call('HSETNX', KEYS[2], ARGV[1], ARGV[2])
 return 1
 `;
 
@@ -108,26 +109,46 @@ return redis.call('HSETNX', KEYS[2], ARGV[1], ARGV[2])
 `;
 
 /**
- * Adds an entry under a fresh id: -1 no diary, -2 full, -3 another entry has
- * this instant, 0 id taken, 1 added. The hash and the timeline change together
- * or not at all. Instants are unique so the timeline pages exactly by them.
+ * Adds an entry under a fresh id: -1 no diary, -2 full, -3 no free instant,
+ * 0 id taken, 1 added. Instants are unique so the timeline pages exactly by
+ * them: when another entry has this instant (two entries "at 7:30 pm"), the
+ * entry takes the first free millisecond within ARGV[6] after it; its sealed
+ * text and displayed time are unchanged. ARGV[2] is the stored JSON without
+ * its closing brace; the script appends the instant it chose. The hash, the
+ * timeline and the byte count change together or not at all.
  */
 export const ADD_ENTRY_LUA = `
 if redis.call('EXISTS', KEYS[1]) == 0 then return -1 end
 if redis.call('ZCARD', KEYS[3]) >= tonumber(ARGV[4]) then return -2 end
-if redis.call('ZCOUNT', KEYS[3], ARGV[3], ARGV[3]) > 0 then return -3 end
-if redis.call('HSETNX', KEYS[2], ARGV[1], ARGV[2]) == 0 then return 0 end
-redis.call('ZADD', KEYS[3], ARGV[3], ARGV[1])
+if tonumber(redis.call('GET', KEYS[4]) or '0') + #ARGV[2] > tonumber(ARGV[5]) then return -2 end
+if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 1 then return 0 end
+local want = tonumber(ARGV[3])
+local at = want
+local taken = redis.call('ZRANGEBYSCORE', KEYS[3], want, want + tonumber(ARGV[6]), 'WITHSCORES')
+for i = 2, #taken, 2 do
+  local score = tonumber(taken[i])
+  if score > at then break end
+  if score == at then at = at + 1 end
+end
+if at > want + tonumber(ARGV[6]) then return -3 end
+local value = ARGV[2] .. ',"a":' .. string.format('%.0f', at) .. '}'
+redis.call('HSET', KEYS[2], ARGV[1], value)
+redis.call('ZADD', KEYS[3], at, ARGV[1])
+redis.call('INCRBY', KEYS[4], #value)
 return 1
 `;
 
 /** How far (ms) an entry's instant may move to make room for another at the same instant. */
 const NUDGE_MAX = 1000;
 
-/** Removes an entry from both keys: 1 removed, 0 there was none. */
+/** Removes an entry from all three keys: 1 removed, 0 there was none. */
 export const DELETE_ENTRY_LUA = `
+local value = redis.call('HGET', KEYS[1], ARGV[1])
 redis.call('ZREM', KEYS[2], ARGV[1])
-return redis.call('HDEL', KEYS[1], ARGV[1])
+if not value then return 0 end
+redis.call('HDEL', KEYS[1], ARGV[1])
+redis.call('DECRBY', KEYS[3], #value)
+return 1
 `;
 
 /** Adds an agent connection: -1 no diary, -2 at the limit, 0 id taken, 1 added. */
@@ -154,7 +175,7 @@ export async function initDiary(
 ): Promise<'created' | 'exists'> {
   const result = await db().eval(
     INIT_LUA,
-    [RECOVERY, KEYS],
+    [RECOVERY, KEYS, TIMELINE],
     [cid, JSON.stringify(wrap), JSON.stringify(recovery)]
   );
   return result === 1 ? 'created' : 'exists';
@@ -171,60 +192,96 @@ export async function linkKey(
 }
 
 /**
- * Stores a sealed entry. When another entry already has instant `a` (two
- * entries "at 7:30 pm"), this one moves a millisecond later until it fits:
- * the sealed text and its displayed time are unchanged.
+ * Stores a sealed entry at instant `a`, or the first free millisecond after
+ * it. Refused before Redis sees it when its ciphertext is larger than a read
+ * may accept, so one stored entry can never make the diary unreadable.
  */
 export async function addEntry(
   id: string,
   a: number,
   sealed: Sealed
-): Promise<'added' | 'exists' | 'full' | 'uninitialized'> {
-  for (let at = a; at <= a + NUDGE_MAX; at++) {
-    const value: StoredEntry = { v: 1, iv: sealed.iv, ct: sealed.ct, a: at };
-    const result = await db().eval(
-      ADD_ENTRY_LUA,
-      [RECOVERY, ENTRIES, TIMELINE],
-      [id, JSON.stringify(value), String(at), String(DIARY_ENTRIES_MAX)]
-    );
-    if (result === -3) continue;
-    if (result === 1) return 'added';
-    if (result === 0) return 'exists';
-    if (result === -2) return 'full';
-    return 'uninitialized';
-  }
-  return 'full';
+): Promise<'added' | 'exists' | 'too-long' | 'busy' | 'full' | 'uninitialized'> {
+  const value: StoredEntry = { v: 1, iv: sealed.iv, ct: sealed.ct, a };
+  if (!diaryStoredEntrySchema.safeParse(value).success) return 'too-long';
+  const open = JSON.stringify({ v: 1, iv: sealed.iv, ct: sealed.ct }).slice(0, -1);
+  const result = await db().eval(
+    ADD_ENTRY_LUA,
+    [RECOVERY, ENTRIES, TIMELINE, BYTES],
+    [
+      id,
+      open,
+      String(a),
+      String(DIARY_ENTRIES_MAX),
+      String(DIARY_BYTES_MAX),
+      String(NUDGE_MAX),
+    ]
+  );
+  if (result === 1) return 'added';
+  if (result === 0) return 'exists';
+  if (result === -2) return 'full';
+  if (result === -3) return 'busy';
+  return 'uninitialized';
 }
 
 export async function deleteEntry(id: string): Promise<boolean> {
-  return (await db().eval(DELETE_ENTRY_LUA, [ENTRIES, TIMELINE], [id])) === 1;
+  return (await db().eval(DELETE_ENTRY_LUA, [ENTRIES, TIMELINE, BYTES], [id])) === 1;
 }
 
-/** The stored entries for `ids`, in that order; ids with no entry are skipped. */
+/** A stored entry, or null when its value is malformed: one bad record never hides the rest. */
+function listed(id: string, value: unknown): ListedEntry | null {
+  const raw = typeof value === 'string' ? safeJson(value) : value;
+  const result = diaryStoredEntrySchema.safeParse(raw);
+  return result.success ? { id, ...result.data } : null;
+}
+
+/** The stored entries for `ids`, in that order; ids with no readable entry are skipped. */
 async function entriesFor(ids: string[]): Promise<ListedEntry[]> {
   if (ids.length === 0) return [];
   const values = (await db().hmget<Record<string, unknown>>(ENTRIES, ...ids)) ?? {};
-  return ids.flatMap((id) =>
-    values[id] == null
-      ? []
-      : [{ id, ...parse(diaryStoredEntrySchema, values[id], `entry ${id}`) }]
-  );
+  return ids.flatMap((id) => {
+    const entry = values[id] == null ? null : listed(id, values[id]);
+    return entry ? [entry] : [];
+  });
 }
 
-/** Up to `limit` entries dated before `before` (ms, exclusive), newest first. */
+/**
+ * Ciphertext a timeline page carries at most, so a page of long entries
+ * stays well under the platform's response size limit.
+ */
+const PAGE_BYTES_MAX = 2_000_000;
+
+/**
+ * Up to `limit` entries dated before `before` (ms, exclusive), newest first,
+ * and at most PAGE_BYTES_MAX of ciphertext (never fewer than one entry).
+ * `next` is where the following page starts, or null on the last page; it
+ * comes from the timeline itself, so skipped or just-deleted entries never
+ * end the paging early.
+ */
 export async function listTimeline(opts: {
   before?: number;
   limit: number;
-}): Promise<ListedEntry[]> {
+}): Promise<{ entries: ListedEntry[]; next: number | null }> {
   const max: '+inf' | `(${number}` =
     opts.before === undefined ? '+inf' : `(${opts.before}`;
-  const ids = await db().zrange<string[]>(TIMELINE, max, '-inf', {
+  const flat = await db().zrange<(string | number)[]>(TIMELINE, max, '-inf', {
     byScore: true,
     rev: true,
     offset: 0,
     count: opts.limit,
+    withScores: true,
   });
-  return entriesFor(ids);
+  const ids: string[] = [];
+  for (let i = 0; i < flat.length; i += 2) ids.push(String(flat[i]));
+  const entries = await entriesFor(ids);
+  let bytes = 0;
+  for (let i = 0; i < entries.length; i++) {
+    bytes += entries[i].ct.length;
+    if (bytes > PAGE_BYTES_MAX && i > 0) {
+      return { entries: entries.slice(0, i), next: entries[i - 1].a };
+    }
+  }
+  const next = ids.length === opts.limit ? Number(flat[flat.length - 1]) : null;
+  return { entries, next };
 }
 
 /** Entries dated in [start, end) ms, oldest first, at most `limit`. */
@@ -252,14 +309,14 @@ export async function instantsBetween(start: number, end: number): Promise<numbe
   return out;
 }
 
-/** Every entry, oldest first. */
+/** Every readable entry, oldest first. */
 export async function allEntries(): Promise<ListedEntry[]> {
   const all = (await db().hgetall<Record<string, unknown>>(ENTRIES)) ?? {};
   return Object.entries(all)
-    .map(([id, value]) => ({
-      id,
-      ...parse(diaryStoredEntrySchema, value, `entry ${id}`),
-    }))
+    .flatMap(([id, value]) => {
+      const entry = listed(id, value);
+      return entry ? [entry] : [];
+    })
     .sort((x, y) => x.a - y.a || (x.id < y.id ? -1 : 1));
 }
 

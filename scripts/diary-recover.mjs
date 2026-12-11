@@ -15,8 +15,8 @@
 //
 // Run it only through the secrets catalog, so the private key never reaches a
 // terminal, a file or a log: `secrets run` with env
-// DIARY_RECOVERY_PRIVATE_KEY mapped to the catalog secret
-// vedant-to-diary-recovery-key, argv
+// DIARY_RECOVERY_PRIVATE_KEY mapped to the recovery key's catalog secret
+// (named in docs/diary.md, "Recovery runbook"), argv
 //   ["node","scripts/diary-recover.mjs","/tmp/diary.json","<out-dir outside any checkout>"]
 //
 // The repo is public, so the out dir must be outside it and outside any git

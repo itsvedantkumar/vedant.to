@@ -94,9 +94,10 @@ export function wallToMs(local: string, tz: string): number {
   return fits.length ? Math.min(...fits) : before;
 }
 
-/** [start, end) of `day` in `tz`, in epoch ms. */
+/** [start, end) of `day` in `tz`, in epoch ms; the last day, 9999-12-31, ends 24 h later. */
 export function dayBounds(day: string, tz: string): [number, number] {
   const start = wallToMs(`${day}T00:00`, tz);
+  if (day === '9999-12-31') return [start, start + 86_400_000];
   const next = new Date(`${day}T00:00:00Z`);
   next.setUTCDate(next.getUTCDate() + 1);
   return [start, wallToMs(`${next.toISOString().slice(0, 10)}T00:00`, tz)];

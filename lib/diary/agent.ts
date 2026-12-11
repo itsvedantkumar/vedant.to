@@ -122,8 +122,9 @@ export async function authenticateAgent(token: string): Promise<AgentContext | n
 
 // Requests per IP before any lookup: caps the store commands a stranger spends.
 const ipLimit = makeRatelimit('diary-agent-ip', 120, '10 m');
-// Requests per connection: a busy agent stays well under it.
-const agentLimit = makeRatelimit('diary-agent', 300, '10 m');
+// Requests per connection: a busy agent stays well under it, and a leaked
+// link can't spend the store's monthly command quota in days.
+const agentLimit = makeRatelimit('diary-agent', 60, '10 m');
 // What a leaked link can do before the owner turns it off.
 const ADDS_PER_HOUR = 200;
 const DELETES_PER_DAY = 20;
@@ -288,6 +289,24 @@ async function openEntry(ctx: AgentContext, entry: ListedEntry): Promise<OpenedE
   return { id: entry.id, day, time, unreadable: true };
 }
 
+/**
+ * Entry text one tool result carries at most. Results are sent twice (text
+ * and structured) and JSON can escape a character to 6 bytes; this keeps
+ * the worst case well under the platform's response size limit.
+ */
+const OUTPUT_TEXT_MAX = 250_000;
+
+/** The longest prefix of `entries` whose text fits OUTPUT_TEXT_MAX; never empty when `entries` isn't. */
+function withinBudget(entries: OpenedEntry[]): OpenedEntry[] {
+  let total = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    total += 'text' in entry ? entry.text.length : 0;
+    if (total > OUTPUT_TEXT_MAX && i > 0) return entries.slice(0, i);
+  }
+  return entries;
+}
+
 /** Entries as an LLM reads them: a heading per day, then time, id, via and text. */
 function renderEntries(entries: OpenedEntry[]): string {
   const lines: string[] = [];
@@ -344,6 +363,16 @@ async function addEntryTool(
     ms,
     await seal(ctx.key, JSON.stringify(plain), entryAad(id))
   );
+  if (result === 'too-long') {
+    return toolError(
+      'The entry is too long once encrypted (unusual control characters count six times); nothing was saved. Split it or remove them.'
+    );
+  }
+  if (result === 'busy') {
+    return toolError(
+      'Another entry already holds every millisecond near that time; nothing was saved. Use a slightly different "at".'
+    );
+  }
   if (result === 'full') return toolError('The diary is full; nothing was saved.');
   if (result === 'uninitialized')
     return toolError('The diary is not set up; nothing was saved.');
@@ -372,8 +401,9 @@ async function readEntriesTool(
     dayBounds(to, ctx.tz)[1],
     limit + 1
   );
-  const more = listed.length > limit;
-  const entries = await Promise.all(listed.slice(0, limit).map((e) => openEntry(ctx, e)));
+  const opened = await Promise.all(listed.slice(0, limit).map((e) => openEntry(ctx, e)));
+  const entries = withinBudget(opened);
+  const more = listed.length > entries.length;
   const range = from === to ? from : `${from} to ${to}`;
   const text =
     entries.length === 0
@@ -423,21 +453,34 @@ async function searchTool(
   const all = await allEntries();
   const found: OpenedEntry[] = [];
   let unreadable = 0;
-  for (let end = all.length; end > 0 && found.length < limit; end -= SEARCH_BATCH) {
+  let truncated = false;
+  for (
+    let end = all.length;
+    end > 0 && found.length < limit && !truncated;
+    end -= SEARCH_BATCH
+  ) {
     const batch = all.slice(Math.max(0, end - SEARCH_BATCH), end).reverse();
     for (const e of await Promise.all(batch.map((entry) => openEntry(ctx, entry)))) {
       if ('unreadable' in e) unreadable++;
       else if (e.text.toLowerCase().includes(query) && found.length < limit)
         found.push(e);
     }
+    const fit = withinBudget(found).length;
+    if (fit < found.length) {
+      found.length = fit;
+      truncated = true;
+    }
   }
   const skipped = unreadable
     ? `\n(${unreadable} entries could not be decrypted and were skipped.)`
     : '';
+  const cut = truncated
+    ? '\n(More entries match than fit in one answer; search for something more specific.)'
+    : '';
   const text =
     found.length === 0
       ? `No entries contain "${args.query}".${skipped}`
-      : `${found.length} entries contain "${args.query}", newest first:\n${renderEntries(found)}${skipped}`;
+      : `${found.length} entries contain "${args.query}", newest first:\n${renderEntries(found)}${cut}${skipped}`;
   return {
     content: [{ type: 'text', text }],
     structuredContent: { timeZone: ctx.tz, entries: found },

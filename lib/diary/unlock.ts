@@ -1,13 +1,16 @@
 /**
- * The browser half of a diary unlock (docs/diary.md). One passkey assertion
- * does two jobs: the server verifies it and mints the diary session, and its
- * PRF output, which never leaves this page, unlocks the data key.
+ * The browser half of the diary's passkeys (docs/diary.md). One passkey
+ * assertion does two jobs: the server verifies it and mints the diary
+ * session, and its PRF output, which never leaves this page, unlocks the
+ * data key. Adding a passkey is a registration that must report PRF enabled.
  */
 
-import { startAuthentication } from '@simplewebauthn/browser';
+import { startAuthentication, startRegistration } from '@simplewebauthn/browser';
 import type {
   AuthenticationResponseJSON,
+  PublicKeyCredentialCreationOptionsJSON,
   PublicKeyCredentialRequestOptionsJSON,
+  RegistrationResponseJSON,
 } from '@simplewebauthn/browser';
 import { PRF_SALT, type KeyWrap } from '@/lib/diary/crypto.mjs';
 
@@ -36,6 +39,30 @@ export function toServerAssertion(
   response: AuthenticationResponseJSON
 ): AuthenticationResponseJSON {
   return { ...response, clientExtensionResults: {} };
+}
+
+/**
+ * The registration as the server receives it: of its extension outputs only
+ * whether PRF is enabled, which decides whether the server saves it.
+ */
+export function toServerRegistration(
+  response: RegistrationResponseJSON
+): RegistrationResponseJSON {
+  const { clientExtensionResults } = response as unknown as WithPrfResults;
+  const enabled = clientExtensionResults.prf?.enabled === true;
+  return {
+    ...response,
+    clientExtensionResults: {
+      prf: { enabled },
+    } as RegistrationResponseJSON['clientExtensionResults'],
+  };
+}
+
+const SETUP_FRAGMENT = /^#setup=([A-Za-z0-9_-]{43})$/;
+
+/** The setup code in a `#setup=<code>` fragment, or null. */
+export function readSetupFragment(hash: string): string | null {
+  return SETUP_FRAGMENT.exec(hash)?.[1] ?? null;
 }
 
 export type UnlockFailure = 'no-passkeys' | 'cancelled' | 'refused' | 'unavailable';
@@ -68,24 +95,35 @@ export type Unlocked = {
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 
+const ceremonyFailure = (err: unknown) => {
+  const name = err instanceof Error ? err.name : '';
+  return name === 'NotAllowedError' || name === 'AbortError' ? 'cancelled' : 'refused';
+};
+
 /**
  * Runs the passkey ceremony against /api/diary/unlock/*. On success the diary
  * session cookie is set; the caller decides what the PRF output unlocks.
+ * `credential` (a credential id) offers that one passkey alone.
  */
-export async function passkeyUnlock(): Promise<Unlocked> {
+export async function passkeyUnlock(credential?: string): Promise<Unlocked> {
   let optionsRes: Response;
   try {
     optionsRes = await fetch('/api/diary/unlock/options', {
       method: 'POST',
       headers: JSON_HEADERS,
-      body: '{}',
+      body: JSON.stringify(credential ? { credential } : {}),
     });
   } catch {
     throw new UnlockError('unavailable');
   }
   if (optionsRes.status === 409) throw new UnlockError('no-passkeys');
   if (!optionsRes.ok) throw new UnlockError('unavailable');
-  const options = (await optionsRes.json()) as PublicKeyCredentialRequestOptionsJSON;
+  let options: PublicKeyCredentialRequestOptionsJSON;
+  try {
+    options = await optionsRes.json();
+  } catch {
+    throw new UnlockError('unavailable');
+  }
 
   let response: AuthenticationResponseJSON;
   try {
@@ -99,32 +137,128 @@ export async function passkeyUnlock(): Promise<Unlocked> {
       },
     });
   } catch (err) {
-    const name = err instanceof Error ? err.name : '';
-    throw new UnlockError(
-      name === 'NotAllowedError' || name === 'AbortError' ? 'cancelled' : 'refused'
-    );
+    throw new UnlockError(ceremonyFailure(err));
   }
 
   const prf = prfOutput(response);
-  let verifyRes: Response;
+  let body: Omit<Unlocked, 'prf'>;
   try {
-    verifyRes = await fetch('/api/diary/unlock/verify', {
+    const verifyRes = await fetch('/api/diary/unlock/verify', {
       method: 'POST',
       headers: JSON_HEADERS,
       body: JSON.stringify(toServerAssertion(response)),
     });
-  } catch {
-    throw new UnlockError('unavailable');
+    if (verifyRes.status >= 400 && verifyRes.status < 500) {
+      throw new UnlockError('refused');
+    }
+    if (!verifyRes.ok) throw new UnlockError('unavailable');
+    body = await verifyRes.json();
+  } catch (err) {
+    throw err instanceof UnlockError ? err : new UnlockError('unavailable');
   }
-  if (verifyRes.status >= 400 && verifyRes.status < 500) throw new UnlockError('refused');
-  if (!verifyRes.ok) throw new UnlockError('unavailable');
-  const body = (await verifyRes.json()) as Omit<Unlocked, 'prf'>;
   return {
     credential: body.credential,
     initialized: body.initialized,
     wrap: body.wrap,
     prf,
   };
+}
+
+/**
+ * Why adding a passkey failed, in the page's words (components/diary/notice).
+ * 'unlock-again' is the one the caller acts on: a fresh unlock, then retry.
+ */
+export type EnrollFailure =
+  | 'cancelled'
+  | 'refused'
+  | 'unavailable'
+  | 'ended'
+  | 'unlock-again'
+  | 'enroll-no-prf'
+  | 'enroll-exists'
+  | 'enroll-full'
+  | 'setup-expired'
+  | 'setup-used';
+
+export class EnrollError extends Error {
+  readonly reason: EnrollFailure;
+  constructor(reason: EnrollFailure) {
+    super(reason);
+    this.reason = reason;
+    this.name = 'EnrollError';
+  }
+}
+
+/** What an /api/diary/enroll/* refusal means, from its status and error. */
+export function enrollFailure(status: number, error: unknown): EnrollFailure {
+  if (status === 400) return error === 'no prf' ? 'enroll-no-prf' : 'refused';
+  if (status === 401) {
+    if (error === 'unlock again') return 'unlock-again';
+    return error === 'setup code expired' ? 'setup-expired' : 'ended';
+  }
+  if (status === 409) {
+    if (error === 'diary already has a passkey') return 'setup-used';
+    return error === 'too many passkeys' ? 'enroll-full' : 'enroll-exists';
+  }
+  return status >= 400 && status < 429 ? 'refused' : 'unavailable';
+}
+
+/** The `error` a diary route answered with, or null. */
+export async function errorOf(res: Response): Promise<unknown> {
+  return res
+    .json()
+    .then((b: { error?: unknown }) => b.error)
+    .catch(() => null);
+}
+
+async function refusal(res: Response): Promise<EnrollError> {
+  return new EnrollError(enrollFailure(res.status, await errorOf(res)));
+}
+
+/**
+ * Makes a diary passkey through /api/diary/enroll/*: with `setup`, the first
+ * one; without, another, authorised by the open diary's session. Returns its
+ * credential id. Mints no session: the caller unlocks with it next.
+ */
+export async function passkeyEnroll(setup?: string): Promise<string> {
+  const auth = setup ? { setup } : {};
+  let options: PublicKeyCredentialCreationOptionsJSON;
+  try {
+    const res = await fetch('/api/diary/enroll/options', {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify(auth),
+    });
+    if (!res.ok) throw await refusal(res);
+    options = await res.json();
+  } catch (err) {
+    throw err instanceof EnrollError ? err : new EnrollError('unavailable');
+  }
+
+  let response: RegistrationResponseJSON;
+  try {
+    // The options carry `extensions: {prf: {}}`, which startRegistration
+    // passes to navigator.credentials.create untouched.
+    response = await startRegistration({ optionsJSON: options });
+  } catch (err) {
+    throw new EnrollError(
+      err instanceof Error && err.name === 'InvalidStateError'
+        ? 'enroll-exists'
+        : ceremonyFailure(err)
+    );
+  }
+
+  try {
+    const res = await fetch('/api/diary/enroll/verify', {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ ...auth, response: toServerRegistration(response) }),
+    });
+    if (!res.ok) throw await refusal(res);
+  } catch (err) {
+    throw err instanceof EnrollError ? err : new EnrollError('unavailable');
+  }
+  return response.id;
 }
 
 /** Ends the diary session; best effort, also from pagehide (keepalive). */

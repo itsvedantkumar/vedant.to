@@ -8,7 +8,7 @@
 import { after, before, beforeEach, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import type * as Store from '@/lib/diary/store';
-import { DIARY_AGENTS_MAX } from '@/lib/validation';
+import { DIARY_AGENTS_MAX, DIARY_ENTRY_CT_MAX } from '@/lib/validation';
 import {
   redisMissing,
   startLocalUpstash,
@@ -76,6 +76,18 @@ describe(
       assert.equal(await store.getKeyWrap(OTHER), null);
     });
 
+    test('init never runs over wraps or entries left without a recovery record', async () => {
+      await local.raw.send(['HSET', 'diary:keys', CID, JSON.stringify(wrap('A'))]);
+      assert.equal(await store.initDiary(OTHER, wrap('B'), recovery('S')), 'exists');
+      assert.equal(await store.getRecovery(), null);
+      assert.equal(await store.getKeyWrap(OTHER), null);
+
+      await local.raw.send(['DEL', 'diary:keys']);
+      await local.raw.send(['ZADD', 'diary:timeline', '1000', id('a')]);
+      assert.equal(await store.initDiary(CID, wrap('C'), recovery('T')), 'exists');
+      assert.equal(await store.getKeyWrap(CID), null);
+    });
+
     test('link adds a new passkey, never replaces one, and needs a diary', async () => {
       assert.equal(await store.linkKey(CID, wrap('A')), 'uninitialized');
       assert.equal(await store.getKeyWrap(CID), null);
@@ -109,24 +121,32 @@ describe(
       assert.equal(await local.raw.send(['HEXISTS', 'diary:entries', id('a')]), 0);
       assert.equal(await local.raw.send(['ZSCORE', 'diary:timeline', id('a')]), null);
       assert.equal(await store.deleteEntry(id('a')), false);
-      assert.deepEqual(await store.listTimeline({ limit: 10 }), []);
+      assert.deepEqual(await store.listTimeline({ limit: 10 }), {
+        entries: [],
+        next: null,
+      });
+      assert.equal(await local.raw.send(['GET', 'diary:bytes']), '0');
     });
 
     test('a full diary refuses the next entry and stores nothing of it', async () => {
       await store.initDiary(CID, wrap(), recovery());
-      // The real cap is 100 000; the script takes it as ARGV[4], so 2 here.
-      const add = (c: string, a: number) =>
+      // The real caps are 100 000 entries and 64 MiB; the script takes them as
+      // ARGV[4] and ARGV[5].
+      const add = (c: string, a: number, max = '2', bytes = '1000000') =>
         local.raw.send([
           'EVAL',
           store.ADD_ENTRY_LUA,
-          '3',
+          '4',
           'diary:recovery',
           'diary:entries',
           'diary:timeline',
+          'diary:bytes',
           id(c),
-          JSON.stringify({ v: 1, ...sealed(c), a }),
+          JSON.stringify({ v: 1, ...sealed(c) }).slice(0, -1),
           String(a),
-          '2',
+          max,
+          bytes,
+          '1000',
         ]);
       assert.equal(await add('a', 1_000), 1);
       assert.equal(await add('b', 2_000), 1);
@@ -136,10 +156,41 @@ describe(
       // Deleting one makes room again.
       await store.deleteEntry(id('a'));
       assert.equal(await add('c', 3_000), 1);
+      // The byte cap refuses too, before anything is written.
+      const held = Number(await local.raw.send(['GET', 'diary:bytes']));
+      assert.equal(await add('d', 4_000, '10', String(held + 10)), -2);
+      assert.equal(await local.raw.send(['HEXISTS', 'diary:entries', id('d')]), 0);
+      assert.equal(Number(await local.raw.send(['GET', 'diary:bytes'])), held);
       // With no diary the script refuses before the cap.
       await local.raw.send(['DEL', 'diary:recovery']);
-      assert.equal(await add('d', 4_000), -1);
+      assert.equal(await add('d', 4_000, '10'), -1);
       assert.equal(store.DIARY_ENTRIES_MAX, 100_000);
+      assert.equal(store.DIARY_BYTES_MAX, 64 * 1024 * 1024);
+    });
+
+    test('the byte count follows every add and delete', async () => {
+      await store.initDiary(CID, wrap(), recovery());
+      await store.addEntry(id('a'), 1_000, sealed('a'));
+      await store.addEntry(id('b'), 2_000, sealed('b'));
+      const stored = (await local.raw.send(['HVALS', 'diary:entries'])) as string[];
+      assert.equal(
+        Number(await local.raw.send(['GET', 'diary:bytes'])),
+        stored.reduce((n, v) => n + Buffer.byteLength(v), 0)
+      );
+      await store.deleteEntry(id('a'));
+      await store.deleteEntry(id('b'));
+      assert.equal(await local.raw.send(['GET', 'diary:bytes']), '0');
+    });
+
+    test('an entry too long for the read schema is refused before Redis', async () => {
+      await store.initDiary(CID, wrap(), recovery());
+      const huge = { iv: b64(16, 'h'), ct: b64(DIARY_ENTRY_CT_MAX + 1, 'h') };
+      assert.equal(await store.addEntry(id('h'), 1_000, huge), 'too-long');
+      assert.equal(await local.raw.send(['EXISTS', 'diary:entries', 'diary:bytes']), 0);
+      // The longest allowed one is stored and reads back.
+      const max = { iv: b64(16, 'm'), ct: b64(DIARY_ENTRY_CT_MAX, 'm') };
+      assert.equal(await store.addEntry(id('m'), 1_000, max), 'added');
+      assert.deepEqual(ids((await store.listTimeline({ limit: 10 })).entries), [id('m')]);
     });
 
     test('the timeline is newest first, and `before` is exclusive', async () => {
@@ -153,64 +204,111 @@ describe(
       ] as const) {
         await store.addEntry(id(c), a, sealed(c));
       }
-      assert.deepEqual(ids(await store.listTimeline({ limit: 10 })), [
+      const page = async (opts: { before?: number; limit: number }) =>
+        ids((await store.listTimeline(opts)).entries);
+      assert.deepEqual(await page({ limit: 10 }), [
         id('e'),
         id('d'),
         id('c'),
         id('b'),
         id('a'),
       ]);
-      assert.deepEqual(ids(await store.listTimeline({ limit: 2 })), [id('e'), id('d')]);
-      assert.deepEqual(ids(await store.listTimeline({ before: 4_000, limit: 2 })), [
-        id('c'),
-        id('b'),
-      ]);
-      assert.deepEqual(ids(await store.listTimeline({ before: 1_000, limit: 2 })), []);
-      const [first] = await store.listTimeline({ limit: 1 });
-      assert.deepEqual(first, { id: id('e'), v: 1, ...sealed('e'), a: 5_000 });
+      assert.deepEqual(await page({ limit: 2 }), [id('e'), id('d')]);
+      assert.deepEqual(await page({ before: 4_000, limit: 2 }), [id('c'), id('b')]);
+      assert.deepEqual(await page({ before: 1_000, limit: 2 }), []);
+      const first = await store.listTimeline({ limit: 1 });
+      assert.deepEqual(first, {
+        entries: [{ id: id('e'), v: 1, ...sealed('e'), a: 5_000 }],
+        next: 5_000,
+      });
+      // A page that holds the rest says so.
+      assert.equal((await store.listTimeline({ before: 2_000, limit: 2 })).next, null);
     });
 
-    test('entries at the same instant all land, a millisecond apart', async () => {
+    test('a page stops at its byte budget and the next one picks up after it', async () => {
       await store.initDiary(CID, wrap(), recovery());
-      // The script itself refuses a taken instant.
+      const big = (c: string) => ({ iv: b64(16, c), ct: b64(DIARY_ENTRY_CT_MAX, c) });
+      const letters = 'abcdefghijklmnop';
+      for (let i = 0; i < letters.length; i++) {
+        await store.addEntry(id(letters[i]), 1_000 * (i + 1), big(letters[i]));
+      }
+      const seen: string[] = [];
+      let before: number | undefined;
+      for (;;) {
+        const { entries, next } = await store.listTimeline({ before, limit: 100 });
+        assert.ok(entries.reduce((n, e) => n + e.ct.length, 0) <= 2_000_000);
+        seen.push(...ids(entries));
+        if (next === null) break;
+        before = next;
+      }
+      assert.deepEqual(
+        seen,
+        [...letters].reverse().map((c) => id(c))
+      );
+    });
+
+    test('entries at the same instant all land, a millisecond apart, in one call', async () => {
+      await store.initDiary(CID, wrap(), recovery());
       await store.addEntry(id('a'), 1_000, sealed('a'));
-      assert.equal(
-        await local.raw.send([
+      // The script finds the first free millisecond itself, within ARGV[6].
+      const add = (c: string, nudge: string) =>
+        local.raw.send([
           'EVAL',
           store.ADD_ENTRY_LUA,
-          '3',
+          '4',
           'diary:recovery',
           'diary:entries',
           'diary:timeline',
-          id('z'),
-          JSON.stringify({ v: 1, ...sealed('z'), a: 1_000 }),
+          'diary:bytes',
+          id(c),
+          JSON.stringify({ v: 1, ...sealed(c) }).slice(0, -1),
           '1000',
           '10',
-        ]),
-        -3
-      );
+          '1000000',
+          nudge,
+        ]);
+      assert.equal(await add('z', '0'), -3);
       assert.equal(await local.raw.send(['HEXISTS', 'diary:entries', id('z')]), 0);
 
-      // addEntry moves the instant forward instead, ciphertext unchanged.
+      // addEntry moves the instant forward, ciphertext unchanged.
       assert.equal(await store.addEntry(id('b'), 1_000, sealed('b')), 'added');
       assert.equal(await store.addEntry(id('c'), 1_000, sealed('c')), 'added');
+      // A gap is filled first: 1_004 is taken, 1_003 is free.
+      await store.addEntry(id('d'), 1_004, sealed('d'));
+      assert.equal(await store.addEntry(id('e'), 1_000, sealed('e')), 'added');
       assert.deepEqual(await store.allEntries(), [
         { id: id('a'), v: 1, ...sealed('a'), a: 1_000 },
         { id: id('b'), v: 1, ...sealed('b'), a: 1_001 },
         { id: id('c'), v: 1, ...sealed('c'), a: 1_002 },
+        { id: id('e'), v: 1, ...sealed('e'), a: 1_003 },
+        { id: id('d'), v: 1, ...sealed('d'), a: 1_004 },
       ]);
       assert.equal(await local.raw.send(['ZSCORE', 'diary:timeline', id('b')]), '1001');
 
-      // Paging with `before` = the last entry's instant misses none of them.
+      // Paging with `next` misses none of them.
       const first = await store.listTimeline({ limit: 2 });
-      assert.deepEqual(ids(first), [id('c'), id('b')]);
-      assert.deepEqual(ids(await store.listTimeline({ before: first[1].a, limit: 2 })), [
-        id('a'),
-      ]);
+      assert.deepEqual(ids(first.entries), [id('d'), id('e')]);
+      assert.deepEqual(
+        ids((await store.listTimeline({ before: first.next ?? 0, limit: 10 })).entries),
+        [id('c'), id('b'), id('a')]
+      );
 
       // An id already stored is still 'exists', whatever instant it asks for.
       assert.equal(await store.addEntry(id('b'), 1_000, sealed('x')), 'exists');
-      assert.equal(await local.raw.send(['ZCARD', 'diary:timeline']), 3);
+      assert.equal(await local.raw.send(['ZCARD', 'diary:timeline']), 5);
+    });
+
+    test('when every nearby millisecond is taken, the entry is refused in one call', async () => {
+      await store.initDiary(CID, wrap(), recovery());
+      const pairs: string[] = [];
+      for (let ms = 1_000; ms <= 2_000; ms++) pairs.push(String(ms), `x${ms}`);
+      await local.raw.send(['ZADD', 'diary:timeline', ...pairs]);
+      assert.equal(await store.addEntry(id('b'), 1_000, sealed('b')), 'busy');
+      assert.equal(await local.raw.send(['HEXISTS', 'diary:entries', id('b')]), 0);
+      // One millisecond past the window is free.
+      await local.raw.send(['ZREM', 'diary:timeline', 'x2000']);
+      assert.equal(await store.addEntry(id('b'), 1_000, sealed('b')), 'added');
+      assert.equal(await local.raw.send(['ZSCORE', 'diary:timeline', id('b')]), '2000');
     });
 
     test('a range is oldest first, includes its start and excludes its end', async () => {
@@ -240,11 +338,14 @@ describe(
       ]);
     });
 
-    test('a malformed stored entry is refused, not served', async () => {
+    test('a malformed stored entry is left out; the rest are served', async () => {
+      await store.initDiary(CID, wrap(), recovery());
+      await store.addEntry(id('b'), 2_000, sealed('b'));
       await local.raw.send(['HSET', 'diary:entries', id('a'), '{"v":1,"iv":"bad"}']);
       await local.raw.send(['ZADD', 'diary:timeline', '1000', id('a')]);
-      await assert.rejects(store.listTimeline({ limit: 10 }), /malformed/);
-      await assert.rejects(store.allEntries(), /malformed/);
+      assert.deepEqual(ids((await store.listTimeline({ limit: 10 })).entries), [id('b')]);
+      assert.deepEqual(ids(await store.allEntries()), [id('b')]);
+      assert.deepEqual(ids((await store.exportAll()).entries), [id('b')]);
     });
 
     test('agents need a diary, never share an id, and stop at the limit', async () => {

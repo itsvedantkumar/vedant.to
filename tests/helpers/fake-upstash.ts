@@ -266,9 +266,12 @@ export class FakeRedis {
     const diaryExists = () => this.strings.has(keys[0]);
     switch (script) {
       case diary.INIT_LUA: {
-        if (diaryExists()) return 0;
+        if (diaryExists() || this.hashes.has(keys[1]) || this.zsets.has(keys[2])) {
+          return 0;
+        }
         this.strings.set(keys[0], args[2]);
-        this.hash(keys[1]).set(args[0], args[1]);
+        const wraps = this.hash(keys[1]);
+        if (!wraps.has(args[0])) wraps.set(args[0], args[1]);
         return 1;
       }
       case diary.LINK_LUA: {
@@ -279,16 +282,23 @@ export class FakeRedis {
         return 1;
       }
       case diary.ADD_ENTRY_LUA: {
-        const [id, value, a, max] = args;
+        const [id, open, a, max, bytesMax, nudge] = args;
         if (!diaryExists()) return -1;
         const timeline = this.zsets.get(keys[2]) ?? new Map<string, number>();
         if (timeline.size >= Number(max)) return -2;
-        if ([...timeline.values()].includes(Number(a))) return -3;
+        const bytes = Number(this.strings.get(keys[3]) ?? 0);
+        if (bytes + Buffer.byteLength(open) > Number(bytesMax)) return -2;
         const entries = this.hash(keys[1]);
         if (entries.has(id)) return 0;
+        const taken = new Set(timeline.values());
+        let at = Number(a);
+        while (taken.has(at)) at++;
+        if (at > Number(a) + Number(nudge)) return -3;
+        const value = `${open},"a":${at}}`;
         entries.set(id, value);
-        timeline.set(id, Number(a));
+        timeline.set(id, at);
         this.zsets.set(keys[2], timeline);
+        this.strings.set(keys[3], String(bytes + Buffer.byteLength(value)));
         return 1;
       }
       case diary.DELETE_ENTRY_LUA: {
@@ -296,9 +306,13 @@ export class FakeRedis {
         timeline?.delete(args[0]);
         if (timeline?.size === 0) this.zsets.delete(keys[1]);
         const entries = this.hashes.get(keys[0]);
-        const removed = entries?.delete(args[0]) ?? false;
+        const value = entries?.get(args[0]);
+        if (value === undefined) return 0;
+        entries?.delete(args[0]);
         if (entries?.size === 0) this.hashes.delete(keys[0]);
-        return removed ? 1 : 0;
+        const bytes = Number(this.strings.get(keys[2]) ?? 0);
+        this.strings.set(keys[2], String(bytes - Buffer.byteLength(String(value))));
+        return 1;
       }
       case diary.ADD_AGENT_LUA: {
         const [id, record, max] = args;
