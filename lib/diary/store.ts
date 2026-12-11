@@ -99,13 +99,16 @@ function safeJson(text: string): unknown {
 
 /**
  * Creates the diary: the recovery record, the first passkey's wrap and the
- * manage proof's hash, in one script, only if no diary exists. The first
- * unlock wins; a later init can never replace the data key everything is
- * encrypted under, nor the proof hash, even if the recovery record alone went
- * missing while wraps, entries or the hash remain.
+ * manage proof's hash, in one script, only if no diary exists and the
+ * unlocking passkey is still current (a setup code may have replaced it since
+ * its session was checked). The first unlock wins; a later init can never
+ * replace the data key everything is encrypted under, nor the proof hash,
+ * even if the recovery record alone went missing while wraps, entries or the
+ * hash remain. 1 created, 0 exists, -1 that passkey is gone.
  */
 export const INIT_LUA = `
 if redis.call('EXISTS', KEYS[1], KEYS[2], KEYS[3], KEYS[4]) > 0 then return 0 end
+if redis.call('HEXISTS', KEYS[5], ARGV[1]) == 0 then return -1 end
 redis.call('SET', KEYS[1], ARGV[3])
 redis.call('HSETNX', KEYS[2], ARGV[1], ARGV[2])
 redis.call('SET', KEYS[4], ARGV[4])
@@ -189,9 +192,13 @@ export async function getManageHash(): Promise<string | null> {
   return typeof value === 'string' ? value : null;
 }
 
-/** Whether the first unlock has created the diary (its recovery record exists). */
+/**
+ * Whether the diary is created, by the same rule INIT_LUA refuses on: any of
+ * its recovery record, wraps, timeline or manage-proof hash exists.
+ * lib/diary/credentials.ts SAVE_CREDENTIAL_LUA checks the same keys.
+ */
 export async function diaryCreated(): Promise<boolean> {
-  return (await db().exists(RECOVERY)) > 0;
+  return (await db().exists(RECOVERY, KEYS, TIMELINE, MANAGE)) > 0;
 }
 
 export async function initDiary(
@@ -199,13 +206,14 @@ export async function initDiary(
   wrap: KeyWrap,
   recovery: RecoveryRecord,
   manageHash: string
-): Promise<'created' | 'exists'> {
+): Promise<'created' | 'exists' | 'gone'> {
   const result = await db().eval(
     INIT_LUA,
-    [RECOVERY, KEYS, TIMELINE, MANAGE],
+    [RECOVERY, KEYS, TIMELINE, MANAGE, CRED_CIDS],
     [cid, JSON.stringify(wrap), JSON.stringify(recovery), manageHash]
   );
-  return result === 1 ? 'created' : 'exists';
+  if (result === 1) return 'created';
+  return result === -1 ? 'gone' : 'exists';
 }
 
 export async function linkKey(

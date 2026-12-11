@@ -495,6 +495,22 @@ test('an agent writes through its link; the page reads it and the server holds o
     assert.ok(!body.includes('"prf"'));
   }
   assert.deepEqual(errors, []);
+
+  // Its passkey removed from another device while this one sat in the
+  // background: coming back to the page locks it.
+  await local.raw.send(['DEL', 'diary:cred-cids']);
+  const rechecked = page.waitForResponse((r) => r.url().endsWith('/api/diary/passkeys'));
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  assert.equal((await rechecked).status(), 401);
+  await page.getByText('your session ended. unlock again.').waitFor();
+  assert.equal(await page.getByRole('button', { name: 'lock', exact: true }).count(), 0);
+  assert.equal(await day.count(), 0);
+  const unexpected = errors.filter(
+    (e) =>
+      e !== '401 GET /api/diary/passkeys' &&
+      !/Failed to load resource: the server responded with a status of 401/.test(e)
+  );
+  assert.deepEqual(unexpected, []);
   await context.close();
 });
 

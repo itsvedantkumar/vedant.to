@@ -281,3 +281,16 @@ export function postLock(): void {
     keepalive: true,
   }).catch(() => {});
 }
+
+/**
+ * Whether the server has ended this page's session (its passkey removed or
+ * suspended from another device, say): one small GET, true only on 401.
+ * Offline or a server error says nothing about the session.
+ */
+export async function sessionEnded(): Promise<boolean> {
+  try {
+    return (await fetch('/api/diary/passkeys')).status === 401;
+  } catch {
+    return false;
+  }
+}

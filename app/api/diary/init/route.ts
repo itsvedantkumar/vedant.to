@@ -29,9 +29,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       parsed.data.recovery,
       parsed.data.manage
     );
-    return result === 'created'
-      ? diaryJson({ ok: true }, 201, auth.refresh)
-      : diaryJson({ error: 'already set up' }, 409, auth.refresh);
+    if (result === 'created') return diaryJson({ ok: true }, 201, auth.refresh);
+    // The passkey was replaced after its session was checked: this unlock is over.
+    if (result === 'gone') return diaryJson({ error: 'locked' }, 401, auth.refresh);
+    return diaryJson({ error: 'already set up' }, 409, auth.refresh);
   } catch (err) {
     return diaryUnavailable(err);
   }

@@ -39,8 +39,11 @@ const CIDS = 'diary:cred-cids';
 const STATE = 'diary:cred-state';
 /** lib/diary/store.ts's passkey wraps, keyed by credential hash. */
 const KEYS = 'diary:keys';
-/** lib/diary/store.ts's recovery record: it exists once the diary is created. */
-const RECOVERY = 'diary:recovery';
+/**
+ * lib/diary/store.ts's keys whose existence means the diary is created (the
+ * same four INIT_LUA and diaryCreated() check).
+ */
+const CREATED = ['diary:recovery', 'diary:keys', 'diary:timeline', 'diary:manage'];
 const setupKey = (hash: string) => `diary:setup:${hash}`;
 
 /** How long a setup code works. */
@@ -137,13 +140,21 @@ export async function linkedHashes(cids: string[]): Promise<Set<string>> {
 /**
  * Saves a passkey under its id, never over another: -1 refused because
  * `first` (a setup code's passkey) was asked and the diary is already
- * created, -2 at the limit, 0 id taken, 1 saved with its counter seeded, any
- * old state cleared and its credential hash current. Until the diary exists
- * a setup code may add a passkey even when one exists: a first passkey that
- * could not create the diary must not be a dead end.
+ * created (any of KEYS[4..7] exists), -2 at the limit, 0 id taken, 1 saved
+ * with its counter seeded, any old state cleared and its credential hash
+ * current.
+ *
+ * A setup code's passkey replaces every passkey made before the diary
+ * exists: so there is only ever one, a first passkey that could not create
+ * the diary is not a dead end, and a second CMS-session holder can neither
+ * plant a passkey that outlives creation nor fill the slots. The replaced
+ * passkeys open nothing yet, and their sessions end with their hashes.
  */
 export const SAVE_CREDENTIAL_LUA = `
-if ARGV[4] == '1' and redis.call('EXISTS', KEYS[4]) == 1 then return -1 end
+if ARGV[4] == '1' then
+  if redis.call('EXISTS', KEYS[4], KEYS[5], KEYS[6], KEYS[7]) > 0 then return -1 end
+  redis.call('DEL', KEYS[1], KEYS[2], KEYS[3])
+end
 if redis.call('HLEN', KEYS[1]) >= tonumber(ARGV[5]) then return -2 end
 if redis.call('HSETNX', KEYS[1], ARGV[1], ARGV[2]) == 0 then return 0 end
 redis.call('HDEL', KEYS[2], 'u:' .. ARGV[1], 's:' .. ARGV[1])
@@ -158,7 +169,7 @@ export async function saveDiaryCredential(
 ): Promise<'saved' | 'exists' | 'diary-exists' | 'full'> {
   const result = await db().eval(
     SAVE_CREDENTIAL_LUA,
-    [CREDS, STATE, CIDS, RECOVERY],
+    [CREDS, STATE, CIDS, ...CREATED],
     [
       rec.id,
       JSON.stringify(rec),

@@ -59,14 +59,17 @@ an hour, 20 deletes a day, 100 000 entries and 64 MiB of ciphertext in all.
   from the CMS: sign in, open `/auth/keystatic/diary` and choose `set up the diary passkey`;
   it opens the diary with a one-time code (10 minutes, in the URL fragment, which never
   reaches a server) and works only until the diary is created, which its first unlock
-  does. Until then a fresh code adds another passkey even on the same device, so a first
-  passkey whose unlock gave no PRF output is not a dead end (the page links back to the
-  setup page). More passkeys are added from inside the unlocked diary (`agents` →
-  `add another passkey`), which needs a passkey unlock from the last 5 minutes and the
-  manage proof; the page then unlocks once with the new passkey alone and wraps the data
-  key for it. Removing one needs the same, and is refused for the passkey this session
-  unlocked with and for the last wrap a current passkey holds (a wrap no passkey owns, or
-  a suspended passkey's, does not count).
+  does: until any of `diary:recovery`, `diary:keys`, `diary:timeline` or `diary:manage`
+  exists, the same keys init refuses over. Each setup code's passkey replaces every
+  passkey made before it (they open nothing yet, and their sessions end), so there is
+  only ever one before creation: a first passkey whose unlock gave no PRF output is not a
+  dead end (the page links back to the setup page), and another CMS-session holder can
+  neither plant a passkey that outlives creation nor fill the slots. More passkeys are
+  added from inside the unlocked diary (`agents` → `add another passkey`), which needs a
+  passkey unlock from the last 5 minutes and the manage proof; the page then unlocks once
+  with the new passkey alone and wraps the data key for it. Removing one needs the same,
+  and is refused for the passkey this session unlocked with and for the last wrap a
+  current passkey holds (a wrap no passkey owns, or a suspended passkey's, does not count).
   A passkey whose signature counter goes backwards is suspended: it opens nothing until
   removed. Removing or suspending a passkey ends every session it opened.
 - **Manage proof**: 32 bytes derived from the data key (HKDF, `diary/manage/v1`). The first
@@ -92,10 +95,11 @@ The browser session (`diary_session`) is separate from the CMS one: its own HMAC
 derived from `KEYSTATIC_SESSION_SECRET`, host-only, SameSite=Strict, 30 minutes sliding
 and 12 hours at most. Revoking CMS sessions also ends diary sessions. Every request checks
 the passkey that opened the session is still current (`diary:cred-cids`), so removing or
-suspending a diary passkey ends its sessions at once. The session alone reads ciphertext;
-whatever changes who can open the diary, or deletes, also needs the manage proof (see
-Keys). The page forgets the data key and the proof on reload, on `lock`, when the tab
-closes and after 15 idle minutes.
+suspending a diary passkey ends its sessions at once: a page still open with one locks
+the next time it talks to the diary, or comes back into view (it asks the server then).
+The session alone reads ciphertext; whatever changes who can open the diary, or deletes,
+also needs the manage proof (see Keys). The page forgets the data key and the proof on
+reload, on `lock`, when the tab closes and after 15 idle minutes.
 Connecting an agent, and adding or removing a passkey, needs a passkey unlock from the
 last 5 minutes.
 

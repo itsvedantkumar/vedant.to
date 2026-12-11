@@ -1380,7 +1380,7 @@ test('the first passkey: a setup code makes it, once, and no session comes with 
   await unlock(device);
 });
 
-test('until the diary is created a fresh setup code adds another passkey; after, nothing does', async () => {
+test('until the diary is created a fresh setup code replaces the passkey; after, nothing adds one', async () => {
   const first = dev.newAuthenticator(0);
   assert.equal((await addPasskey(first, { setup: await setupCode() })).status, 201);
 
@@ -1391,7 +1391,10 @@ test('until the diary is created a fresh setup code adds another passkey; after,
   assert.deepEqual(options.excludeCredentials, []);
   const second = dev.newAuthenticator(0);
   assert.equal((await addPasskey(second, { setup: fresh })).status, 201);
-  assert.equal((await diaryCreds.listDiaryCredentials()).length, 2);
+  assert.deepEqual(
+    (await diaryCreds.listDiaryCredentials()).map((c) => c.id),
+    [b64u(second.id)]
+  );
 
   // A code minted, and a registration started, before the diary existed.
   const early = await setupCode();
@@ -1416,7 +1419,68 @@ test('until the diary is created a fresh setup code adds another passkey; after,
   );
   assert.equal(verify409.status, 409);
   assert.deepEqual(await verify409.json(), { error: 'diary already set up' });
-  assert.equal((await diaryCreds.listDiaryCredentials()).length, 2);
+  assert.equal((await diaryCreds.listDiaryCredentials()).length, 1);
+});
+
+test('before the diary exists, a setup passkey evicts the one before it and ends its sessions', async () => {
+  const owner = dev.newAuthenticator(0);
+  assert.equal((await addPasskey(owner, { setup: await setupCode() })).status, 201);
+  const { session: ownerSession } = await unlock(owner);
+
+  // Someone else holding a CMS session sets up their own passkey.
+  const other = dev.newAuthenticator(0);
+  assert.equal((await addPasskey(other, { setup: await setupCode() })).status, 201);
+  assert.deepEqual(
+    (await diaryCreds.listDiaryCredentials()).map((c) => c.id),
+    [b64u(other.id)]
+  );
+  const ended = await listEntries(ownerSession);
+  assert.equal(ended.status, 401);
+  assert.deepEqual(await ended.json(), { error: 'locked' });
+  // So the evicted passkey's session cannot create the diary either.
+  const init = await initRoute.POST(
+    call('/api/diary/init', { body: {}, cookies: { diary_session: ownerSession } })
+  );
+  assert.equal(init.status, 401);
+
+  // However many setups run, there is one passkey, and the next setup works.
+  for (let i = 0; i < DIARY_PASSKEYS_MAX; i++) {
+    const res = await addPasskey(dev.newAuthenticator(0), { setup: await setupCode() });
+    assert.equal(res.status, 201);
+  }
+  assert.equal((await diaryCreds.listDiaryCredentials()).length, 1);
+  assert.equal(fake.hashes.get('diary:cred-cids')?.size, 1);
+});
+
+test('a diary missing only its recovery record still counts as created', async () => {
+  const { key } = await setUp(dev.newAuthenticator(0));
+  await storeEntry(key, 1_000, 'kept');
+  await fake.del('diary:recovery');
+
+  const mint = await mintSetup({ cookies: { ks_session: await cmsSession() } });
+  assert.equal(mint.status, 409);
+  const code = diaryCreds.newSetupCode();
+  await diaryCreds.putSetupCode(code);
+  const options = await enrollOptions({ setup: code });
+  assert.equal(options.status, 409);
+  assert.deepEqual(await options.json(), { error: 'diary already set up' });
+  const device = dev.newAuthenticator(0);
+  const saved = await diaryCreds.saveDiaryCredential(
+    {
+      id: b64u(device.id),
+      publicKey: b64u(device.cose),
+      counter: 0,
+      transports: ['internal'],
+      deviceType: 'multiDevice',
+      backedUp: true,
+      label: 'test',
+      createdAt: Date.now(),
+      prf: true,
+    },
+    { first: true }
+  );
+  assert.equal(saved, 'diary-exists');
+  assert.equal((await diaryCreds.listDiaryCredentials()).length, 1);
 });
 
 test('a wrong, malformed or expired setup code adds nothing', async () => {

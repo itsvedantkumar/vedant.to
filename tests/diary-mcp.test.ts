@@ -53,6 +53,7 @@ async function makeDiary(): Promise<Diary> {
   const raw = newDataKeyBytes();
   const { publicJwk } = await generateRecoveryKeyPair();
   const passkeyKek = await kekFromPrf(crypto.getRandomValues(new Uint8Array(32)));
+  await fake.hset('diary:cred-cids', { ['c'.repeat(43)]: 'passkey' });
   await store.initDiary(
     'c'.repeat(43),
     await wrapForPasskey(passkeyKek, raw, 'c'.repeat(43)),

@@ -34,10 +34,10 @@ function diaryUrlFor(req: NextRequest): string {
  * (docs/diary.md, "Passkeys"). Site host only, CMS session cookie only: the
  * enroll token, which exists to recover the CMS, never sets up the diary.
  * Refused once the diary exists (its first unlock created it); until then a
- * fresh code may add another passkey, so a first passkey that could not
- * create the diary is never a dead end. Only the code's SHA-256 is stored, for
- * SETUP_TTL_SEC; the code travels in the URL fragment, which no server or log
- * sees.
+ * fresh code may set up again (its passkey replaces the one before), so a
+ * first passkey that could not create the diary is never a dead end. Only
+ * the code's SHA-256 is stored, for SETUP_TTL_SEC; the code travels in the
+ * URL fragment, which no server or log sees.
  */
 export async function POST(req: NextRequest): Promise<NextResponse> {
   if (diaryOrigin(req)) return jsonError(404, 'not found');

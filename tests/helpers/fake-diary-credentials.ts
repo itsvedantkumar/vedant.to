@@ -14,9 +14,11 @@ export class FakeDiaryRedis extends FakeRedis {
       case creds.SAVE_CREDENTIAL_LUA: {
         this.calls.push('eval');
         const [id, value, counter, first, max, cid] = args;
-        const n = this.hashes.get(keys[0])?.size ?? 0;
-        if (first === '1' && this.strings.has(keys[3])) return -1;
-        if (n >= Number(max)) return -2;
+        if (first === '1') {
+          if ((await this.exists(...keys.slice(3, 7))) > 0) return -1;
+          await this.del(keys[0], keys[1], keys[2]);
+        }
+        if ((this.hashes.get(keys[0])?.size ?? 0) >= Number(max)) return -2;
         if (this.hashes.get(keys[0])?.has(id)) return 0;
         this.hsetRaw(keys[0], id, value);
         this.hashes.get(keys[1])?.delete(`u:${id}`);

@@ -271,7 +271,7 @@ export class FakeRedis {
     const diaryExists = () => this.strings.has(keys[0]);
     switch (script) {
       case diary.INIT_LUA: {
-        const [recovery, wraps, timeline, manage] = keys;
+        const [recovery, wraps, timeline, manage, cids] = keys;
         if (
           diaryExists() ||
           this.hashes.has(wraps) ||
@@ -280,6 +280,7 @@ export class FakeRedis {
         ) {
           return 0;
         }
+        if (!this.hashes.get(cids)?.has(args[0])) return -1;
         this.strings.set(recovery, args[2]);
         const hash = this.hash(wraps);
         if (!hash.has(args[0])) hash.set(args[0], args[1]);

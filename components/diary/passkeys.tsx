@@ -387,8 +387,8 @@ function PasskeyRow({
           }}
         >
           <span>
-            remove it? it stops opening the diary at once, and a device still open with it
-            locks.
+            remove it? it stops opening the diary at once. a device still open with it
+            locks the next time it&apos;s opened or talks to the diary.
           </span>
           <span className="flex items-baseline gap-x-4">
             <button

@@ -74,28 +74,54 @@ describe(
     const live = async (id: string) =>
       raw.send(['HEXISTS', 'diary:cred-cids', await hash(id)]);
 
-    test('save: never over another, by setup code only before the diary exists, at most the limit', async () => {
+    test('save by setup code replaces every passkey made before the diary exists', async () => {
+      assert.equal(
+        await creds.saveDiaryCredential(record('x'), { first: true }),
+        'saved'
+      );
+      assert.equal(await use('x', 3), 1);
       assert.equal(
         await creds.saveDiaryCredential(record('a'), { first: true }),
         'saved'
       );
-      // No diary yet: a fresh setup code may add another.
+      assert.equal(await raw.send(['HLEN', 'diary:creds']), 1);
+      assert.equal(await raw.send(['HEXISTS', 'diary:creds', 'x']), 0);
+      assert.equal(await raw.send(['HEXISTS', 'diary:cred-state', 'u:x']), 0);
+      assert.equal(await live('x'), 0);
+      assert.equal(await live('a'), 1);
+    });
+
+    test('save by setup code is refused once any part of the diary exists', async () => {
+      for (const created of [
+        ['SET', 'diary:recovery', '{"v":1}'],
+        ['HSET', 'diary:keys', 'c'.repeat(43), '{"w":1}'],
+        ['ZADD', 'diary:timeline', '1000', 'e'.repeat(16)],
+        ['SET', 'diary:manage', 'm'.repeat(43)],
+      ]) {
+        await raw.send(['FLUSHALL']);
+        await creds.saveDiaryCredential(record('a'), { first: false });
+        await raw.send(created);
+        assert.equal(
+          await creds.saveDiaryCredential(record('b'), { first: true }),
+          'diary-exists',
+          created[1]
+        );
+        assert.equal(await raw.send(['HEXISTS', 'diary:creds', 'a']), 1, created[1]);
+        assert.equal(await raw.send(['HEXISTS', 'diary:creds', 'b']), 0, created[1]);
+      }
+    });
+
+    test('save: never over another, at most the limit', async () => {
       assert.equal(
-        await creds.saveDiaryCredential(record('b'), { first: true }),
+        await creds.saveDiaryCredential(record('a'), { first: false }),
         'saved'
       );
-      await raw.send(['SET', 'diary:recovery', '{"v":1}']);
-      assert.equal(
-        await creds.saveDiaryCredential(record('c0'), { first: true }),
-        'diary-exists'
-      );
-      assert.equal(await raw.send(['HEXISTS', 'diary:creds', 'c0']), 0);
       assert.equal(
         await creds.saveDiaryCredential({ ...record('a'), label: 'x' }, { first: false }),
         'exists'
       );
       assert.equal((await creds.getDiaryCredential('a'))?.label, 'a');
-      for (let i = 1; i < 9; i++) {
+      for (let i = 1; i < 10; i++) {
         assert.equal(
           await creds.saveDiaryCredential(record(`c${i}`), { first: false }),
           'saved'

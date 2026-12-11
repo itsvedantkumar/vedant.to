@@ -64,6 +64,9 @@ describe(
 
     beforeEach(async () => {
       await local.raw.send(['FLUSHALL']);
+      // Both test passkeys are current unless a test says otherwise: init
+      // refuses a passkey that is gone.
+      await local.raw.send(['HSET', 'diary:cred-cids', CID, 'a', OTHER, 'b']);
     });
 
     const ids = (entries: { id: string }[]) => entries.map((e) => e.id);
@@ -93,6 +96,30 @@ describe(
       );
       assert.equal(await store.getRecovery(), null);
       assert.equal(await store.getManageHash(), 'n'.repeat(43));
+    });
+
+    test('init refuses a passkey that was replaced after its session was checked', async () => {
+      await local.raw.send(['HDEL', 'diary:cred-cids', CID]);
+      assert.equal(await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE), 'gone');
+      assert.equal(
+        await local.raw.send(['EXISTS', 'diary:recovery', 'diary:keys', 'diary:manage']),
+        0
+      );
+    });
+
+    test('the diary counts as created once any key init refuses over exists', async () => {
+      assert.equal(await store.diaryCreated(), false);
+      for (const created of [
+        ['SET', 'diary:recovery', '{"v":1}'],
+        ['HSET', 'diary:keys', CID, '{"w":1}'],
+        ['ZADD', 'diary:timeline', '1000', id('a')],
+        ['SET', 'diary:manage', MANAGE],
+      ]) {
+        await local.raw.send(['FLUSHALL']);
+        await local.raw.send(created);
+        assert.equal(await store.diaryCreated(), true, created[1]);
+        assert.equal(await store.initDiary(CID, wrap(), recovery(), MANAGE), 'exists');
+      }
     });
 
     test('init never runs over wraps or entries left without a recovery record', async () => {
@@ -126,7 +153,7 @@ describe(
     });
 
     test('link refuses a passkey removed or suspended a moment ago', async () => {
-      await local.raw.send(['HSET', 'diary:cred-cids', CID, 'a']);
+      await local.raw.send(['HDEL', 'diary:cred-cids', OTHER]);
       await store.initDiary(CID, wrap('A'), recovery(), MANAGE);
       assert.equal(await store.linkKey(OTHER, wrap('B')), 'gone');
       assert.equal(await store.getKeyWrap(OTHER), null);

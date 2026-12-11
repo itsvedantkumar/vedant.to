@@ -5,7 +5,8 @@
  * - Before the diary exists: a one-time setup code minted on the site by a CMS
  *   session (app/api/auth/diary-setup). Not only for the very first passkey:
  *   one that could not create the diary (no PRF output at its first unlock)
- *   must not leave the owner stuck, so a fresh code works until the diary does.
+ *   must not leave the owner stuck, so a fresh code works until the diary does;
+ *   its passkey replaces every one made before (lib/diary/credentials.ts).
  * - Every later one: a diary session whose passkey unlock is at most
  *   FRESH_UNLOCK_SEC old, and the manage proof (lib/diary/guard.ts), so a
  *   stolen session cookie cannot add a passkey of its own.

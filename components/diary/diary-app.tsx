@@ -28,6 +28,7 @@ import {
   passkeyEnroll,
   passkeyUnlock,
   postLock,
+  sessionEnded,
   readSetupFragment,
   type KeyHolder,
   type Unlocked,
@@ -245,11 +246,19 @@ export function DiaryApp() {
       if (idleExpired(lastActivity.current, Date.now())) lock('idle');
     };
     const timer = window.setInterval(check, IDLE_CHECK_MS);
+    // Coming back to the page also asks the server, so a session ended
+    // elsewhere (its passkey removed) locks here before anything is typed.
+    let live = true;
     const onVisible = () => {
-      if (document.visibilityState === 'visible') check();
+      if (document.visibilityState !== 'visible') return;
+      check();
+      void sessionEnded().then((ended) => {
+        if (ended && live) lock('ended');
+      });
     };
     document.addEventListener('visibilitychange', onVisible);
     return () => {
+      live = false;
       for (const e of events) window.removeEventListener(e, touch, { capture: true });
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisible);
