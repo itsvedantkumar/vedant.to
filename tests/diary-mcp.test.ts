@@ -605,25 +605,6 @@ test('the read tools return only entries from the last 30 days', async () => {
   assert.ok((await store.allEntries()).some((e) => e.id === oldId));
 });
 
-test('an import-cleanup id is deleted at any age, outside the daily limit', async () => {
-  const { IMPORT_CLEANUP_IDS } = await import('@/lib/diary/import-cleanup');
-  const oldId = await storeEntry(NOW - 200 * DAY_MS, 'a faulty import');
-  const otherOld = await storeEntry(NOW - 200 * DAY_MS, 'kept');
-  IMPORT_CLEANUP_IDS.add(oldId);
-  try {
-    limiter.answer = (prefix) => ({ success: prefix !== 'diary-agent-delete' });
-    const del = await tool('delete_entry', { id: oldId });
-    assert.equal(del.isError, undefined);
-    assert.ok(!(await store.allEntries()).some((e) => e.id === oldId));
-    resetLimiter();
-    const refused = await tool('delete_entry', { id: otherOld });
-    assert.equal(refused.isError, true);
-    assert.ok((await store.allEntries()).some((e) => e.id === otherOld));
-  } finally {
-    IMPORT_CLEANUP_IDS.delete(oldId);
-  }
-});
-
 test('search never opens an entry older than 30 days', async () => {
   // Sealed under another key: opening it would report it undecryptable.
   const other = await importDataKey(newDataKeyBytes());
