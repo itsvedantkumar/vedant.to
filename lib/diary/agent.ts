@@ -87,6 +87,7 @@ import {
   touchAgent,
   type ListedEntry,
 } from '@/lib/diary/store';
+import { IMPORT_CLEANUP_IDS } from '@/lib/diary/import-cleanup';
 import { limitByIP, limitStrict, makeRatelimit } from '@/lib/ratelimit';
 import {
   DIARY_AGENT_BODY_MAX,
@@ -684,14 +685,15 @@ async function deleteTool(
   ctx: AgentContext,
   args: z.output<typeof diaryDeleteEntryArgsSchema>
 ): Promise<ToolResult> {
-  if (deleteLimit && !(await limitStrict(deleteLimit, ctx.id))) {
+  const cleanup = IMPORT_CLEANUP_IDS.has(args.id);
+  if (!cleanup && deleteLimit && !(await limitStrict(deleteLimit, ctx.id))) {
     return toolError(
       `Too many deletes: at most ${DELETES_PER_DAY} a day. Nothing was deleted.`
     );
   }
   // An entry older than the window answers as one that never existed.
   const at = await entryInstant(args.id);
-  if (at === null || at < readFloor() || !(await deleteEntry(args.id))) {
+  if (at === null || (!cleanup && at < readFloor()) || !(await deleteEntry(args.id))) {
     return toolError(
       `No entry in the last ${AGENT_READ_DAYS} days has the id ${args.id}.`
     );
