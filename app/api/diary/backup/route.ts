@@ -6,6 +6,7 @@ import {
   diaryUnavailable,
   requireDiaryHost,
 } from '@/lib/diary/guard';
+import { purgeStalePhotos } from '@/lib/diary/photos';
 import { exportAll } from '@/lib/diary/store';
 import { diaryEnv, r2Env } from '@/lib/env';
 import { r2 } from '@/lib/r2';
@@ -14,12 +15,27 @@ import { timingSafeEqual } from '@/lib/timing';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
+/** Photos purged per round, and rounds per night: a bound on one call's work. */
+const PURGE_BATCH = 200;
+const PURGE_ROUNDS = 5;
+
 /**
  * Nightly backup, called by the ops Worker (docs/ops.md): writes the whole
  * diary, ciphertext only, to the private backup bucket as
  * backups/diary-<UTC date>.json. The Worker holds no database credential; it
  * only knows this token. The response names the object and its size and
  * carries no diary data, so the token is no way to read the diary either.
+ *
+ * The export lists every photo record, so recovery knows which object
+ * (diary/photos/<id>, in this bucket) belongs to which entry. Only once that
+ * night's export is stored does it purge photos nobody will see again:
+ * uploads no entry claimed, and photos of entries deleted more than 30 days
+ * ago (kept that long so a backup from before the delete can still restore
+ * them). A failed export purges nothing. Their R2 objects go first, then
+ * their records, by a script that re-checks each is still stale. An upload
+ * is purged only 65 minutes after it was made, while an entry may claim it
+ * for 60, so no entry can claim a photo whose bytes are being deleted.
+ * Uploads also purge a few expired ones as they go (lib/diary/photos.ts).
  *
  * Not rate limited: the token is 256 random bits, and metering would spend
  * Upstash commands on every guess. Nothing reaches Redis or R2 before the
@@ -55,10 +71,21 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         ContentType: 'application/json',
       })
     );
+    const now = Date.now();
+    let purged = 0;
+    for (let round = 0; round < PURGE_ROUNDS; round++) {
+      const n = await purgeStalePhotos({ client: r2, bucket }, now, PURGE_BATCH, {
+        trash: true,
+      });
+      if (n === 0) break;
+      purged += n;
+    }
     return diaryJson({
       key,
       bytes: Buffer.byteLength(body),
       entries: data.entries.length,
+      photos: data.photos.length,
+      purged,
     });
   } catch (err) {
     return diaryUnavailable(err);

@@ -25,9 +25,17 @@ import {
   INLINE_ACTION,
   browserZone,
 } from '@/components/diary/timeline';
-import { when } from '@/components/diary/when';
+import { shortDate, when } from '@/components/diary/when';
 
-type Agent = { id: string; label: string; tz: string; at: number; used: number | null };
+type Agent = {
+  id: string;
+  label: string;
+  tz: string;
+  at: number;
+  used: number | null;
+  /** When the link stops working unless it is used or kept before then. */
+  expiresAt: number;
+};
 type AgentsBody = { agents: Agent[] };
 
 type Listing =
@@ -257,7 +265,7 @@ export function AgentsPanel({
                 agent={agent}
                 now={listing.now}
                 proof={holder.proof}
-                onTurnedOff={reload}
+                onChanged={reload}
                 onExpired={onExpired}
               />
             ))}
@@ -396,22 +404,28 @@ export function AgentsPanel({
 }
 
 type TurningOff = 'idle' | 'confirm' | 'working' | 'failed';
+type Keeping = 'idle' | 'working' | 'failed';
+
+/** How close to expiry a link must be before its row offers `keep`. */
+const KEEP_WITHIN_MS = 14 * 86_400_000;
 
 function AgentRow({
   agent,
   now,
   proof,
-  onTurnedOff,
+  onChanged,
   onExpired,
 }: {
   agent: Agent;
   now: number;
-  /** The manage proof, which turning a connection off needs. */
+  /** The manage proof, which turning a connection off or keeping it needs. */
   proof: string;
-  onTurnedOff: () => void;
+  /** The connection was turned off or kept: list again. */
+  onChanged: () => void;
   onExpired: () => void;
 }) {
   const [state, setState] = useState<TurningOff>('idle');
+  const [keeping, setKeeping] = useState<Keeping>('idle');
   const [tz] = useState(browserZone);
   const confirmButton = useRef<HTMLButtonElement>(null);
   const askButton = useRef<HTMLButtonElement>(null);
@@ -430,10 +444,28 @@ function AgentRow({
         headers: { [DIARY_PROOF_HEADER]: proof },
       });
       if (res.status === 401) onExpired();
-      else if (res.ok || res.status === 404) onTurnedOff();
+      else if (res.ok || res.status === 404) onChanged();
       else setState('failed');
     } catch {
       setState('failed');
+    }
+  }
+
+  async function keep() {
+    setKeeping('working');
+    try {
+      const res = await fetch(`/api/diary/agents/${encodeURIComponent(agent.id)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', [DIARY_PROOF_HEADER]: proof },
+        body: JSON.stringify({ action: 'keep' }),
+      });
+      if (res.status === 401) onExpired();
+      else if (res.ok || res.status === 404) {
+        setKeeping('idle');
+        onChanged();
+      } else setKeeping('failed');
+    } catch {
+      setKeeping('failed');
     }
   }
 
@@ -458,8 +490,31 @@ function AgentRow({
       )}
       <p className="col-span-2 mt-1 text-sm leading-relaxed text-gray-500 dark:text-zinc-400">
         connected {when(agent.at, tz, now)} ·{' '}
-        {agent.used === null ? 'not used yet' : `last used ${when(agent.used, tz, now)}`}
+        {agent.used === null ? 'not used yet' : `last used ${when(agent.used, tz, now)}`}{' '}
+        · expires {shortDate(agent.expiresAt, tz, now)}
+        {agent.expiresAt - now <= KEEP_WITHIN_MS && (
+          <>
+            {' · '}
+            <button
+              type="button"
+              className={INLINE_ACTION}
+              aria-label={`keep ${agent.label}`}
+              disabled={keeping === 'working'}
+              onClick={keep}
+            >
+              {keeping === 'working' ? 'keeping…' : 'keep'}
+            </button>
+          </>
+        )}
       </p>
+      {keeping === 'failed' && (
+        <p
+          role="alert"
+          className="col-span-2 mt-1 text-sm text-gray-500 dark:text-zinc-400"
+        >
+          couldn&apos;t keep it. try again?
+        </p>
+      )}
       {state !== 'idle' && (
         <div
           role="group"

@@ -6,19 +6,23 @@
 // one-time setup code (written straight into Redis, as the CMS would mint
 // it), makes the diary's passkey and unlocks with it, which creates the
 // diary; V connects an agent, the agent writes through its link over MCP
-// (from Node, as an agent would), and the page shows what it wrote. The raw
-// store holds only ciphertext; deleting, turning the agent off, adding a
-// second passkey on another authenticator, removing the first, idle-locking
-// and a passkey without PRF follow. Every non-local request is answered with
-// an empty 204, and any analytics request fails the run.
+// (from Node, as an agent would), one entry with a photo it uploaded, and the
+// page shows what it wrote, the photo decrypted in the page and opened full
+// size. The raw store and the photo bucket (a local S3 fake standing in for
+// R2) hold only ciphertext; deleting, turning the agent off, adding a second
+// passkey on another authenticator, removing the first, idle-locking (which
+// revokes the photo's URL) and a passkey without PRF follow. Every non-local
+// request is answered with an empty 204, and any analytics request fails the run.
 // E2E_SCREENSHOTS=<dir> saves a PNG of each screen, light and dark (not
 // DIARY_*: tests/setup.mjs clears that prefix).
 import { after, afterEach, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
-import type { Browser, BrowserContext, CDPSession, Page } from 'playwright-core';
+import sharp from 'sharp';
+import type { Browser, BrowserContext, CDPSession, Locator, Page } from 'playwright-core';
 import { dayBounds, dayIn, formatDay, formatTime, isoIn } from '@/lib/diary/day';
 import { DIARY_DEV_HOST } from '@/lib/diary/headers.mjs';
 import { freePort, launchBrowser, startServer, type Server } from '@/tests/e2e/server';
@@ -37,6 +41,9 @@ const FIRST = `first ${MARKER} over breakfast`;
 const SECOND = `second ${MARKER} <b>as typed</b>`;
 const AGENT = 'e2e agent';
 const SHOTS = process.env.E2E_SCREENSHOTS;
+const BUCKET = 'diary-e2e-backup';
+const PHOTO_W = 1200;
+const PHOTO_H = 900;
 const TOOLS = [
   'add_entry',
   'read_entries',
@@ -46,20 +53,93 @@ const TOOLS = [
 ];
 
 let local: LocalUpstash;
+let bucket: FakeR2;
 let server: Server;
 let browser: Browser;
 let origin: string;
 let anyFailed = false;
 const analytics: string[] = [];
 
+type FakeR2 = { url: string; objects: Map<string, Buffer>; stop(): void };
+
+/**
+ * The S3 calls the diary makes (PUT, GET, DELETE `/<bucket>/<key>`, path
+ * style), in memory, so photos never reach Cloudflare. Signatures are not checked.
+ */
+async function startFakeR2(): Promise<FakeR2> {
+  const objects = new Map<string, Buffer>();
+  const fake = createServer(async (req, res) => {
+    const key = decodeURIComponent(
+      new URL(req.url ?? '/', 'http://r2').pathname.slice(1)
+    );
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const stored = objects.get(key);
+    if (req.method === 'PUT') {
+      objects.set(key, Buffer.concat(chunks));
+      res.writeHead(200, { ETag: '"e2e"' }).end();
+    } else if (req.method === 'DELETE') {
+      objects.delete(key);
+      res.writeHead(204).end();
+    } else if (req.method === 'GET' && stored) {
+      res
+        .writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': stored.length,
+        })
+        .end(stored);
+    } else {
+      res
+        .writeHead(404, { 'Content-Type': 'application/xml' })
+        .end(
+          '<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchKey</Code></Error>'
+        );
+    }
+  });
+  const port = await freePort();
+  const { promise, resolve } = Promise.withResolvers<void>();
+  fake.listen(port, '127.0.0.1', resolve);
+  await promise;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    objects,
+    stop: () => {
+      fake.closeAllConnections();
+      fake.close();
+    },
+  };
+}
+
+/** A photo as a phone would send it: a JPEG whose EXIF carries the marker. */
+function makePhoto(): Promise<Buffer> {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${PHOTO_W}" height="${PHOTO_H}">
+    <defs><linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f4c58f"/><stop offset="1" stop-color="#5b7fb0"/>
+    </linearGradient></defs>
+    <rect width="100%" height="100%" fill="url(#sky)"/>
+    <circle cx="840" cy="330" r="110" fill="#fff4dc"/>
+    <path d="M0 720 L300 520 L520 680 L800 470 L1200 740 L1200 900 L0 900 Z" fill="#2f3b52"/>
+  </svg>`;
+  return sharp(Buffer.from(svg))
+    .jpeg({ quality: 85 })
+    .withExif({ IFD0: { ImageDescription: MARKER } })
+    .toBuffer();
+}
+
 before(async () => {
   local = await startLocalUpstash();
+  bucket = await startFakeR2();
   const port = await freePort();
   server = await startServer(port, {
     UPSTASH_REDIS_REST_URL: local.url,
     UPSTASH_REDIS_REST_TOKEN: 'local-test',
     VERCEL_ENV: undefined,
     VERCEL_URL: undefined,
+    R2_ACCOUNT_ID: 'e2e',
+    R2_ACCESS_KEY_ID: 'e2e',
+    R2_SECRET_ACCESS_KEY: 'e2e',
+    R2_BACKUP_BUCKET_NAME: BUCKET,
+    R2_ENDPOINT: bucket.url,
   });
   origin = `http://${DIARY_DEV_HOST}:${port}`;
   browser = await launchBrowser();
@@ -76,6 +156,7 @@ after(async () => {
     await browser?.close();
   } finally {
     server?.stop();
+    bucket?.stop();
     await local?.stop();
     if (anyFailed && server?.stderr())
       console.error(`next start stderr:\n${server.stderr()}`);
@@ -172,6 +253,33 @@ async function shot(page: Page, name: string): Promise<void> {
     });
   }
   await page.emulateMedia({ colorScheme: 'light' });
+}
+
+/** Waits for a photo the page decrypted and drew: its natural size and URL. */
+async function drawn(
+  img: Locator
+): Promise<{ width: number; height: number; src: string }> {
+  await img.waitFor();
+  return img.evaluate(async (el) => {
+    if (!(el instanceof HTMLImageElement)) throw new Error('not an image');
+    await el.decode();
+    return { width: el.naturalWidth, height: el.naturalHeight, src: el.src };
+  });
+}
+
+/**
+ * Whether a blob: URL still loads in the page, as an image: the CSP allows
+ * blob: for img-src only, so fetch() would fail either way.
+ */
+function stillOpens(page: Page, src: string): Promise<boolean> {
+  return page.evaluate((url) => {
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    const img = new Image();
+    img.onload = () => resolve(true);
+    img.onerror = () => resolve(false);
+    img.src = url;
+    return promise;
+  }, src);
 }
 
 async function sessionCookie(context: BrowserContext): Promise<string | undefined> {
@@ -351,6 +459,13 @@ test('an agent writes through its link; the page reads it and the server holds o
   await page.getByRole('button', { name: 'copied', exact: true }).waitFor();
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), line);
   await page.getByText(AGENT, { exact: true }).waitFor();
+  // An unused link expires 90 days after it was made; no `keep` until it is close.
+  const agentRow = page.getByRole('listitem').filter({ hasText: AGENT });
+  const due = new Date(Date.now() + 90 * 86_400_000)
+    .toLocaleDateString('en-US', { timeZone: ZONE, month: 'short', day: 'numeric' })
+    .toLowerCase();
+  assert.match(await agentRow.innerText(), new RegExp(`· expires ${due}\\b`));
+  assert.equal(await page.getByRole('button', { name: `keep ${AGENT}` }).count(), 0);
   await shot(page, '3-link-shown');
 
   // The server got the hash and the wrap, never the secret.
@@ -366,11 +481,28 @@ test('an agent writes through its link; the page reads it and the server holds o
   const [start] = dayBounds(today, ZONE);
   const earlier = start + Math.floor((now - start) / 2);
   await agent.tool('add_entry', { text: FIRST, at: isoIn(earlier, ZONE).slice(0, 19) });
+  // A photo, uploaded through the link, then attached to the second entry.
+  const jpeg = await makePhoto();
+  const upload = await fetch(`${link}/photos`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'image/jpeg' },
+    body: new Uint8Array(jpeg),
+  });
+  assert.equal(upload.status, 201);
+  const uploaded: { photo: string; expires_in: number } = await upload.json();
+  assert.match(uploaded.photo, /^[A-Za-z0-9_-]{16}$/);
+  assert.equal(uploaded.expires_in, 3600);
+  const object = bucket.objects.get(`${BUCKET}/diary/photos/${uploaded.photo}`);
+  assert.ok(object, 'the photo was not stored');
+  assert.ok(!object.includes(MARKER), 'the bucket holds the photo in the clear');
   const beforeSecond = Date.now();
-  await agent.tool('add_entry', { text: SECOND });
+  await agent.tool('add_entry', { text: SECOND, photos: [{ upload: uploaded.photo }] });
   const afterSecond = Date.now();
 
   // Back to the diary: it loads afresh and shows both, oldest first.
+  const photoFetched = page.waitForResponse((r) =>
+    r.url().includes('/api/diary/photos/')
+  );
   await page.getByRole('button', { name: 'diary', exact: true }).click();
   const day = page.getByRole('region', {
     name: new RegExp(`^${formatDay(today)} · today$`),
@@ -393,7 +525,49 @@ test('an agent writes through its link; the page reads it and the server holds o
   // Plain text: the agent's markup shows as typed and renders nothing.
   await rows.nth(1).getByText(SECOND, { exact: true }).waitFor();
   assert.equal(await rows.nth(1).locator('b').count(), 0);
+
+  // The photo: ciphertext from the server, decrypted and drawn in the page.
+  const fetched = await photoFetched;
+  assert.equal(new URL(fetched.url()).pathname, `/api/diary/photos/${uploaded.photo}`);
+  assert.match(fetched.headers()['cache-control'] ?? '', /no-store/);
+  assert.equal(fetched.headers()['content-type'], 'application/octet-stream');
+  assert.deepEqual(await fetched.body(), object);
+  const thumb = day.getByRole('button', { name: /^open photo 1 of 1, / });
+  const shown = await drawn(thumb.locator('img'));
+  // Under the second entry, not the first.
+  assert.equal(
+    await rows
+      .nth(1)
+      .getByRole('button', { name: /^open photo/ })
+      .count(),
+    1
+  );
+  assert.deepEqual([shown.width, shown.height], [PHOTO_W, PHOTO_H]);
+  assert.match(shown.src, /^blob:/);
+  assert.equal(await stillOpens(page, shown.src), true);
   await shot(page, '4-timeline');
+
+  // Full size in an overlay; Escape closes it and focus returns to the thumbnail.
+  await thumb.click();
+  const overlay = page.getByRole('dialog', { name: /^photo 1 of 1, / });
+  const full = await drawn(overlay.getByRole('img'));
+  assert.equal(full.width, PHOTO_W);
+  assert.ok(
+    await overlay
+      .getByRole('button', { name: 'close' })
+      .evaluate((el) => el === document.activeElement),
+    'close not focused'
+  );
+  await shot(page, '4b-photo-open');
+  await page.keyboard.press('Escape');
+  await overlay.waitFor({ state: 'detached' });
+  assert.ok(
+    await thumb.evaluate((el) => el === document.activeElement),
+    'focus did not return to the thumbnail'
+  );
+  await thumb.click();
+  await overlay.getByRole('button', { name: 'close' }).click();
+  await overlay.waitFor({ state: 'detached' });
 
   for (const value of await rawDiaryValues()) {
     assert.ok(!value.includes(MARKER), value);
@@ -430,6 +604,9 @@ test('an agent writes through its link; the page reads it and the server holds o
   const read = await agent.tool('read_entries', {});
   assert.ok(read.includes(`second ${MARKER}`), read);
   assert.ok(!read.includes(`first ${MARKER}`), read);
+  // The agent learns there is a photo, never what is in it.
+  assert.match(read, /\(1 photo\)/);
+  assert.ok(!read.includes('"type":"image"'), read);
 
   // Turning the agent off kills its link at once.
   await page.getByRole('button', { name: 'agents', exact: true }).click();
@@ -472,17 +649,31 @@ test('an agent writes through its link; the page reads it and the server holds o
 
   // Fifteen idle minutes lock it, and the session ends with it.
   assert.ok(await sessionCookie(context), 'no session while open');
+  const lockedSrc = (await drawn(thumb.locator('img'))).src;
   const locked = page.waitForResponse((r) => r.url().endsWith('/api/diary/lock'));
   await page.clock.fastForward('15:30');
   await page.getByText('locked after 15 minutes without activity.').waitFor();
   await locked;
   assert.equal(await sessionCookie(context), undefined);
   assert.equal(await day.count(), 0);
+  // The decrypted photo went with the timeline: its blob: URL no longer opens.
+  const seen = errors.length;
+  assert.equal(
+    await stillOpens(page, lockedSrc),
+    false,
+    'the photo URL outlived the lock'
+  );
+  const refused = errors.splice(seen);
+  assert.ok(
+    refused.every((e) => /ERR_FILE_NOT_FOUND/.test(e)),
+    JSON.stringify(refused)
+  );
   await shot(page, '5-idle-locked');
 
   await page.setViewportSize({ width: 375, height: 812 });
   await unlock(page, errors);
   await day.getByText(SECOND, { exact: true }).waitFor();
+  assert.equal((await drawn(thumb.locator('img'))).width, PHOTO_W);
   assert.ok(
     await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
     'the page scrolls sideways at 375 px'

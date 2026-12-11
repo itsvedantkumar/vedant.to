@@ -472,6 +472,42 @@ describe(
       assert.equal(await store.removeAgent(id('a')), false);
     });
 
+    test('keep marks only a connection that exists; removal clears it too', async () => {
+      await store.initDiary(CID, wrap(), recovery(), MANAGE);
+      await store.addAgent(id('a'), agent('a', 1_000));
+      assert.equal(await store.keepAgent(id('a'), 7_000), true);
+      assert.equal(await store.keepAgent(id('b'), 7_000), false);
+      assert.equal(await local.raw.send(['HEXISTS', 'diary:agent-kept', id('b')]), 0);
+      const [listed] = await store.listAgents();
+      assert.deepEqual([listed.id, listed.used, listed.kept], [id('a'), null, 7_000]);
+      assert.deepEqual(await store.agentActivity(id('a')), { used: null, kept: 7_000 });
+
+      assert.equal(await store.removeAgent(id('a')), true);
+      assert.equal(await local.raw.send(['HEXISTS', 'diary:agent-kept', id('a')]), 0);
+      assert.equal(await store.keepAgent(id('a'), 8_000), false);
+    });
+
+    test('an entry instant is read without its ciphertext', async () => {
+      await store.initDiary(CID, wrap(), recovery(), MANAGE);
+      await store.addEntry(id('a'), 4_000, sealed('a'));
+      assert.equal(await store.entryInstant(id('a')), 4_000);
+      assert.equal(await store.entryInstant(id('b')), null);
+    });
+
+    test('a timeline page can stop at an instant', async () => {
+      await store.initDiary(CID, wrap(), recovery(), MANAGE);
+      for (const [c, a] of [
+        ['a', 1_000],
+        ['b', 2_000],
+        ['c', 3_000],
+      ] as const) {
+        await store.addEntry(id(c), a, sealed(c));
+      }
+      const page = await store.listTimeline({ since: 2_000, limit: 10 });
+      assert.deepEqual(ids(page.entries), [id('c'), id('b')]);
+      assert.equal(page.next, null);
+    });
+
     test('the export holds the diary, ciphertext only, and no agent', async () => {
       await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
       await store.addEntry(id('b'), 2_000, sealed('b'));
@@ -484,6 +520,7 @@ describe(
         'entries',
         'exportedAt',
         'keys',
+        'photos',
         'recovery',
         'v',
       ]);
@@ -494,6 +531,169 @@ describe(
         { id: id('b'), v: 1, ...sealed('b'), a: 2_000 },
       ]);
       assert.doesNotMatch(JSON.stringify(out), new RegExp(`${id('g')}|${b64(43, 'h')}`));
+    });
+
+    // --- photos ---------------------------------------------------------------
+
+    const HOUR = 3_600_000;
+    const photo = (b: number, at = Date.now()) => ({
+      b,
+      t: 'image/jpeg' as const,
+      w: 30,
+      h: 20,
+      at,
+    });
+    const record = async (photoId: string) =>
+      JSON.parse(String(await local.raw.send(['HGET', 'diary:photos', photoId])));
+    const AGENT = b64(16, 'n');
+    const bytesAt = async (key: string) => Number(await local.raw.send(['GET', key]));
+
+    test('an upload is pending, counted, and capped by the photo bytes', async () => {
+      assert.equal(
+        await store.addPendingPhoto(id('p'), photo(100), AGENT),
+        'uninitialized'
+      );
+      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
+      assert.equal(await store.addPendingPhoto(id('p'), photo(100), AGENT), 'added');
+      assert.equal(await store.addPendingPhoto(id('p'), photo(100), AGENT), 'exists');
+      assert.deepEqual(await record(id('p')), {
+        v: 1,
+        e: null,
+        ...photo(100, (await record(id('p'))).at),
+      });
+      assert.ok(await store.pendingPhoto(id('p')));
+      assert.equal(await store.livePhoto(id('p')), null);
+      assert.equal(Number(await local.raw.send(['GET', 'diary:photo-bytes'])), 100);
+      await local.raw.send([
+        'SET',
+        'diary:photo-bytes',
+        String(store.DIARY_PHOTO_BYTES_MAX - 50),
+      ]);
+      assert.equal(await store.addPendingPhoto(id('q'), photo(51), AGENT), 'full');
+      assert.equal(await store.addPendingPhoto(id('q'), photo(50), AGENT), 'added');
+    });
+
+    test('one connection stores at most a day’s photo budget in any 24 hours', async () => {
+      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
+      const DAY = 24 * HOUR;
+      const max = store.PHOTO_AGENT_BYTES_PER_DAY;
+      const now = Date.now();
+      const early = photo(max - 10, now - DAY + 60_000);
+      assert.equal(await store.addPendingPhoto(id('a'), early, AGENT), 'added');
+      assert.equal(await store.addPendingPhoto(id('b'), photo(11, now), AGENT), 'budget');
+      assert.equal(await store.addPendingPhoto(id('b'), photo(10, now), AGENT), 'added');
+      // Another connection has its own budget.
+      const other = b64(16, 'o');
+      assert.equal(await store.addPendingPhoto(id('c'), photo(11, now), other), 'added');
+      // A day after the early upload, its bytes have left the window.
+      const later = photo(max - 10, now + 60_000);
+      assert.equal(await store.addPendingPhoto(id('d'), later, AGENT), 'added');
+      const ttl = Number(await local.raw.send(['PTTL', `diary:photo-budget:${AGENT}`]));
+      assert.ok(ttl > DAY - 60_000 && ttl <= DAY, String(ttl));
+    });
+
+    test('an entry claims its pending photos in the same script, or nothing is stored', async () => {
+      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
+      await store.addPendingPhoto(id('p'), photo(10), AGENT);
+      await store.addPendingPhoto(id('q'), photo(20), AGENT);
+      await store.addPendingPhoto(id('o'), photo(30, Date.now() - HOUR - 1_000), AGENT);
+
+      // An unknown or expired photo: no entry, and the good photo stays pending.
+      for (const bad of [id('u'), id('o')]) {
+        assert.equal(
+          await store.addEntry(id('x'), 1_000, sealed('x'), [id('p'), bad]),
+          'photo-gone'
+        );
+      }
+      assert.deepEqual(await store.allEntries(), []);
+      assert.ok(await store.pendingPhoto(id('p')));
+
+      assert.equal(
+        await store.addEntry(id('a'), 1_000, sealed('a'), [id('p'), id('q')]),
+        'added'
+      );
+      assert.equal((await record(id('p'))).e, id('a'));
+      assert.deepEqual(await record(id('q')), {
+        v: 1,
+        e: id('a'),
+        ...photo(20, (await record(id('q'))).at),
+      });
+      assert.equal(await local.raw.send(['ZCARD', 'diary:photo-pending']), 1);
+      assert.equal(
+        await local.raw.send(['HGET', 'diary:entry-photos', id('a')]),
+        `${id('p')} ${id('q')}`
+      );
+      assert.equal((await store.livePhoto(id('q')))?.e, id('a'));
+      // Claimed once: a second entry cannot take it.
+      assert.equal(
+        await store.addEntry(id('b'), 2_000, sealed('b'), [id('p')]),
+        'photo-gone'
+      );
+    });
+
+    test('deleting an entry moves its photos and their bytes to the trash', async () => {
+      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
+      await store.addPendingPhoto(id('p'), photo(10), AGENT);
+      await store.addEntry(id('a'), 1_000, sealed('a'), [id('p')]);
+      await store.addEntry(id('b'), 2_000, sealed('b'));
+      const before = Date.now();
+      assert.equal(await store.deleteEntry(id('a')), true);
+      assert.equal(await store.deleteEntry(id('b')), true);
+      const trashedAt = Number(
+        await local.raw.send(['ZSCORE', 'diary:photo-trash', id('p')])
+      );
+      assert.ok(trashedAt >= before && trashedAt <= Date.now());
+      assert.equal(await local.raw.send(['ZCARD', 'diary:photo-trash']), 1);
+      assert.equal(await local.raw.send(['EXISTS', 'diary:entry-photos']), 0);
+      assert.equal(await store.livePhoto(id('p')), null);
+      // The record and its R2 bytes stay until the purge, counted as trash.
+      assert.equal((await record(id('p'))).e, id('a'));
+      assert.equal(await bytesAt('diary:photo-bytes'), 0);
+      assert.equal(await bytesAt('diary:photo-trash-bytes'), 10);
+    });
+
+    test('the purge forgets stale photos only, even one claimed after it listed them', async () => {
+      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
+      const now = Date.now();
+      await store.addPendingPhoto(id('s'), photo(1, now - 2 * HOUR), AGENT); // stale upload
+      await store.addPendingPhoto(id('f'), photo(2, now), AGENT); // fresh upload
+      await store.addPendingPhoto(id('k'), photo(4, now), AGENT); // to be kept by an entry
+      await store.addPendingPhoto(id('t'), photo(8, now), AGENT); // trashed long ago
+      await store.addPendingPhoto(id('r'), photo(16, now), AGENT); // trashed today
+      await store.addEntry(id('a'), 1_000, sealed('a'), [id('k')]);
+      await store.addEntry(id('b'), 2_000, sealed('b'), [id('t')]);
+      await store.addEntry(id('c'), 3_000, sealed('c'), [id('r')]);
+      await store.deleteEntry(id('b'));
+      await store.deleteEntry(id('c'));
+      await local.raw.send([
+        'ZADD',
+        'diary:photo-trash',
+        String(now - 31 * 24 * HOUR),
+        id('t'),
+      ]);
+
+      assert.deepEqual(await store.stalePhotos(now, 100, { trash: false }), [id('s')]);
+      const stale = await store.stalePhotos(now, 100, { trash: true });
+      assert.deepEqual(stale.sort(), [id('s'), id('t')].sort());
+      // Fresh, claimed and recently trashed photos are left alone even if named.
+      assert.equal(
+        await store.purgePhotos([...stale, id('f'), id('k'), id('r')], now),
+        2
+      );
+      assert.equal(await local.raw.send(['HEXISTS', 'diary:photos', id('s')]), 0);
+      assert.equal(await local.raw.send(['HEXISTS', 'diary:photos', id('t')]), 0);
+      assert.equal(await bytesAt('diary:photo-bytes'), 2 + 4);
+      assert.equal(await bytesAt('diary:photo-trash-bytes'), 16);
+      assert.deepEqual(await store.stalePhotos(now, 100, { trash: true }), []);
+      const out = await store.exportAll();
+      assert.deepEqual(
+        out.photos.map((p) => [p.id, p.e]).sort(),
+        [
+          [id('f'), null],
+          [id('k'), id('a')],
+          [id('r'), id('c')],
+        ].sort()
+      );
     });
   }
 );

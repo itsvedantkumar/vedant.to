@@ -6,8 +6,10 @@
 //   ks:wa:ctr:*     the WebAuthn signature-counter CAS, by the store's own
 //                   counterAdvances()
 //   ks:wa:creds     the credential removal
-//   diary:*         INIT_LUA, LINK_LUA, ADD_ENTRY_LUA, DELETE_ENTRY_LUA and
-//                   ADD_AGENT_LUA, matched by their text in lib/diary/store
+//   diary:*         INIT_LUA, LINK_LUA, ADD_ENTRY_LUA (with its photos),
+//                   DELETE_ENTRY_LUA, ADD_PHOTO_LUA, PURGE_PHOTOS_LUA,
+//                   ADD_AGENT_LUA and KEEP_AGENT_LUA, matched by their text in
+//                   lib/diary/store
 //
 // tests/integration/*.test.ts lock each emulated contract against the real
 // script on redis-server.
@@ -175,6 +177,25 @@ export class FakeRedis {
     this.hash(key).set(field, raw);
   }
 
+  /** A Lua script's HDEL: not a client command, so not in `calls`. */
+  private hdelRaw(key: string, field: string): void {
+    const hash = this.hashes.get(key);
+    hash?.delete(field);
+    if (hash?.size === 0) this.hashes.delete(key);
+  }
+
+  /** A Lua script's ZREM. */
+  private zrem(key: string, member: string): void {
+    const zset = this.zsets.get(key);
+    zset?.delete(member);
+    if (zset?.size === 0) this.zsets.delete(key);
+  }
+
+  async zscore(key: string, member: string): Promise<number | null> {
+    this.calls.push('zscore');
+    return this.zsets.get(key)?.get(member) ?? null;
+  }
+
   /**
    * ZRANGE BYSCORE only: with `rev`, `start` is the max and `stop` the min.
    * `withScores` answers `[member, score, member, score, …]`, as Upstash does.
@@ -296,7 +317,8 @@ export class FakeRedis {
         return 1;
       }
       case diary.ADD_ENTRY_LUA: {
-        const [id, open, a, max, bytesMax, nudge] = args;
+        const [id, open, a, max, bytesMax, nudge, since, ...photoIds] = args;
+        const [, , , , photosKey, pendingKey, entryPhotosKey] = keys;
         if (!diaryExists()) return -1;
         const timeline = this.zsets.get(keys[2]) ?? new Map<string, number>();
         if (timeline.size >= Number(max)) return -2;
@@ -308,25 +330,109 @@ export class FakeRedis {
         let at = Number(a);
         while (taken.has(at)) at++;
         if (at > Number(a) + Number(nudge)) return -3;
+        const pending = this.zsets.get(pendingKey);
+        for (const photo of photoIds) {
+          const score = pending?.get(photo);
+          const raw = this.hashes.get(photosKey)?.get(photo);
+          if (score === undefined || score < Number(since)) return -4;
+          if (raw === undefined || JSON.parse(raw).e !== null) return -4;
+        }
         const value = `${open},"a":${at}}`;
         entries.set(id, value);
         timeline.set(id, at);
         this.zsets.set(keys[2], timeline);
         this.strings.set(keys[3], String(bytes + Buffer.byteLength(value)));
+        for (const photo of photoIds) {
+          const records = this.hash(photosKey);
+          records.set(
+            photo,
+            JSON.stringify({ ...JSON.parse(records.get(photo)!), e: id })
+          );
+          this.zrem(pendingKey, photo);
+        }
+        if (photoIds.length > 0) this.hash(entryPhotosKey).set(id, photoIds.join(' '));
         return 1;
       }
       case diary.DELETE_ENTRY_LUA: {
-        const timeline = this.zsets.get(keys[1]);
-        timeline?.delete(args[0]);
-        if (timeline?.size === 0) this.zsets.delete(keys[1]);
-        const entries = this.hashes.get(keys[0]);
+        const [entriesKey, timelineKey, bytesKey, entryPhotosKey, trashKey] = keys;
+        const [, , , , , photosKey, photoBytesKey, trashBytesKey] = keys;
+        this.zrem(timelineKey, args[0]);
+        const entries = this.hashes.get(entriesKey);
         const value = entries?.get(args[0]);
         if (value === undefined) return 0;
         entries?.delete(args[0]);
-        if (entries?.size === 0) this.hashes.delete(keys[0]);
-        const bytes = Number(this.strings.get(keys[2]) ?? 0);
-        this.strings.set(keys[2], String(bytes - Buffer.byteLength(String(value))));
+        if (entries?.size === 0) this.hashes.delete(entriesKey);
+        const bytes = Number(this.strings.get(bytesKey) ?? 0);
+        this.strings.set(bytesKey, String(bytes - Buffer.byteLength(String(value))));
+        const photos = this.hashes.get(entryPhotosKey)?.get(args[0]);
+        if (photos !== undefined) {
+          const trash = this.zsets.get(trashKey) ?? new Map<string, number>();
+          for (const photo of photos.split(' ')) {
+            trash.set(photo, Number(args[1]));
+            const raw = this.hashes.get(photosKey)?.get(photo);
+            if (raw === undefined) continue;
+            const b = Number(JSON.parse(raw).b);
+            this.strings.set(
+              photoBytesKey,
+              String(Number(this.strings.get(photoBytesKey) ?? 0) - b)
+            );
+            this.strings.set(
+              trashBytesKey,
+              String(Number(this.strings.get(trashBytesKey) ?? 0) + b)
+            );
+          }
+          this.zsets.set(trashKey, trash);
+          this.hdelRaw(entryPhotosKey, args[0]);
+        }
         return 1;
+      }
+      case diary.ADD_PHOTO_LUA: {
+        const [id, record, at, size, max, budgetMax, windowStart] = args;
+        const [, photosKey, pendingKey, bytesKey, budgetKey] = keys;
+        if (!diaryExists()) return -1;
+        const bytes = Number(this.strings.get(bytesKey) ?? 0);
+        if (bytes + Number(size) > Number(max)) return -2;
+        const budget = this.zsets.get(budgetKey) ?? new Map<string, number>();
+        for (const [spent, when] of budget) {
+          if (when <= Number(windowStart)) budget.delete(spent);
+        }
+        let used = 0;
+        for (const spent of budget.keys()) used += Number(spent.split(':')[1]);
+        if (used + Number(size) > Number(budgetMax)) return -3;
+        const records = this.hash(photosKey);
+        if (records.has(id)) return 0;
+        records.set(id, record);
+        const pending = this.zsets.get(pendingKey) ?? new Map<string, number>();
+        pending.set(id, Number(at));
+        this.zsets.set(pendingKey, pending);
+        this.strings.set(bytesKey, String(bytes + Number(size)));
+        budget.set(`${id}:${size}`, Number(at));
+        this.zsets.set(budgetKey, budget);
+        return 1;
+      }
+      case diary.PURGE_PHOTOS_LUA: {
+        const [photosKey, pendingKey, trashKey, bytesKey, trashBytesKey] = keys;
+        const [pendingBefore, trashBefore, ...ids] = args;
+        let n = 0;
+        for (const id of ids) {
+          const pending = this.zsets.get(pendingKey)?.get(id);
+          const trashed = this.zsets.get(trashKey)?.get(id);
+          const stalePending = pending !== undefined && pending < Number(pendingBefore);
+          const stale =
+            stalePending || (trashed !== undefined && trashed < Number(trashBefore));
+          if (!stale) continue;
+          const raw = this.hashes.get(photosKey)?.get(id);
+          if (raw !== undefined) {
+            const counter = stalePending ? bytesKey : trashBytesKey;
+            const bytes = Number(this.strings.get(counter) ?? 0);
+            this.strings.set(counter, String(bytes - JSON.parse(raw).b));
+            this.hdelRaw(photosKey, id);
+          }
+          this.zrem(pendingKey, id);
+          this.zrem(trashKey, id);
+          n++;
+        }
+        return n;
       }
       case diary.ADD_AGENT_LUA: {
         const [id, record, max] = args;
@@ -335,6 +441,11 @@ export class FakeRedis {
         if (agents.size >= Number(max)) return -2;
         if (agents.has(id)) return 0;
         agents.set(id, record);
+        return 1;
+      }
+      case diary.KEEP_AGENT_LUA: {
+        if (!this.hashes.get(keys[0])?.has(args[0])) return 0;
+        this.hash(keys[1]).set(args[0], args[1]);
         return 1;
       }
       default:
