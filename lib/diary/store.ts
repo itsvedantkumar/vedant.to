@@ -11,6 +11,8 @@
  *   diary:bytes       string  ciphertext bytes the entries hold, for the size cap
  *   diary:agents      hash    agent id → { v, hash, wrap, label, tz, at }
  *   diary:agent-used  hash    agent id → last use ms
+ *   diary:agent-kept  hash    agent id → when the owner last kept it (ms), which
+ *                             restarts its idle expiry (lib/diary/agent.ts)
  *   diary:manage      string  SHA-256 of the manage proof (lib/diary/crypto.mjs),
  *                             which the page sends to change or delete anything
  *
@@ -40,6 +42,7 @@ const TIMELINE = 'diary:timeline';
 const BYTES = 'diary:bytes';
 const AGENTS = 'diary:agents';
 const AGENT_USED = 'diary:agent-used';
+const AGENT_KEPT = 'diary:agent-kept';
 const MANAGE = 'diary:manage';
 /** lib/diary/credentials.ts's current passkeys, by credential hash. */
 const CRED_CIDS = 'diary:cred-cids';
@@ -57,7 +60,11 @@ export type StoredEntry = z.output<typeof diaryStoredEntrySchema>;
 /** A stored entry as served; one whose stored value is malformed is left out. */
 export type ListedEntry = { id: string } & StoredEntry;
 export type AgentRecord = z.output<typeof diaryAgentRecordSchema>;
-export type ListedAgent = { id: string; used: number | null } & AgentRecord;
+export type ListedAgent = {
+  id: string;
+  used: number | null;
+  kept: number | null;
+} & AgentRecord;
 
 /** A stored value failed its schema: never served, never overwritten blind. */
 export class DiaryDataError extends Error {
@@ -176,6 +183,13 @@ if redis.call('HLEN', KEYS[2]) >= tonumber(ARGV[3]) then return -2 end
 return redis.call('HSETNX', KEYS[2], ARGV[1], ARGV[2])
 `;
 
+/** Marks a connection kept at ARGV[2], only while it exists: 1 kept, 0 no such connection. */
+export const KEEP_AGENT_LUA = `
+if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0 then return 0 end
+redis.call('HSET', KEYS[2], ARGV[1], ARGV[2])
+return 1
+`;
+
 export async function getRecovery(): Promise<RecoveryRecord | null> {
   const value = await db().get(RECOVERY);
   return value === null ? null : parse(diaryRecoverySchema, value, 'recovery');
@@ -267,6 +281,11 @@ export async function deleteEntry(id: string): Promise<boolean> {
   return (await db().eval(DELETE_ENTRY_LUA, [ENTRIES, TIMELINE, BYTES], [id])) === 1;
 }
 
+/** When an entry is dated (ms), or null when there is none; its ciphertext is not read. */
+export async function entryInstant(id: string): Promise<number | null> {
+  return msOf(await db().zscore(TIMELINE, id));
+}
+
 /** A stored entry, or null when its value is malformed: one bad record never hides the rest. */
 function listed(id: string, value: unknown): ListedEntry | null {
   const raw = typeof value === 'string' ? safeJson(value) : value;
@@ -291,19 +310,21 @@ async function entriesFor(ids: string[]): Promise<ListedEntry[]> {
 const PAGE_BYTES_MAX = 2_000_000;
 
 /**
- * Up to `limit` entries dated before `before` (ms, exclusive), newest first,
- * and at most PAGE_BYTES_MAX of ciphertext (never fewer than one entry).
- * `next` is where the following page starts, or null on the last page; it
- * comes from the timeline itself, so skipped or just-deleted entries never
- * end the paging early.
+ * Up to `limit` entries dated before `before` (ms, exclusive) and from
+ * `since` (ms, inclusive), newest first, and at most PAGE_BYTES_MAX of
+ * ciphertext (never fewer than one entry). `next` is where the following
+ * page starts, or null on the last page; it comes from the timeline itself,
+ * so skipped or just-deleted entries never end the paging early.
  */
 export async function listTimeline(opts: {
   before?: number;
+  since?: number;
   limit: number;
 }): Promise<{ entries: ListedEntry[]; next: number | null }> {
   const max: '+inf' | `(${number}` =
     opts.before === undefined ? '+inf' : `(${opts.before}`;
-  const flat = await db().zrange<(string | number)[]>(TIMELINE, max, '-inf', {
+  const min = opts.since ?? '-inf';
+  const flat = await db().zrange<(string | number)[]>(TIMELINE, max, min, {
     byScore: true,
     rev: true,
     offset: 0,
@@ -380,28 +401,50 @@ export async function getAgent(id: string): Promise<AgentRecord | null> {
   return value === null ? null : parse(diaryAgentRecordSchema, value, `agent ${id}`);
 }
 
-/** Every connection, newest first, with when it was last used. */
+/** A stored instant (ms), or null for none or a malformed one. */
+function msOf(value: unknown): number | null {
+  const ms = Number(value);
+  return Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+
+/** Every connection, newest first, with when it was last used and last kept. */
 export async function listAgents(): Promise<ListedAgent[]> {
   const client = db();
-  const [agents, used] = await Promise.all([
+  const [agents, used, kept] = await Promise.all([
     client.hgetall<Record<string, unknown>>(AGENTS),
     client.hgetall<Record<string, unknown>>(AGENT_USED),
+    client.hgetall<Record<string, unknown>>(AGENT_KEPT),
   ]);
   return Object.entries(agents ?? {})
-    .map(([id, value]) => {
-      const last = Number(used?.[id]);
-      return {
-        id,
-        ...parse(diaryAgentRecordSchema, value, `agent ${id}`),
-        used: Number.isFinite(last) && last > 0 ? last : null,
-      };
-    })
+    .map(([id, value]) => ({
+      id,
+      ...parse(diaryAgentRecordSchema, value, `agent ${id}`),
+      used: msOf(used?.[id]),
+      kept: msOf(kept?.[id]),
+    }))
     .sort((x, y) => y.at - x.at);
+}
+
+/** When a connection was last used and last kept (ms), each null when never. */
+export async function agentActivity(
+  id: string
+): Promise<{ used: number | null; kept: number | null }> {
+  const client = db();
+  const [used, kept] = await Promise.all([
+    client.hget(AGENT_USED, id),
+    client.hget(AGENT_KEPT, id),
+  ]);
+  return { used: msOf(used), kept: msOf(kept) };
 }
 
 /** Records a connection's use; best effort, never in the way of the request. */
 export async function touchAgent(id: string, at: number): Promise<void> {
   await db().hset(AGENT_USED, { [id]: at });
+}
+
+/** The owner kept a connection at `at`: false when there is no such connection. */
+export async function keepAgent(id: string, at: number): Promise<boolean> {
+  return (await db().eval(KEEP_AGENT_LUA, [AGENTS, AGENT_KEPT], [id, String(at)])) === 1;
 }
 
 /** Turns a connection off: its wrap is gone, so its secret opens nothing. */
@@ -410,6 +453,7 @@ export async function removeAgent(id: string): Promise<boolean> {
   const [removed] = await Promise.all([
     client.hdel(AGENTS, id),
     client.hdel(AGENT_USED, id),
+    client.hdel(AGENT_KEPT, id),
   ]);
   return removed === 1;
 }

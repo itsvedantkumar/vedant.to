@@ -351,6 +351,13 @@ test('an agent writes through its link; the page reads it and the server holds o
   await page.getByRole('button', { name: 'copied', exact: true }).waitFor();
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), line);
   await page.getByText(AGENT, { exact: true }).waitFor();
+  // An unused link expires 90 days after it was made; no `keep` until it is close.
+  const agentRow = page.getByRole('listitem').filter({ hasText: AGENT });
+  const due = new Date(Date.now() + 90 * 86_400_000)
+    .toLocaleDateString('en-US', { timeZone: ZONE, month: 'short', day: 'numeric' })
+    .toLowerCase();
+  assert.match(await agentRow.innerText(), new RegExp(`· expires ${due}\\b`));
+  assert.equal(await page.getByRole('button', { name: `keep ${AGENT}` }).count(), 0);
   await shot(page, '3-link-shown');
 
   // The server got the hash and the wrap, never the secret.

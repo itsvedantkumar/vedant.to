@@ -337,6 +337,9 @@ export const diaryAgentCreateBodySchema = z.object({
   tz: timeZone,
 });
 
+/** `POST /api/diary/agents/[id]`: keep a connection, restarting its 90 idle days. */
+export const diaryAgentActionBodySchema = z.strictObject({ action: z.literal('keep') });
+
 /** `GET /api/diary/entries?before=<ms>&limit=<n>`: a page of the timeline. */
 export const diaryTimelineQuerySchema = z.object({
   before: z.coerce.number().int().min(0).max(8.64e15).optional(),

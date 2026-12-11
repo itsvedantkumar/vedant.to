@@ -8,6 +8,10 @@
  * never keeps it. Every auth failure is the same 404, and an unknown id costs
  * the same lookup and hash comparison as a wrong secret.
  *
+ * A link reads and deletes only entries from the last AGENT_READ_DAYS days
+ * (it may still write older ones), and expires after AGENT_IDLE_DAYS without
+ * use or a keep from the owner.
+ *
  * Protocol: the handshake revisions 2025-03-26, 2025-06-18 and 2025-11-25
  * (`initialize`, `ping`), and the stateless 2026-07-28 revision (version in
  * `MCP-Protocol-Version` and `_meta`, mirrored `Mcp-Method`/`Mcp-Name`
@@ -50,11 +54,14 @@ import {
 import { diaryEntryPlainSchema } from '@/lib/diary/schema';
 import {
   addEntry,
-  allEntries,
+  agentActivity,
   deleteEntry,
   entriesBetween,
+  entryInstant,
   getAgent,
   instantsBetween,
+  listTimeline,
+  removeAgent,
   touchAgent,
   type ListedEntry,
 } from '@/lib/diary/store';
@@ -79,13 +86,32 @@ export type AgentContext = { id: string; label: string; tz: string; key: CryptoK
 /** Compared against when the id is unknown; no secret hashes to it (all-zero SHA-256). */
 const DUMMY_HASH = 'A'.repeat(43);
 
+const DAY_MS = 86_400_000;
+/** How far back an agent reads: a leaked link exposes a month, not the diary. */
+export const AGENT_READ_DAYS = 30;
+/** Days without use or a keep after which a link stops working for good. */
+export const AGENT_IDLE_DAYS = 90;
+
+/** When a connection expires: AGENT_IDLE_DAYS after it was last used, kept or made. */
+export function agentExpiresAt(a: {
+  at: number;
+  used: number | null;
+  kept: number | null;
+}): number {
+  return Math.max(a.at, a.used ?? 0, a.kept ?? 0) + AGENT_IDLE_DAYS * DAY_MS;
+}
+
 /**
- * The connection a token names, with the data key unwrapped, or null for any
- * auth failure: malformed, unknown id, wrong secret, or a wrap that does not
- * open. A store outage throws, so the caller answers 503 rather than 404.
- * The secret and the raw key bytes are zeroed before this returns.
+ * The connection a token names, with the data key unwrapped; 'expired' when
+ * its secret is right but it went AGENT_IDLE_DAYS unused (it is removed,
+ * wrap and all); or null for any other auth failure: malformed, unknown id,
+ * wrong secret, or a wrap that does not open. Only the secret's holder learns
+ * a link expired. A store outage throws, so the caller answers 503 rather
+ * than 404. The secret and the raw key bytes are zeroed before this returns.
  */
-export async function authenticateAgent(token: string): Promise<AgentContext | null> {
+export async function authenticateAgent(
+  token: string
+): Promise<AgentContext | 'expired' | null> {
   if (!diaryAgentTokenSchema.safeParse(token).success) return null;
   const [id, encoded] = token.split('.');
   const secret = fromB64u(encoded);
@@ -96,6 +122,10 @@ export async function authenticateAgent(token: string): Promise<AgentContext | n
       Buffer.from(record?.hash ?? DUMMY_HASH)
     );
     if (!record || !same) return null;
+    if (Date.now() > agentExpiresAt({ at: record.at, ...(await agentActivity(id)) })) {
+      await removeAgent(id);
+      return 'expired';
+    }
     let raw: Uint8Array<ArrayBuffer>;
     try {
       raw = await unwrapForPasskey(
@@ -151,12 +181,15 @@ Writing (add_entry)
 - After saving, tell him briefly that it is saved, with the day and time.
 
 Reading
+- This link reads only the last ${AGENT_READ_DAYS} days, so a leaked link exposes a month at most. Older entries stay in his diary and he reads them in his browser; if he asks about one, tell him that instead of guessing.
 - "What did I write about X?": search_entries with a word or short phrase (try a synonym if nothing comes back), then quote the matches with their day and time.
 - "What did I do on Tuesday / last week?": read_entries with from/to days. list_days shows which days have entries.
 - Quote his words exactly. Say plainly when nothing matches; never fill the gap.
 
 Deleting
-- delete_entry is permanent. Only when he asks: show him the entry (day, time, text) and get his yes first.
+- delete_entry is permanent and reaches only the last ${AGENT_READ_DAYS} days. Only when he asks: show him the entry (day, time, text) and get his yes first.
+
+The link stops working after ${AGENT_IDLE_DAYS} days without use. If it ever answers that it expired, tell him he has to connect you again.
 
 Without MCP: ${endpoint} with a JSON-RPC 2.0 body and Content-Type: application/json. "initialize" is optional; "tools/list" describes every tool. Example:
 curl -s '${target}'${auth} -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add_entry","arguments":{"text":"Walked to the lake. Cold and bright."}}}'
@@ -201,7 +234,7 @@ const TOOL_SCHEMAS = {
     limit: 'Most entries to return. Default 200.',
   }),
   list_days: inputSchema(diaryListDaysArgsSchema, {
-    from: `${DAY_ARG} Default: the first entry.`,
+    from: `${DAY_ARG} Default: ${AGENT_READ_DAYS} days ago, the furthest back this link reads.`,
     to: `${DAY_ARG} Default: today.`,
   }),
   search_entries: inputSchema(diarySearchArgsSchema, {
@@ -222,7 +255,7 @@ function toolList(tz: string) {
   > = {
     add_entry: {
       title: 'Add a diary entry',
-      description: `Save one diary entry in the owner's own words: first person, his wording, light cleanup only, nothing added or summarised. One call per separate thought. Set "at" when he says when it happened (YYYY-MM-DDTHH:MM in ${tz}, or with an offset); leave it out for now. At most 5 minutes in the future. Returns the entry's id, day and time.`,
+      description: `Save one diary entry in the owner's own words: first person, his wording, light cleanup only, nothing added or summarised. One call per separate thought. Set "at" when he says when it happened (YYYY-MM-DDTHH:MM in ${tz}, or with an offset); leave it out for now. At most 5 minutes in the future; any earlier date works, but this link cannot read back entries older than ${AGENT_READ_DAYS} days. Returns the entry's id, day and time.`,
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -232,22 +265,22 @@ function toolList(tz: string) {
     },
     read_entries: {
       title: 'Read diary entries',
-      description: `Read entries day by day, oldest first: each with day, time (${tz}), id and text. "from"/"to" are inclusive days, YYYY-MM-DD; the default is the last 7 days through today. Use it for "what did I do on …" questions and quote the text exactly.`,
+      description: `Read entries from the last ${AGENT_READ_DAYS} days, day by day, oldest first: each with day, time (${tz}), id and text. "from"/"to" are inclusive days, YYYY-MM-DD; the default is the last 7 days through today. Anything older than ${AGENT_READ_DAYS} days is never returned. Use it for "what did I do on …" questions and quote the text exactly.`,
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     list_days: {
       title: 'List diary days',
-      description: `Which days (in ${tz}) have entries and how many, oldest first. Optional inclusive "from"/"to" days. Use it to see what exists before reading.`,
+      description: `Which days (in ${tz}) of the last ${AGENT_READ_DAYS} days have entries and how many, oldest first. Optional inclusive "from"/"to" days. Use it to see what exists before reading.`,
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     search_entries: {
       title: 'Search the diary',
-      description: `Find entries containing a word or phrase, case-insensitive, newest first, each with day, time (${tz}), id and text. Use it for "what did I write about …", then quote the matches with their day and time. Default 20 results, at most 100.`,
+      description: `Find entries from the last ${AGENT_READ_DAYS} days containing a word or phrase, case-insensitive, newest first, each with day, time (${tz}), id and text. Use it for "what did I write about …", then quote the matches with their day and time. Default 20 results, at most 100.`,
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     delete_entry: {
       title: 'Delete a diary entry',
-      description: `Permanently delete one entry by id. Cannot be undone. Only when the owner asks, after showing him the entry (day, time, text) and getting his yes. At most ${DELETES_PER_DAY} deletes a day.`,
+      description: `Permanently delete one entry from the last ${AGENT_READ_DAYS} days by id. Cannot be undone. Only when the owner asks, after showing him the entry (day, time, text) and getting his yes. At most ${DELETES_PER_DAY} deletes a day.`,
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -380,12 +413,30 @@ async function addEntryTool(
 
   const day = dayIn(ms, ctx.tz);
   const time = formatTime(ms, ctx.tz);
+  const unreadable =
+    ms < readFloor()
+      ? ` It is older than ${AGENT_READ_DAYS} days, so this link cannot read it back.`
+      : '';
   return {
     content: [
-      { type: 'text', text: `Saved for ${formatDay(day)} at ${time} (id ${id}).` },
+      {
+        type: 'text',
+        text: `Saved for ${formatDay(day)} at ${time} (id ${id}).${unreadable}`,
+      },
     ],
     structuredContent: { id, day, time, at: plain.at },
   };
+}
+
+/** The earliest instant an agent may read or delete: AGENT_READ_DAYS ago. */
+const readFloor = () => Date.now() - AGENT_READ_DAYS * DAY_MS;
+
+/** Said when part of an asked range is older than the window. */
+const CLIPPED = `This link can only read the last ${AGENT_READ_DAYS} days; nothing older is shown.`;
+
+/** A range wholly older than the window: a plain answer, not an error to retry. */
+function olderThanWindow(ctx: AgentContext, floor: number): string {
+  return `This link can only read the last ${AGENT_READ_DAYS} days (since ${formatDay(dayIn(floor, ctx.tz))}), and that range is older. Older entries are still in the diary; the owner can read them in his browser.`;
 }
 
 async function readEntriesTool(
@@ -396,19 +447,25 @@ async function readEntriesTool(
   const from = args.from ?? shiftDay(to, -6);
   if (from > to) return toolError('"from" is after "to".');
   const limit = args.limit ?? 200;
-  const listed = await entriesBetween(
-    dayBounds(from, ctx.tz)[0],
-    dayBounds(to, ctx.tz)[1],
-    limit + 1
-  );
+  const floor = readFloor();
+  const start = dayBounds(from, ctx.tz)[0];
+  const end = dayBounds(to, ctx.tz)[1];
+  if (end <= floor) {
+    return {
+      content: [{ type: 'text', text: olderThanWindow(ctx, floor) }],
+      structuredContent: { from, to, timeZone: ctx.tz, entries: [], more: false },
+    };
+  }
+  const listed = await entriesBetween(Math.max(start, floor), end, limit + 1);
   const opened = await Promise.all(listed.slice(0, limit).map((e) => openEntry(ctx, e)));
   const entries = withinBudget(opened);
   const more = listed.length > entries.length;
   const range = from === to ? from : `${from} to ${to}`;
+  const clipped = start < floor;
   const text =
     entries.length === 0
-      ? `No entries for ${range} (${ctx.tz}).`
-      : `${entries.length} entries for ${range} (${ctx.tz}), oldest first:\n${renderEntries(entries)}${more ? '\n\nThere are more in this range: read a shorter range.' : ''}`;
+      ? `No entries for ${range} (${ctx.tz}).${clipped ? ` ${CLIPPED}` : ''}`
+      : `${entries.length} entries for ${range} (${ctx.tz}), oldest first:\n${renderEntries(entries)}${more ? '\n\nThere are more in this range: read a shorter range.' : ''}${clipped ? `\n\n${CLIPPED}` : ''}`;
   return {
     content: [{ type: 'text', text }],
     structuredContent: { from, to, timeZone: ctx.tz, entries, more },
@@ -421,20 +478,29 @@ async function listDaysTool(
 ): Promise<ToolResult> {
   const to = args.to ?? dayIn(Date.now(), ctx.tz);
   if (args.from && args.from > to) return toolError('"from" is after "to".');
-  const start = args.from ? dayBounds(args.from, ctx.tz)[0] : 0;
-  const instants = await instantsBetween(start, dayBounds(to, ctx.tz)[1]);
+  const floor = readFloor();
+  const end = dayBounds(to, ctx.tz)[1];
+  if (end <= floor) {
+    return {
+      content: [{ type: 'text', text: olderThanWindow(ctx, floor) }],
+      structuredContent: { timeZone: ctx.tz, days: [] },
+    };
+  }
+  const asked = args.from ? dayBounds(args.from, ctx.tz)[0] : floor;
+  const instants = await instantsBetween(Math.max(asked, floor), end);
   const counts = new Map<string, number>();
   for (const ms of instants) {
     const day = dayIn(ms, ctx.tz);
     counts.set(day, (counts.get(day) ?? 0) + 1);
   }
   const days = [...counts].map(([day, entries]) => ({ day, entries }));
+  const clipped = asked < floor;
   const text =
     days.length === 0
-      ? 'No entries in that range.'
+      ? `No entries in that range.${clipped ? ` ${CLIPPED}` : ''}`
       : `${instants.length} entries on ${days.length} days (${ctx.tz}):\n${days
           .map((d) => `- ${d.day} (${formatDay(d.day)}): ${d.entries}`)
-          .join('\n')}`;
+          .join('\n')}${clipped ? `\n\n${CLIPPED}` : ''}`;
   return {
     content: [{ type: 'text', text }],
     structuredContent: { timeZone: ctx.tz, days },
@@ -444,23 +510,26 @@ async function listDaysTool(
 /** Entries opened per round while searching, newest first. */
 const SEARCH_BATCH = 100;
 
+/**
+ * Searches the window alone, a timeline page at a time, newest first: an
+ * entry older than AGENT_READ_DAYS is never fetched, let alone decrypted.
+ */
 async function searchTool(
   ctx: AgentContext,
   args: z.output<typeof diarySearchArgsSchema>
 ): Promise<ToolResult> {
   const limit = args.limit ?? 20;
   const query = args.query.toLowerCase();
-  const all = await allEntries();
+  const since = readFloor();
   const found: OpenedEntry[] = [];
   let unreadable = 0;
   let truncated = false;
-  for (
-    let end = all.length;
-    end > 0 && found.length < limit && !truncated;
-    end -= SEARCH_BATCH
-  ) {
-    const batch = all.slice(Math.max(0, end - SEARCH_BATCH), end).reverse();
-    for (const e of await Promise.all(batch.map((entry) => openEntry(ctx, entry)))) {
+  let before: number | undefined;
+  do {
+    const page = await listTimeline({ before, since, limit: SEARCH_BATCH });
+    for (const e of await Promise.all(
+      page.entries.map((entry) => openEntry(ctx, entry))
+    )) {
       if ('unreadable' in e) unreadable++;
       else if (e.text.toLowerCase().includes(query) && found.length < limit)
         found.push(e);
@@ -470,17 +539,19 @@ async function searchTool(
       found.length = fit;
       truncated = true;
     }
-  }
+    before = page.next ?? undefined;
+  } while (before !== undefined && found.length < limit && !truncated);
   const skipped = unreadable
     ? `\n(${unreadable} entries could not be decrypted and were skipped.)`
     : '';
   const cut = truncated
     ? '\n(More entries match than fit in one answer; search for something more specific.)'
     : '';
+  const window = `in the last ${AGENT_READ_DAYS} days`;
   const text =
     found.length === 0
-      ? `No entries contain "${args.query}".${skipped}`
-      : `${found.length} entries contain "${args.query}", newest first:\n${renderEntries(found)}${cut}${skipped}`;
+      ? `No entries ${window} contain "${args.query}".${skipped}`
+      : `${found.length} entries ${window} contain "${args.query}", newest first:\n${renderEntries(found)}${cut}${skipped}`;
   return {
     content: [{ type: 'text', text }],
     structuredContent: { timeZone: ctx.tz, entries: found },
@@ -496,7 +567,13 @@ async function deleteTool(
       `Too many deletes: at most ${DELETES_PER_DAY} a day. Nothing was deleted.`
     );
   }
-  if (!(await deleteEntry(args.id))) return toolError(`No entry has the id ${args.id}.`);
+  // An entry older than the window answers as one that never existed.
+  const at = await entryInstant(args.id);
+  if (at === null || at < readFloor() || !(await deleteEntry(args.id))) {
+    return toolError(
+      `No entry in the last ${AGENT_READ_DAYS} days has the id ${args.id}.`
+    );
+  }
   return {
     content: [{ type: 'text', text: `Deleted entry ${args.id}.` }],
     structuredContent: { id: args.id, deleted: true },
@@ -678,11 +755,20 @@ async function answer(
 
 const NOT_FOUND = () => diaryError(404, 'not found');
 
+const TEXT_HEADERS = {
+  'Content-Type': 'text/plain; charset=utf-8',
+  'Cache-Control': 'no-store',
+};
+
+/** What an expired link answers: as a JSON-RPC error to a POST, plain text to a GET. */
+const EXPIRED = `This diary link expired after ${AGENT_IDLE_DAYS} days unused. Ask the owner to connect you again from the diary; this link will not work again.`;
+
 /**
  * The checks both methods run, in order: diary host (404), Origin (403; an
  * agent sends none), the per-IP bucket (429) before any lookup, the token's
  * shape (404), the body's type and declared length on POST (415/413), the token
- * itself (404), the per-connection bucket (429).
+ * itself (404, or 410 once it went AGENT_IDLE_DAYS unused), the
+ * per-connection bucket (429).
  */
 async function admit(
   req: NextRequest,
@@ -717,6 +803,16 @@ async function admit(
       }
     }
     const ctx = await authenticateAgent(token);
+    if (ctx === 'expired') {
+      return {
+        response: body
+          ? diaryJson(
+              { jsonrpc: '2.0', id: null, error: { code: -32001, message: EXPIRED } },
+              410
+            )
+          : new NextResponse(EXPIRED, { status: 410, headers: TEXT_HEADERS }),
+      };
+    }
     if (!ctx) return { response: NOT_FOUND() };
     if (agentLimit && !(await limitStrict(agentLimit, ctx.id))) {
       return { response: diaryError(429, 'too many requests') };
@@ -790,6 +886,6 @@ export async function agentGet(
     return res;
   }
   return new NextResponse(agentInstructions(admitted.ctx.tz, via), {
-    headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' },
+    headers: TEXT_HEADERS,
   });
 }

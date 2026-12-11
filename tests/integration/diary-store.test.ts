@@ -472,6 +472,42 @@ describe(
       assert.equal(await store.removeAgent(id('a')), false);
     });
 
+    test('keep marks only a connection that exists; removal clears it too', async () => {
+      await store.initDiary(CID, wrap(), recovery(), MANAGE);
+      await store.addAgent(id('a'), agent('a', 1_000));
+      assert.equal(await store.keepAgent(id('a'), 7_000), true);
+      assert.equal(await store.keepAgent(id('b'), 7_000), false);
+      assert.equal(await local.raw.send(['HEXISTS', 'diary:agent-kept', id('b')]), 0);
+      const [listed] = await store.listAgents();
+      assert.deepEqual([listed.id, listed.used, listed.kept], [id('a'), null, 7_000]);
+      assert.deepEqual(await store.agentActivity(id('a')), { used: null, kept: 7_000 });
+
+      assert.equal(await store.removeAgent(id('a')), true);
+      assert.equal(await local.raw.send(['HEXISTS', 'diary:agent-kept', id('a')]), 0);
+      assert.equal(await store.keepAgent(id('a'), 8_000), false);
+    });
+
+    test('an entry instant is read without its ciphertext', async () => {
+      await store.initDiary(CID, wrap(), recovery(), MANAGE);
+      await store.addEntry(id('a'), 4_000, sealed('a'));
+      assert.equal(await store.entryInstant(id('a')), 4_000);
+      assert.equal(await store.entryInstant(id('b')), null);
+    });
+
+    test('a timeline page can stop at an instant', async () => {
+      await store.initDiary(CID, wrap(), recovery(), MANAGE);
+      for (const [c, a] of [
+        ['a', 1_000],
+        ['b', 2_000],
+        ['c', 3_000],
+      ] as const) {
+        await store.addEntry(id(c), a, sealed(c));
+      }
+      const page = await store.listTimeline({ since: 2_000, limit: 10 });
+      assert.deepEqual(ids(page.entries), [id('c'), id('b')]);
+      assert.equal(page.next, null);
+    });
+
     test('the export holds the diary, ciphertext only, and no agent', async () => {
       await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
       await store.addEntry(id('b'), 2_000, sealed('b'));

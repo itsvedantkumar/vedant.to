@@ -19,11 +19,13 @@ import {
   open,
   newAgentToken,
   newDataKeyBytes,
+  newEntryId,
   seal,
   wrapForPasskey,
   wrapForRecovery,
 } from '@/lib/diary/crypto.mjs';
 import { DIARY_AGENT_BODY_MAX } from '@/lib/validation';
+import { isoIn } from '@/lib/diary/day';
 
 const fake = new FakeRedis();
 stub('@/lib/redis', '@/tests/fakes/redis');
@@ -522,6 +524,96 @@ test('the last calendar day is a valid range end', async () => {
   assert.equal(days.isError, undefined);
 });
 
+// --- the 30-day read window ----------------------------------------------------
+
+const DAY_MS = 86_400_000;
+
+/** An entry stored straight into the diary at `ms`, sealed as the link seals one. */
+async function storeEntry(ms: number, text: string, key = diary.key): Promise<string> {
+  const id = newEntryId();
+  const plain = JSON.stringify({ v: 1, text, at: isoIn(ms, TZ), via: 'instinct' });
+  assert.equal(
+    await store.addEntry(id, ms, await seal(key, plain, entryAad(id))),
+    'added'
+  );
+  return id;
+}
+
+test('the read tools return only entries from the last 30 days', async () => {
+  // 31 days ago is 2026-11-10 in TZ, 29 days ago 2026-11-12.
+  const oldId = await storeEntry(NOW - 31 * DAY_MS, 'a heron, and the old gate');
+  await storeEntry(NOW - 29 * DAY_MS, 'a heron again');
+
+  const read = await tool('read_entries', { from: '2026-11-01', to: '2026-12-11' });
+  assert.deepEqual(
+    entriesOf(read).map((e) => e.text),
+    ['a heron again']
+  );
+  assert.match(read.content[0].text, /can only read the last 30 days; nothing older/);
+
+  const older = await tool('read_entries', { from: '2026-11-01', to: '2026-11-10' });
+  assert.equal(older.isError, undefined);
+  assert.deepEqual(entriesOf(older), []);
+  assert.match(older.content[0].text, /can only read the last 30 days/);
+
+  for (const args of [{}, { from: '2026-11-01' }]) {
+    const days = await tool('list_days', args);
+    assert.deepEqual(days.structuredContent?.days, [{ day: '2026-11-12', entries: 1 }]);
+  }
+  const olderDays = await tool('list_days', { to: '2026-11-10' });
+  assert.equal(olderDays.isError, undefined);
+  assert.deepEqual(olderDays.structuredContent?.days, []);
+  assert.match(olderDays.content[0].text, /can only read the last 30 days/);
+
+  assert.deepEqual(
+    entriesOf(await tool('search_entries', { query: 'heron' })).map((e) => e.text),
+    ['a heron again']
+  );
+  assert.deepEqual(entriesOf(await tool('search_entries', { query: 'gate' })), []);
+
+  // An old id answers exactly as an id that never existed.
+  const unknownId = 'Q'.repeat(16);
+  const unknown = await tool('delete_entry', { id: unknownId });
+  const refused = await tool('delete_entry', { id: oldId });
+  assert.equal(refused.isError, true);
+  assert.equal(
+    refused.content[0].text.replace(oldId, '<id>'),
+    unknown.content[0].text.replace(unknownId, '<id>')
+  );
+  assert.ok((await store.allEntries()).some((e) => e.id === oldId));
+});
+
+test('search never opens an entry older than 30 days', async () => {
+  // Sealed under another key: opening it would report it undecryptable.
+  const other = await importDataKey(newDataKeyBytes());
+  await storeEntry(NOW - 31 * DAY_MS, 'fine', other);
+  await storeEntry(NOW - DAY_MS, 'fine');
+  const found = await tool('search_entries', { query: 'fine' });
+  assert.equal(entriesOf(found).length, 1);
+  assert.doesNotMatch(found.content[0].text, /could not be decrypted/);
+});
+
+test('add_entry may date an entry long ago; the link then cannot read it back', async () => {
+  const at = isoIn(NOW - 60 * DAY_MS, TZ).slice(0, 16);
+  const added = await tool('add_entry', { text: 'the old flat on the hill', at });
+  assert.equal(added.isError, undefined, added.content[0].text);
+  assert.match(added.content[0].text, /older than 30 days/);
+  assert.equal((await store.allEntries()).length, 1);
+  const read = await tool('read_entries', { from: '2026-10-01', to: '2026-12-11' });
+  assert.deepEqual(entriesOf(read), []);
+  assert.deepEqual(entriesOf(await tool('search_entries', { query: 'flat' })), []);
+});
+
+test('the instructions and tool descriptions state the window and the expiry', async () => {
+  const init = await rpc('initialize', { protocolVersion: '2025-11-25' });
+  assert.match(init.json.result.instructions, /last 30 days/);
+  assert.match(init.json.result.instructions, /90 days/);
+  const { tools } = (await rpc('tools/list')).json.result as {
+    tools: { name: string; description: string }[];
+  };
+  for (const t of tools) assert.match(t.description, /30 days/, t.name);
+});
+
 test('a read stops at its size budget and says there is more', async () => {
   for (let i = 0; i < 15; i++) {
     await tool('add_entry', {
@@ -574,6 +666,61 @@ test('a valid link records its use', async () => {
   await rpc('tools/list');
   const [agent] = await store.listAgents();
   assert.equal(agent.used, NOW);
+});
+
+/** What an expired link answers, in both forms. */
+const EXPIRED =
+  /^This diary link expired after 90 days unused\. Ask the owner to connect you again\b/;
+
+test('a link unused for 90 days answers 410 once, then is gone', async () => {
+  // Connected a day before NOW and never used.
+  mock.timers.setTime(NOW + 89 * DAY_MS + 1);
+  const r = await rpc('tools/list');
+  assert.equal(r.status, 410);
+  assert.equal(r.res.headers.get('cache-control'), 'no-store');
+  assert.equal(r.json.jsonrpc, '2.0');
+  assert.equal(r.json.id, null);
+  assert.equal(r.json.error.code, -32001);
+  assert.match(r.json.error.message, EXPIRED);
+  assert.equal(await store.getAgent(diary.id), null);
+  assert.equal((await rpc('tools/list')).status, 404);
+});
+
+test('GET on an expired link says so in plain text', async () => {
+  mock.timers.setTime(NOW + 89 * DAY_MS + 1);
+  const get = await send({ method: 'GET' });
+  assert.equal(get.status, 410);
+  assert.equal(get.res.headers.get('content-type'), 'text/plain; charset=utf-8');
+  assert.match(get.body, EXPIRED);
+  assert.equal(await store.getAgent(diary.id), null);
+});
+
+test('a wrong secret on an expired link is the same 404 and removes nothing', async () => {
+  mock.timers.setTime(NOW + 200 * DAY_MS);
+  const wrong = await rpc('tools/list', undefined, {
+    token: `${diary.id}.${'A'.repeat(43)}`,
+  });
+  assert.equal(wrong.status, 404);
+  assert.equal(wrong.body, JSON.stringify({ error: 'not found' }));
+  assert.ok(await store.getAgent(diary.id));
+});
+
+test('a link used 89 days ago works, and each use slides its expiry', async () => {
+  await store.touchAgent(diary.id, NOW);
+  mock.timers.setTime(NOW + 89 * DAY_MS);
+  assert.equal((await rpc('tools/list')).status, 200);
+  const [agent] = await store.listAgents();
+  assert.equal(agent.used, NOW + 89 * DAY_MS);
+  mock.timers.setTime(NOW + 178 * DAY_MS);
+  assert.equal((await rpc('tools/list')).status, 200);
+});
+
+test('a kept link counts its 90 days from when it was kept', async () => {
+  assert.equal(await store.keepAgent(diary.id, NOW + 80 * DAY_MS), true);
+  mock.timers.setTime(NOW + 169 * DAY_MS);
+  assert.equal((await rpc('tools/list')).status, 200);
+  const [agent] = await store.listAgents();
+  assert.equal(agent.kept, NOW + 80 * DAY_MS);
 });
 
 test('host, origin, content type and size', async () => {

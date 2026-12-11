@@ -351,6 +351,36 @@ function turnOff(id: string, session: string, c: Call = {}) {
   );
 }
 
+function keep(id: string, session: string, c: Call = {}) {
+  return agentRoute.POST(
+    call(`/api/diary/agents/${id}`, {
+      body: { action: 'keep' },
+      cookies: { diary_session: session },
+      ...c,
+    }),
+    idParams(id)
+  );
+}
+
+function listAgents(session: string) {
+  return agentsRoute.GET(
+    call('/api/diary/agents', { cookies: { diary_session: session } })
+  );
+}
+
+const DAY_MS = 86_400_000;
+
+/** Stores a connection made `ago` ms before now, as connecting would have. */
+async function storedAgent(raw: Uint8Array<ArrayBuffer>, ago: number, label = 'old') {
+  const { body } = await agentBody(raw, label);
+  const { id, ...rest } = body;
+  assert.equal(
+    await diaryStore.addAgent(id, { v: 1, ...rest, at: Date.now() - ago }),
+    'added'
+  );
+  return id;
+}
+
 const SOME_ID = 'AAAAAAAAAAAAAAAA';
 
 // A request to every data route, carrying whatever credential `c` adds.
@@ -375,6 +405,14 @@ function everyDataRoute(c: Call) {
       () =>
         agentRoute.DELETE(
           call(`/api/diary/agents/${SOME_ID}`, { method: 'DELETE', ...c }),
+          idParams(SOME_ID)
+        ),
+    ],
+    [
+      'POST agent (keep)',
+      () =>
+        agentRoute.POST(
+          call(`/api/diary/agents/${SOME_ID}`, { body: { action: 'keep' }, ...c }),
           idParams(SOME_ID)
         ),
     ],
@@ -585,6 +623,7 @@ test('a cross-origin caller is refused, with or without a session', async () => 
     assert.equal((await connect(body, session, { origin })).status, 403, origin);
     assert.equal((await deleteEntry(id, session, { origin })).status, 403, origin);
     assert.equal((await turnOff(body.id, session, { origin })).status, 403, origin);
+    assert.equal((await keep(body.id, session, { origin })).status, 403, origin);
     assert.equal((await listEntries(session, '', { origin })).status, 403, origin);
     const agents = await agentsRoute.GET(
       call('/api/diary/agents', { cookies: { diary_session: session }, origin })
@@ -601,6 +640,7 @@ test('a cross-origin caller is refused, with or without a session', async () => 
   assert.equal((await connect(body, session, { origin: null })).status, 403);
   assert.equal((await deleteEntry(id, session, { origin: null })).status, 403);
   assert.equal((await turnOff(body.id, session, { origin: null })).status, 403);
+  assert.equal((await keep(body.id, session, { origin: null })).status, 403);
   // Nothing changed.
   assert.equal((await diaryStore.listTimeline({ limit: 10 })).entries[0]?.id, id);
   assert.deepEqual(await diaryStore.listAgents(), []);
@@ -752,6 +792,7 @@ test('an entry or agent id must be 16 base64url characters', async () => {
   ]) {
     assert.equal((await deleteEntry(id, session)).status, 400, id);
     assert.equal((await turnOff(id, session)).status, 400, id);
+    assert.equal((await keep(id, session)).status, 400, id);
   }
 });
 
@@ -1023,7 +1064,14 @@ test('connecting stores the wrap verbatim; the agent list never shows it', async
   const { agents } = JSON.parse(text) as { agents: Record<string, unknown>[] };
   assert.equal(agents.length, 2);
   for (const agent of agents) {
-    assert.deepEqual(Object.keys(agent).sort(), ['at', 'id', 'label', 'tz', 'used']);
+    assert.deepEqual(Object.keys(agent).sort(), [
+      'at',
+      'expiresAt',
+      'id',
+      'label',
+      'tz',
+      'used',
+    ]);
   }
   const byId = new Map(agents.map((x) => [x.id, x]));
   assert.deepEqual(byId.get(a.body.id), {
@@ -1032,8 +1080,10 @@ test('connecting stores the wrap verbatim; the agent list never shows it', async
     tz: 'Asia/Kolkata',
     at: now,
     used: null,
+    expiresAt: now + 90 * DAY_MS,
   });
   assert.equal(byId.get(b.body.id)?.used, now + 5);
+  assert.equal(byId.get(b.body.id)?.expiresAt, now + 5 + 90 * DAY_MS);
 });
 
 test('no more than the agent limit can be connected', async () => {
@@ -1075,6 +1125,85 @@ test('turning an agent off removes it; an unknown one is 404', async () => {
   const again = await turnOff(body.id, session);
   assert.equal(again.status, 404);
   assert.deepEqual(await again.json(), { error: 'no agent' });
+});
+
+test('the list says when each link expires, and drops links already expired', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, raw } = await setUp(device);
+  const now = Date.now();
+  mock.timers.enable({ apis: ['Date'], now });
+  const fresh = await storedAgent(raw, 0, 'fresh');
+  const used = await storedAgent(raw, 100 * DAY_MS, 'used');
+  await diaryStore.touchAgent(used, now - 30 * DAY_MS);
+  const edge = await storedAgent(raw, 90 * DAY_MS, 'edge');
+  const idle = await storedAgent(raw, 90 * DAY_MS + 1, 'idle');
+  const kept = await storedAgent(raw, 120 * DAY_MS, 'kept');
+  await diaryStore.keepAgent(kept, now - 10 * DAY_MS);
+
+  const res = await listAgents(session);
+  assert.equal(res.status, 200);
+  const { agents } = (await res.json()) as {
+    agents: { id: string; expiresAt: number }[];
+  };
+  assert.deepEqual(Object.fromEntries(agents.map((a) => [a.id, a.expiresAt])), {
+    [fresh]: now + 90 * DAY_MS,
+    [used]: now + 60 * DAY_MS,
+    [edge]: now,
+    [kept]: now + 80 * DAY_MS,
+  });
+  // The one past its 90 days is removed, wrap and all.
+  assert.equal(await diaryStore.getAgent(idle), null);
+});
+
+test("keep resets a link's 90 days; it needs the session, the proof and the diary origin", async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, raw } = await setUp(device);
+  const now = Date.now();
+  mock.timers.enable({ apis: ['Date'], now });
+  const id = await storedAgent(raw, 80 * DAY_MS);
+  const expiresAt = async () => {
+    const body: { agents: { expiresAt: number }[] } = await (
+      await listAgents(session)
+    ).json();
+    return body.agents[0].expiresAt;
+  };
+
+  const stranger = await agentRoute.POST(
+    call(`/api/diary/agents/${id}`, { body: { action: 'keep' } }),
+    idParams(id)
+  );
+  assert.equal(stranger.status, 401);
+  assert.equal((await keep(id, session, { proof: null })).status, 401);
+  const wrongProof = await keep(id, session, {
+    proof: await manageProof(newDataKeyBytes()),
+  });
+  assert.equal(wrongProof.status, 403);
+  assert.equal((await keep(id, session, { origin: 'https://evil.example' })).status, 403);
+  assert.equal((await keep(id, session, { contentType: 'text/plain' })).status, 415);
+  for (const body of [{}, { action: 'drop' }, { action: 'keep', extra: 1 }, []]) {
+    const bad = await agentRoute.POST(
+      call(`/api/diary/agents/${id}`, { body, cookies: { diary_session: session } }),
+      idParams(id)
+    );
+    assert.equal(bad.status, 400, JSON.stringify(body));
+  }
+  const unknown = await keep(SOME_ID, session);
+  assert.equal(unknown.status, 404);
+  assert.deepEqual(await unknown.json(), { error: 'no agent' });
+  assert.equal(await expiresAt(), now + 10 * DAY_MS);
+
+  const res = await keep(id, session);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true, expiresAt: now + 90 * DAY_MS });
+  assert.equal(await expiresAt(), now + 90 * DAY_MS);
+  // Keeping is not a use.
+  assert.equal((await diaryStore.listAgents())[0].used, null);
+
+  // A link already past its 90 days is not revived: it is removed.
+  const idle = await storedAgent(raw, 91 * DAY_MS, 'idle');
+  const late = await keep(idle, session);
+  assert.equal(late.status, 404);
+  assert.equal(await diaryStore.getAgent(idle), null);
 });
 
 // --- entries ---------------------------------------------------------------------------

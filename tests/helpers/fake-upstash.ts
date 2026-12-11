@@ -6,8 +6,9 @@
 //   ks:wa:ctr:*     the WebAuthn signature-counter CAS, by the store's own
 //                   counterAdvances()
 //   ks:wa:creds     the credential removal
-//   diary:*         INIT_LUA, LINK_LUA, ADD_ENTRY_LUA, DELETE_ENTRY_LUA and
-//                   ADD_AGENT_LUA, matched by their text in lib/diary/store
+//   diary:*         INIT_LUA, LINK_LUA, ADD_ENTRY_LUA, DELETE_ENTRY_LUA,
+//                   ADD_AGENT_LUA and KEEP_AGENT_LUA, matched by their text in
+//                   lib/diary/store
 //
 // tests/integration/*.test.ts lock each emulated contract against the real
 // script on redis-server.
@@ -175,6 +176,11 @@ export class FakeRedis {
     this.hash(key).set(field, raw);
   }
 
+  async zscore(key: string, member: string): Promise<number | null> {
+    this.calls.push('zscore');
+    return this.zsets.get(key)?.get(member) ?? null;
+  }
+
   /**
    * ZRANGE BYSCORE only: with `rev`, `start` is the max and `stop` the min.
    * `withScores` answers `[member, score, member, score, …]`, as Upstash does.
@@ -335,6 +341,11 @@ export class FakeRedis {
         if (agents.size >= Number(max)) return -2;
         if (agents.has(id)) return 0;
         agents.set(id, record);
+        return 1;
+      }
+      case diary.KEEP_AGENT_LUA: {
+        if (!this.hashes.get(keys[0])?.has(args[0])) return 0;
+        this.hash(keys[1]).set(args[0], args[1]);
         return 1;
       }
       default:
