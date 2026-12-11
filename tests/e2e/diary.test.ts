@@ -13,17 +13,35 @@
 // passkey on another authenticator, removing the first, idle-locking (which
 // revokes the photo's URL) and a passkey without PRF follow. Every non-local
 // request is answered with an empty 204, and any analytics request fails the run.
+// A second test lays out the three kinds of entry (text, photo only, text and
+// photos) at phone width and checks their geometry in Chrome and, from a static
+// copy of the page, in WebKit, the engine of every iPhone browser; without
+// WebKit installed (`npx playwright-core install webkit`) that half reports a skip.
 // E2E_SCREENSHOTS=<dir> saves a PNG of each screen, light and dark (not
 // DIARY_*: tests/setup.mjs clears that prefix).
 import { after, afterEach, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import sharp from 'sharp';
-import type { Browser, BrowserContext, CDPSession, Locator, Page } from 'playwright-core';
-import { dayBounds, dayIn, formatDay, formatTime, isoIn } from '@/lib/diary/day';
+import {
+  webkit,
+  type Browser,
+  type BrowserContext,
+  type CDPSession,
+  type Locator,
+  type Page,
+} from 'playwright-core';
+import {
+  dayBounds,
+  dayIn,
+  formatTime,
+  headingDay,
+  isoIn,
+  wallToMs,
+} from '@/lib/diary/day';
 import { DIARY_DEV_HOST } from '@/lib/diary/headers.mjs';
 import { freePort, launchBrowser, startServer, type Server } from '@/tests/e2e/server';
 import {
@@ -51,6 +69,8 @@ const TOOLS = [
   'search_entries',
   'delete_entry',
 ];
+/** An iPhone 15's screen, in CSS px. */
+const PHONE = { width: 393, height: 852 };
 
 let local: LocalUpstash;
 let bucket: FakeR2;
@@ -286,6 +306,177 @@ async function sessionCookie(context: BrowserContext): Promise<string | undefine
   return (await context.cookies(origin)).find((c) => c.name === 'diary_session')?.value;
 }
 
+/** An entry's time: the button that opens its options. */
+const options = (row: Locator) => row.getByRole('button', { name: /, entry options$/ });
+const expanded = async (row: Locator) =>
+  (await options(row).getAttribute('aria-expanded')) === 'true';
+
+/** Why the WebKit half of the layout test cannot run here, or false. */
+const WEBKIT_MISSING =
+  !existsSync(webkit.executablePath()) &&
+  'WebKit is not installed (npx playwright-core install webkit): the iPhone layout check did not run';
+
+type Span = { top: number; bottom: number };
+type TimelineLayout = {
+  entries: { time: Span; content: Span }[];
+  headingPx: number;
+  textPx: number;
+  scrollWidth: number;
+  width: number;
+};
+
+/**
+ * Runs in the page (Chrome live, or WebKit on the static copy): where each
+ * entry's time and its content (text from `texts`, photos) sit, and the font
+ * sizes of the day heading and the entry text.
+ */
+function measureTimeline(texts: string[]): TimelineLayout {
+  const span = (els: Element[]) => {
+    const rects = els.map((el) => el.getBoundingClientRect());
+    return {
+      top: Math.min(...rects.map((r) => r.top)),
+      bottom: Math.max(...rects.map((r) => r.bottom)),
+    };
+  };
+  const isText = (el: Element) => texts.includes(el.textContent ?? '');
+  const rows = [...document.querySelectorAll('main section ol > li')];
+  const heading = rows[0]?.closest('section')?.querySelector('h2');
+  const text = [...document.querySelectorAll('main section li p')].find(isText);
+  if (!heading || !text) throw new Error('no timeline on the page');
+  return {
+    entries: rows.map((li, i) => {
+      const time = li.querySelector('time');
+      const content = [
+        ...li.querySelectorAll('p, [role="group"][aria-label^="photos"]'),
+      ].filter((el) => el.getAttribute('role') === 'group' || isText(el));
+      if (!time || content.length === 0)
+        throw new Error(`entry ${i + 1} has no time or no content`);
+      return { time: span([time]), content: span(content) };
+    }),
+    headingPx: parseFloat(getComputedStyle(heading).fontSize),
+    textPx: parseFloat(getComputedStyle(text).fontSize),
+    scrollWidth: document.documentElement.scrollWidth,
+    width: window.innerWidth,
+  };
+}
+
+/** What is wrong with a timeline's layout; empty when nothing is. */
+function layoutProblems(layout: TimelineLayout): string[] {
+  const { entries, headingPx, textPx, scrollWidth, width } = layout;
+  const px = (n: number) => n.toFixed(1);
+  const problems: string[] = [];
+  entries.forEach(({ time, content }, i) => {
+    if (time.bottom > content.top)
+      problems.push(
+        `entry ${i + 1}: its time (bottom ${px(time.bottom)}) is not above its content (top ${px(content.top)})`
+      );
+  });
+  const gaps = entries.slice(1).map((e, i) => e.time.top - entries[i].content.bottom);
+  if (Math.max(...gaps) - Math.min(...gaps) > 1)
+    problems.push(`uneven gaps between entries: ${gaps.map(px).join(', ')} px`);
+  if (scrollWidth > width)
+    problems.push(`scrolls sideways: ${scrollWidth} px of content in ${width}`);
+  if (headingPx <= textPx)
+    problems.push(
+      `day heading ${headingPx} px is not bigger than entry text ${textPx} px`
+    );
+  return problems;
+}
+
+/**
+ * The page as static HTML: its DOM with every stylesheet's rules inlined (URLs
+ * made absolute), no scripts, and each decrypted photo, a blob: URL that dies
+ * with this page, swapped for a small 4:3 image.
+ */
+function staticCopy(page: Page): Promise<string> {
+  return page.evaluate(() => {
+    const css = [...document.styleSheets]
+      .map((sheet) =>
+        [...sheet.cssRules]
+          .map((rule) =>
+            rule.cssText.replace(
+              /url\("([^"]+)"\)/g,
+              (_, url: string) =>
+                `url("${new URL(url, sheet.href ?? location.href).href}")`
+            )
+          )
+          .join('\n')
+      )
+      .join('\n');
+    const canvas = document.createElement('canvas');
+    canvas.width = 8;
+    canvas.height = 6;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('no 2d canvas');
+    ctx.fillStyle = '#5b7fb0';
+    ctx.fillRect(0, 0, 8, 6);
+    const photo = canvas.toDataURL('image/png');
+    const copy = document.documentElement.cloneNode(true) as HTMLElement;
+    for (const el of copy.querySelectorAll('script, style, link, meta[http-equiv]'))
+      el.remove();
+    for (const img of copy.querySelectorAll('img'))
+      if (img.getAttribute('src')?.startsWith('blob:')) img.setAttribute('src', photo);
+    const style = document.createElement('style');
+    style.textContent = css;
+    copy.querySelector('head')?.append(style);
+    return `<!doctype html>\n${copy.outerHTML}`;
+  });
+}
+
+/** The static copy in WebKit at phone size: its layout problems; screenshots too. */
+async function webkitProblems(html: string, texts: string[]): Promise<string[]> {
+  const engine = await webkit.launch();
+  try {
+    const context = await engine.newContext({
+      viewport: PHONE,
+      deviceScaleFactor: 2,
+      isMobile: true,
+      hasTouch: true,
+    });
+    const copyUrl = `${origin}/e2e-timeline-copy`;
+    await context.route('**/*', async (route) => {
+      const url = new URL(route.request().url());
+      if (url.href === copyUrl)
+        return route.fulfill({ contentType: 'text/html; charset=utf-8', body: html });
+      if (url.origin !== origin) return route.fulfill({ status: 204 });
+      // Fonts, from the server the page came from.
+      const res = await fetch(new URL(url.pathname + url.search, server.base));
+      return route.fulfill({
+        status: res.status,
+        contentType: res.headers.get('content-type') ?? undefined,
+        body: Buffer.from(await res.arrayBuffer()),
+      });
+    });
+    const page = await context.newPage();
+    await page.goto(copyUrl);
+    await page.evaluate(() => document.fonts.ready.then(() => undefined));
+    const problems = layoutProblems(await page.evaluate(measureTimeline, texts));
+    if (SHOTS)
+      for (const colorScheme of ['light', 'dark'] as const) {
+        await page.emulateMedia({ colorScheme });
+        await page.screenshot({
+          path: join(SHOTS, `9-webkit-timeline-${colorScheme}.png`),
+          fullPage: true,
+          animations: 'disabled',
+        });
+      }
+    return problems;
+  } finally {
+    await engine.close();
+  }
+}
+
+/** From the empty diary: connects an agent named AGENT and returns its link. */
+async function connectAgent(page: Page): Promise<string> {
+  await page.getByRole('button', { name: /connect an agent/ }).click();
+  await page.getByLabel('name', { exact: true }).fill(AGENT);
+  await page.getByRole('button', { name: 'create link' }).click();
+  const line = await page.locator('[data-agent-link]').innerText();
+  const link = /: (\S+) — /.exec(line)?.[1];
+  assert.ok(link, `no link in: ${line}`);
+  return link;
+}
+
 const unlockButton = (page: Page) =>
   page.getByRole('button', { name: 'unlock the diary with your passkey' });
 const createButton = (page: Page) =>
@@ -504,9 +695,7 @@ test('an agent writes through its link; the page reads it and the server holds o
     r.url().includes('/api/diary/photos/')
   );
   await page.getByRole('button', { name: 'diary', exact: true }).click();
-  const day = page.getByRole('region', {
-    name: new RegExp(`^${formatDay(today)} · today$`),
-  });
+  const day = page.getByRole('region', { name: headingDay(today, today), exact: true });
   await day.waitFor();
   const rows = day.getByRole('listitem');
   await rows.nth(1).waitFor();
@@ -517,11 +706,11 @@ test('an agent writes through its link; the page reads it and the server holds o
       await rows.nth(1).locator('time').innerText()
     )
   );
-  assert.match(
-    await rows.nth(0).innerText(),
-    new RegExp(`${FIRST}[\\s\\S]*via ${AGENT}`)
-  );
-  assert.match(await rows.nth(1).innerText(), /via e2e agent/);
+  // Each entry is its time and what was written: no agent name, no delete until asked.
+  await rows.nth(0).getByText(FIRST, { exact: true }).waitFor();
+  for (const row of [rows.nth(0), rows.nth(1)])
+    assert.doesNotMatch(await row.innerText(), new RegExp(`via|${AGENT}|delete`));
+  assert.equal(await day.getByRole('button', { name: /delete/ }).count(), 0);
   // Plain text: the agent's markup shows as typed and renders nothing.
   await rows.nth(1).getByText(SECOND, { exact: true }).waitFor();
   assert.equal(await rows.nth(1).locator('b').count(), 0);
@@ -568,6 +757,7 @@ test('an agent writes through its link; the page reads it and the server holds o
   await thumb.click();
   await overlay.getByRole('button', { name: 'close' }).click();
   await overlay.waitFor({ state: 'detached' });
+  assert.equal(await expanded(rows.nth(1)), false, 'opening a photo opened the options');
 
   for (const value of await rawDiaryValues()) {
     assert.ok(!value.includes(MARKER), value);
@@ -575,12 +765,55 @@ test('an agent writes through its link; the page reads it and the server holds o
     assert.ok(!value.includes(secret), value);
   }
 
-  // Delete the first entry: two steps, no dialog.
-  page.on('dialog', (d) => assert.fail(`unexpected dialog: ${d.message()}`));
+  // An entry's options open from its time, or a tap on its text; a drag that
+  // selects the text opens nothing, and only one entry is open at a time.
+  const firstText = await rows.nth(0).getByText(FIRST, { exact: true }).boundingBox();
+  assert.ok(firstText);
+  const middle = firstText.y + firstText.height / 2;
+  await page.mouse.move(firstText.x + 2, middle);
+  await page.mouse.down();
+  await page.mouse.move(firstText.x + firstText.width - 2, middle, { steps: 5 });
+  await page.mouse.up();
+  assert.ok(
+    await page.evaluate(() => !document.getSelection()?.isCollapsed),
+    'the drag selected nothing'
+  );
+  assert.equal(await expanded(rows.nth(0)), false, 'selecting text opened the options');
+  await rows.nth(1).getByText(SECOND, { exact: true }).click();
+  assert.equal(await expanded(rows.nth(1)), true, 'a tap on the text opened nothing');
   await rows
-    .nth(0)
+    .nth(1)
     .getByRole('button', { name: /^delete the / })
-    .click();
+    .waitFor();
+  await page.keyboard.press('Escape');
+  assert.equal(await expanded(rows.nth(1)), false, 'Escape left the options open');
+  await rows.nth(1).getByText(SECOND, { exact: true }).click();
+  await options(rows.nth(0)).click();
+  assert.equal(await expanded(rows.nth(0)), true);
+  assert.equal(await expanded(rows.nth(1)), false, 'two entries open at once');
+  assert.equal(
+    await rows
+      .nth(1)
+      .getByRole('button', { name: /^delete the / })
+      .count(),
+    0
+  );
+  await shot(page, '4c-entry-options');
+  // From the options, Escape closes them and puts focus back on the time.
+  await page.keyboard.press('Tab');
+  const askDelete = rows.nth(0).getByRole('button', { name: /^delete the / });
+  assert.ok(await askDelete.evaluate((el) => el === document.activeElement));
+  await page.keyboard.press('Escape');
+  await askDelete.waitFor({ state: 'detached' });
+  assert.ok(
+    await options(rows.nth(0)).evaluate((el) => el === document.activeElement),
+    'focus did not return to the time'
+  );
+
+  // Delete the first entry: two steps from its options, no dialog.
+  page.on('dialog', (d) => assert.fail(`unexpected dialog: ${d.message()}`));
+  await options(rows.nth(0)).click();
+  await askDelete.click();
   const deleted = page.waitForResponse(
     (r) => r.request().method() === 'DELETE' && /\/api\/diary\/entries\//.test(r.url())
   );
@@ -702,6 +935,67 @@ test('an agent writes through its link; the page reads it and the server holds o
       !/Failed to load resource: the server responded with a status of 401/.test(e)
   );
   assert.deepEqual(unexpected, []);
+  await context.close();
+});
+
+test('text, photo-only and text-with-photos entries lay out evenly at phone width, in Chrome and WebKit', async (t) => {
+  const { context, page, errors } = await openDiary(true);
+  await unlock(page, errors, createButton(page));
+  const link = await connectAgent(page);
+  const agent = mcpClient(link);
+  await agent.initialize();
+  const today = dayIn(Date.now(), ZONE);
+  // Yesterday: four entries that can't straddle midnight however late it runs.
+  const yesterday = dayIn(dayBounds(today, ZONE)[0] - 1, ZONE);
+  const at = (time: string) => `${yesterday}T${time}`;
+  const jpeg = await makePhoto();
+  const upload = async () => {
+    const res = await fetch(`${link}/photos`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'image/jpeg' },
+      body: new Uint8Array(jpeg),
+    });
+    assert.equal(res.status, 201);
+    const uploaded: { photo: string } = await res.json();
+    return { upload: uploaded.photo };
+  };
+  const texts = [
+    'slept in, then went across town for the appointment.\n\nneed to start on the deck tomorrow morning',
+    'dinner with the team, two photos from the table',
+    'long walk after dinner. the street was empty and it was nice',
+  ];
+  await agent.tool('add_entry', { text: texts[0], at: at('20:36') });
+  await agent.tool('add_entry', { photos: [await upload()], at: at('20:43') });
+  await agent.tool('add_entry', {
+    text: texts[1],
+    photos: [await upload(), await upload()],
+    at: at('21:12'),
+  });
+  await agent.tool('add_entry', { text: texts[2], at: at('22:05') });
+
+  await page.setViewportSize(PHONE);
+  await page.getByRole('button', { name: 'diary', exact: true }).click();
+  const photos = page.locator('main section li img');
+  await photos.nth(2).waitFor();
+  for (const img of await photos.all()) await drawn(img);
+  assert.equal(await page.locator('main section ol > li').count(), 4);
+
+  await t.test('in Chrome', async () => {
+    assert.deepEqual(layoutProblems(await page.evaluate(measureTimeline, texts)), []);
+    await shot(page, '9-chrome-timeline');
+  });
+  const html = await staticCopy(page);
+  await t.test('in WebKit, from a static copy', { skip: WEBKIT_MISSING }, async () => {
+    assert.deepEqual(await webkitProblems(html, texts), []);
+  });
+
+  // The day is named by its date alone; this year's go without the year.
+  const day = page.getByRole('region', {
+    name: headingDay(yesterday, today),
+    exact: true,
+  });
+  assert.equal(await day.getByRole('listitem').count(), 4);
+  assert.deepEqual(errors, []);
   await context.close();
 });
 

@@ -20,6 +20,7 @@ older training data: read `node_modules/next/dist/docs/` before using a Next API
   `npm run build` first and Google Chrome installed locally.
 - `npm run e2e:diary`: browser test of the diary (`tests/e2e/diary.test.ts`), after
   `npm run build`; needs `redis-server` and Chrome. Diary changes need it green before merge.
+  Its timeline layout check also runs WebKit (`npx playwright-core install webkit` once); without it that half shows as skipped.
 - Vercel runs `npm run verify && npm run images:sync && npm run build && npm run e2e`; a
   red step blocks the deploy. On a pull request that build is the `Vercel` status check,
   the only CI (GitHub Actions is locked by billing). Production builds skip `e2e`.

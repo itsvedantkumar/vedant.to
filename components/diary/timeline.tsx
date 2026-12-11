@@ -7,7 +7,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { EntryPhotos } from '@/components/diary/photo';
 import { DIARY_PROOF_HEADER, entryAad, open } from '@/lib/diary/crypto.mjs';
-import { dayIn, formatDay, formatTime, isoIn } from '@/lib/diary/day';
+import { dayIn, formatTime, headingDay, isoIn } from '@/lib/diary/day';
 import { type DiaryPhotoRef, diaryEntryPlainSchema } from '@/lib/diary/schema';
 import type { ListedEntry } from '@/lib/diary/store';
 import { FOCUS_RING } from '@/lib/styles';
@@ -31,7 +31,6 @@ type Shown = {
   id: string;
   a: number;
   text: string | null;
-  via: string | null;
   photos: DiaryPhotoRef[];
 };
 
@@ -49,7 +48,7 @@ type Listing =
       /** Where the next older page starts; null when none is left. */
       next: number | null;
       older: 'idle' | 'loading' | 'failed';
-      /** The browser's day when the timeline loaded: "today" and "yesterday" labels. */
+      /** The browser's day when the timeline loaded: days in another year show it. */
       today: string;
     };
 
@@ -59,15 +58,9 @@ async function readEntry(key: CryptoKey, entry: ListedEntry): Promise<Shown> {
     const plain = diaryEntryPlainSchema.parse(
       JSON.parse(await open(key, sealed, entryAad(entry.id)))
     );
-    return {
-      id: entry.id,
-      a: entry.a,
-      text: plain.text,
-      via: plain.via,
-      photos: plain.photos ?? [],
-    };
+    return { id: entry.id, a: entry.a, text: plain.text, photos: plain.photos ?? [] };
   } catch {
-    return { id: entry.id, a: entry.a, text: null, via: null, photos: [] };
+    return { id: entry.id, a: entry.a, text: null, photos: [] };
   }
 }
 
@@ -99,12 +92,6 @@ function byDay(entries: Shown[], tz: string): { day: string; entries: Shown[] }[
   return [...days].map(([day, list]) => ({ day, entries: list.toReversed() }));
 }
 
-function previousDay(day: string): string {
-  const d = new Date(`${day}T00:00:00Z`);
-  d.setUTCDate(d.getUTCDate() - 1);
-  return d.toISOString().slice(0, 10);
-}
-
 export function Timeline({
   dataKey,
   proof,
@@ -119,6 +106,8 @@ export function Timeline({
 }) {
   const [listing, setListing] = useState<Listing>({ kind: 'loading' });
   const [tz] = useState(browserZone);
+  /** The one entry whose options (delete) are open. */
+  const [openId, setOpenId] = useState<string | null>(null);
 
   useEffect(() => {
     let live = true;
@@ -186,40 +175,36 @@ export function Timeline({
     );
   }
   if (listing.entries.length === 0) return <EmptyState onConnect={onConnect} />;
-
   const { today } = listing;
-  const yesterday = previousDay(today);
   return (
     <div>
-      {byDay(listing.entries, tz).map(({ day, entries }) => (
-        <section key={day} aria-labelledby={`day-${day}`} className="mb-10 last:mb-0">
-          <h2
-            id={`day-${day}`}
-            className="sticky top-0 z-10 -mx-3 bg-white/90 px-3 py-2 text-sm font-medium tracking-tight text-gray-900 backdrop-blur-sm dark:bg-zinc-950/90 dark:text-zinc-100"
-          >
-            {formatDay(day)}
-            {(day === today || day === yesterday) && (
-              <span className="font-normal text-gray-500 dark:text-zinc-400">
-                {' '}
-                · {day === today ? 'today' : 'yesterday'}
-              </span>
-            )}
-          </h2>
-          <ol className="space-y-1">
-            {entries.map((entry) => (
-              <EntryRow
-                key={entry.id}
-                entry={entry}
-                dataKey={dataKey}
-                tz={tz}
-                proof={proof}
-                onDeleted={removed}
-                onExpired={onExpired}
-              />
-            ))}
-          </ol>
-        </section>
-      ))}
+      <div className="space-y-16">
+        {byDay(listing.entries, tz).map(({ day, entries }) => (
+          <section key={day} aria-labelledby={`day-${day}`}>
+            <h2
+              id={`day-${day}`}
+              className="mb-6 border-b border-gray-200 pb-3 text-xl font-semibold tracking-tight text-gray-900 dark:border-zinc-800 dark:text-zinc-100"
+            >
+              {headingDay(day, today)}
+            </h2>
+            <ol className="space-y-7">
+              {entries.map((entry) => (
+                <EntryRow
+                  key={entry.id}
+                  entry={entry}
+                  dataKey={dataKey}
+                  tz={tz}
+                  proof={proof}
+                  open={openId === entry.id}
+                  onOpen={setOpenId}
+                  onDeleted={removed}
+                  onExpired={onExpired}
+                />
+              ))}
+            </ol>
+          </section>
+        ))}
+      </div>
 
       {(listing.next !== null || listing.older === 'failed') && (
         <div className="mt-12 flex flex-col items-center gap-3">
@@ -272,6 +257,8 @@ function EntryRow({
   dataKey,
   tz,
   proof,
+  open,
+  onOpen,
   onDeleted,
   onExpired,
 }: {
@@ -279,19 +266,54 @@ function EntryRow({
   dataKey: CryptoKey;
   tz: string;
   proof: string;
+  /** Its options are showing; one entry at a time. */
+  open: boolean;
+  /** Opens an entry's options (by id), or closes them (null). */
+  onOpen: (id: string | null) => void;
   onDeleted: (id: string) => void;
   onExpired: () => void;
 }) {
   const [deleting, setDeleting] = useState<Deleting>('idle');
+  const row = useRef<HTMLLIElement>(null);
+  const timeButton = useRef<HTMLButtonElement>(null);
   const askButton = useRef<HTMLButtonElement>(null);
   const confirmButton = useRef<HTMLButtonElement>(null);
   const asked = useRef(false);
+  // A confirm left behind when the options closed is not shown; a delete in
+  // flight, or its failure, stays in view.
+  const step = !open && deleting === 'confirm' ? 'idle' : deleting;
 
   useEffect(() => {
     if (deleting === 'confirm') confirmButton.current?.focus();
     // Back from a cancelled confirm: focus returns where it was.
     else if (deleting === 'idle' && asked.current) askButton.current?.focus();
   }, [deleting]);
+
+  // Escape closes the options wherever focus is, and gives focus back to the
+  // time when it was inside the entry.
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || deleting === 'working') return;
+      if (row.current?.contains(document.activeElement)) timeButton.current?.focus();
+      onOpen(null);
+    };
+    document.addEventListener('keydown', close);
+    return () => document.removeEventListener('keydown', close);
+  }, [open, deleting, onOpen]);
+
+  function toggle() {
+    if (open) return onOpen(null);
+    asked.current = false;
+    setDeleting((d) => (d === 'working' ? d : 'idle'));
+    onOpen(entry.id);
+  }
+
+  /** A tap on the text opens the options; a click that ends a text selection doesn't. */
+  function tapText() {
+    if (document.getSelection()?.isCollapsed === false) return;
+    toggle();
+  }
 
   async function remove() {
     setDeleting('working');
@@ -310,22 +332,36 @@ function EntryRow({
   }
 
   const time = formatTime(entry.a, tz);
+  const actions = `entry-${entry.id}-actions`;
+  // Actions keep a 44 px tap target without spacing the lines apart.
+  const tap = '-my-3 py-3';
   return (
-    <li className="-mx-3 grid grid-cols-[4.25rem_minmax(0,1fr)] items-baseline gap-x-4 rounded-xl px-3 py-4 transition-colors hover:bg-gray-50 focus-within:bg-gray-50 dark:hover:bg-zinc-900/60 dark:focus-within:bg-zinc-900/60 sm:grid-cols-[5rem_minmax(0,1fr)] sm:gap-x-6">
-      <time
-        dateTime={isoIn(entry.a, tz)}
-        className="text-sm tabular-nums tracking-tight text-gray-500 dark:text-zinc-400"
+    <li ref={row}>
+      <button
+        ref={timeButton}
+        type="button"
+        aria-expanded={open}
+        aria-controls={open ? actions : undefined}
+        aria-label={`${time}, entry options`}
+        className={`-mt-5 -mb-1 block w-fit pt-5 pb-1 pr-3 text-left text-[13px] leading-5 tabular-nums tracking-tight text-gray-500 hover:text-gray-900 aria-expanded:text-gray-900 dark:text-zinc-400 dark:hover:text-zinc-100 dark:aria-expanded:text-zinc-100 transition-colors ${FOCUS_RING}`}
+        onClick={toggle}
       >
-        {time}
-      </time>
-      <div className="min-w-0">
+        <time dateTime={isoIn(entry.a, tz)}>{time}</time>
+      </button>
+      <div className="mt-1">
         {entry.text === null ? (
-          <p className="italic leading-relaxed text-gray-500 dark:text-zinc-400">
+          <p
+            className="italic leading-relaxed text-gray-500 dark:text-zinc-400"
+            onClick={tapText}
+          >
             (couldn&apos;t read this entry)
           </p>
         ) : (
           entry.text !== '' && (
-            <p className="whitespace-pre-wrap wrap-break-word leading-relaxed text-gray-800 dark:text-zinc-300">
+            <p
+              className="whitespace-pre-wrap wrap-break-word leading-relaxed text-gray-800 dark:text-zinc-300"
+              onClick={tapText}
+            >
               {entry.text}
             </p>
           )
@@ -338,14 +374,14 @@ function EntryRow({
             onExpired={onExpired}
           />
         )}
-        <div className="mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-sm text-gray-500 dark:text-zinc-400">
-          {entry.via !== null && <span>via {entry.via}</span>}
-          {deleting === 'idle' && entry.via !== null && <span aria-hidden="true">·</span>}
-          {deleting === 'idle' && (
+      </div>
+      {step === 'idle' ? (
+        open && (
+          <div id={actions} className="mt-2 flex text-sm">
             <button
               ref={askButton}
               type="button"
-              className={INLINE_ACTION}
+              className={`${INLINE_ACTION} ${tap}`}
               aria-label={`delete the ${time} entry`}
               onClick={() => {
                 asked.current = true;
@@ -354,44 +390,41 @@ function EntryRow({
             >
               delete
             </button>
-          )}
-        </div>
-        {deleting !== 'idle' && (
-          <div
-            role="group"
-            aria-label={`delete the ${time} entry`}
-            className="mt-2 flex flex-wrap items-baseline gap-x-4 gap-y-1 text-sm text-gray-500 dark:text-zinc-400"
-            onKeyDown={(e) => {
-              if (e.key === 'Escape' && deleting !== 'working') setDeleting('idle');
-            }}
-          >
-            <span>
-              {deleting === 'failed'
-                ? "couldn't delete it. try again?"
-                : 'delete this entry for good?'}
-            </span>
-            <span className="flex items-baseline gap-x-4">
-              <button
-                ref={confirmButton}
-                type="button"
-                className={DANGER_ACTION}
-                disabled={deleting === 'working'}
-                onClick={remove}
-              >
-                {deleting === 'working' ? 'deleting…' : 'yes, delete'}
-              </button>
-              <button
-                type="button"
-                className={INLINE_ACTION}
-                disabled={deleting === 'working'}
-                onClick={() => setDeleting('idle')}
-              >
-                keep
-              </button>
-            </span>
           </div>
-        )}
-      </div>
+        )
+      ) : (
+        <div
+          id={actions}
+          role="group"
+          aria-label={`delete the ${time} entry`}
+          className="mt-2 flex flex-wrap items-baseline gap-x-4 gap-y-1 text-sm text-gray-500 dark:text-zinc-400"
+        >
+          <span>
+            {step === 'failed'
+              ? "couldn't delete it. try again?"
+              : 'delete this entry for good?'}
+          </span>
+          <span className="flex items-baseline gap-x-4">
+            <button
+              ref={confirmButton}
+              type="button"
+              className={`${DANGER_ACTION} ${tap}`}
+              disabled={step === 'working'}
+              onClick={remove}
+            >
+              {step === 'working' ? 'deleting…' : 'yes, delete'}
+            </button>
+            <button
+              type="button"
+              className={`${INLINE_ACTION} ${tap}`}
+              disabled={step === 'working'}
+              onClick={() => setDeleting('idle')}
+            >
+              keep
+            </button>
+          </span>
+        </div>
+      )}
     </li>
   );
 }
