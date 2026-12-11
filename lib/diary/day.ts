@@ -119,6 +119,21 @@ export function formatDay(day: string): string {
     .toLowerCase();
 }
 
+/**
+ * A timeline day heading: "december 11", and "december 11, 2025" when `day`
+ * is not in the year of `today` (both YYYY-MM-DD). UTC-pinned like formatDay.
+ */
+export function headingDay(day: string, today: string): string {
+  return new Date(`${day}T00:00:00Z`)
+    .toLocaleDateString('en-US', {
+      timeZone: 'UTC',
+      month: 'long',
+      day: 'numeric',
+      ...(day.slice(0, 4) === today.slice(0, 4) ? {} : { year: 'numeric' }),
+    })
+    .toLowerCase();
+}
+
 /** "7:42 pm" in `tz`. */
 export function formatTime(ms: number, tz: string): string {
   return new Date(ms)

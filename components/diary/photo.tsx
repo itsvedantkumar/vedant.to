@@ -27,7 +27,7 @@ async function readPhoto(key: CryptoKey, photo: DiaryPhotoRef): Promise<Blob | '
 }
 
 const TILE =
-  'relative block aspect-square w-full overflow-hidden rounded-lg bg-gray-100 dark:bg-zinc-900';
+  'relative block aspect-4/3 w-full overflow-hidden rounded-lg bg-gray-100 dark:bg-zinc-900';
 
 export function EntryPhotos({
   dataKey,
@@ -103,7 +103,8 @@ export function EntryPhotos({
       ref={grid}
       role="group"
       aria-label={`photos, ${label} entry`}
-      className="mt-3 grid max-w-md grid-cols-4 gap-2 first:mt-1"
+      // Two to a row; one photo alone is a single tile, not half a row.
+      className={`mt-3 grid gap-2 first:mt-0 ${photos.length === 1 ? 'max-w-64 grid-cols-1' : 'grid-cols-2'}`}
     >
       {tiles.map((tile, i) => {
         const photo = photos[i];

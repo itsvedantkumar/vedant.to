@@ -9,6 +9,7 @@ import {
   dayIn,
   formatDay,
   formatTime,
+  headingDay,
   isCalendarDay,
   isTimeZone,
   isoIn,
@@ -138,6 +139,13 @@ test('a day spans local midnight to local midnight, 23 or 25 hours across a chan
 
 test('a day reads as a lowercase long date, the same in every zone', () => {
   assert.equal(formatDay('2026-12-11'), 'friday, december 11, 2026');
+});
+
+test('a day heading names the month and day, and the year only when it is not this one', () => {
+  assert.equal(headingDay('2026-12-11', '2026-12-12'), 'december 11');
+  assert.equal(headingDay('2026-01-01', '2026-12-31'), 'january 1');
+  assert.equal(headingDay('2025-12-11', '2026-12-12'), 'december 11, 2025');
+  assert.equal(headingDay('2025-12-31', '2026-01-01'), 'december 31, 2025');
 });
 
 test('a time reads as a lowercase clock time in the zone', () => {
