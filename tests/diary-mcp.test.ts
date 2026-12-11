@@ -49,7 +49,8 @@ const headerRoute = await import('@/app/api/diary/mcp/route');
 const pathPhotosRoute = await import('@/app/api/diary/mcp/[token]/photos/route');
 const headerPhotosRoute = await import('@/app/api/diary/mcp/photos/route');
 const store = await import('@/lib/diary/store');
-const { processPhoto } = await import('@/lib/diary/photos');
+const { oneAtATime, PHOTO_QUEUE_WAITING_MAX, processPhoto } =
+  await import('@/lib/diary/photos');
 const { photoTransport } = await import('@/lib/diary/fetch-photo');
 const { NextRequest } = await import('next/server');
 
@@ -737,7 +738,7 @@ test('a link used 89 days ago works, and each use slides its expiry', async () =
 });
 
 test('a kept link counts its 90 days from when it was kept', async () => {
-  assert.equal(await store.keepAgent(diary.id, NOW + 80 * DAY_MS), true);
+  assert.equal(await store.keepAgent(diary.id, NOW + 80 * DAY_MS), NOW + 170 * DAY_MS);
   mock.timers.setTime(NOW + 169 * DAY_MS);
   assert.equal((await rpc('tools/list')).status, 200);
   const [agent] = await store.listAgents();
@@ -902,7 +903,11 @@ async function upload(bytes: Uint8Array, u: Upload = {}) {
   const res = u.bearer
     ? await headerPhotosRoute.POST(req)
     : await pathPhotosRoute.POST(req, { params: Promise.resolve({ token }) });
-  return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+  return {
+    status: res.status,
+    retryAfter: res.headers.get('retry-after'),
+    json: (await res.json()) as Record<string, unknown>,
+  };
 }
 
 /** The decrypted bytes of a stored photo. */
@@ -1240,6 +1245,58 @@ test('an expired upload stops counting toward the cap at the next save', async (
     store.DIARY_PHOTO_BYTES_MAX - 100
   );
   assert.ok(firstBytes > 100);
+});
+
+test('a cleanup whose R2 delete fails never blocks a photo save', async () => {
+  const first = String((await upload(await jpeg())).json.photo);
+  mock.timers.setTime(NOW + 66 * 60_000);
+  r2.deletesFail = true;
+  const errors = mock.method(console, 'error', () => {});
+  try {
+    const up = await upload(await jpeg());
+    assert.equal(up.status, 201);
+    serveLinks(await jpeg());
+    const linked = await tool('add_entry', {
+      text: 'by link',
+      photos: [{ url: 'https://photos.example/a.jpg' }],
+    });
+    assert.equal(linked.isError, undefined);
+  } finally {
+    r2.deletesFail = false;
+  }
+  // The expired upload stays, record and object, for a later cleanup.
+  assert.ok(fake.hashes.get('diary:photos')?.has(first));
+  assert.ok(r2.objects.has(`${BUCKET}/diary/photos/${first}`));
+  // Logged without ids or payload.
+  const logged = errors.mock.calls.map((c) => c.arguments.join(' '));
+  assert.ok(logged.includes('[diary] photo cleanup failed'), logged.join('\n'));
+  assert.ok(logged.every((line) => !line.includes(first)));
+});
+
+test('a full photo queue answers busy: 503 with Retry-After, or a tool error', async () => {
+  const gate = Promise.withResolvers<void>();
+  const held = [
+    oneAtATime(() => gate.promise),
+    ...Array.from({ length: PHOTO_QUEUE_WAITING_MAX }, () =>
+      oneAtATime(() => gate.promise)
+    ),
+  ];
+  try {
+    const up = await upload(await jpeg());
+    assert.equal(up.status, 503);
+    assert.equal(up.retryAfter, '5');
+    assert.deepEqual(up.json, { error: 'busy, try again in a moment' });
+    serveLinks(await jpeg());
+    const linked = await tool('add_entry', {
+      photos: [{ url: 'https://photos.example/a.jpg' }],
+    });
+    assert.equal(linked.isError, true);
+    assert.match(linked.content[0].text, /^Photo 1: .*busy.*try again in a moment/);
+    assert.equal(r2.puts.length, 0);
+  } finally {
+    gate.resolve();
+    await Promise.all(held);
+  }
 });
 
 test('without R2 an entry with photos is refused, and the upload is 503', async () => {

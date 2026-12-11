@@ -32,9 +32,12 @@ const PURGE_ROUNDS = 5;
  * uploads no entry claimed, and photos of entries deleted more than 30 days
  * ago (kept that long so a backup from before the delete can still restore
  * them). A failed export purges nothing. Their R2 objects go first, then
- * their records, by a script that re-checks each is still stale. An upload
- * is purged only 65 minutes after it was made, while an entry may claim it
- * for 60, so no entry can claim a photo whose bytes are being deleted.
+ * the records of those whose object is gone, by a script that re-checks
+ * each is still stale. An upload is purged only 65 minutes after it was
+ * made, while an entry may claim it for 60, so no entry can claim a photo
+ * whose bytes are being deleted. A purge that fails after the backup is
+ * stored still answers 200, with `purgeFailed: true` (the Worker reads only
+ * `key` and `bytes`); what was not purged is tried again the next night.
  * Uploads also purge a few expired ones as they go (lib/diary/photos.ts).
  *
  * Not rate limited: the token is 256 random bits, and metering would spend
@@ -59,6 +62,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return diaryError(401, 'unauthorized');
   }
 
+  let stored: { key: string; bytes: number; entries: number; photos: number };
   try {
     const data = await exportAll();
     const body = JSON.stringify(data);
@@ -71,23 +75,32 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         ContentType: 'application/json',
       })
     );
-    const now = Date.now();
-    let purged = 0;
-    for (let round = 0; round < PURGE_ROUNDS; round++) {
-      const n = await purgeStalePhotos({ client: r2, bucket }, now, PURGE_BATCH, {
-        trash: true,
-      });
-      if (n === 0) break;
-      purged += n;
-    }
-    return diaryJson({
+    stored = {
       key,
       bytes: Buffer.byteLength(body),
       entries: data.entries.length,
       photos: data.photos.length,
-      purged,
-    });
+    };
   } catch (err) {
     return diaryUnavailable(err);
   }
+
+  // The backup is stored: a purge that fails now is reported, not fatal.
+  const now = Date.now();
+  let purged = 0;
+  let purgeFailed = false;
+  try {
+    for (let round = 0; round < PURGE_ROUNDS; round++) {
+      const result = await purgeStalePhotos({ client: r2, bucket }, now, PURGE_BATCH, {
+        trash: true,
+      });
+      purged += result.purged;
+      if (result.failed > 0) purgeFailed = true;
+      if (result.purged === 0 || purgeFailed) break;
+    }
+  } catch {
+    purgeFailed = true;
+  }
+  if (purgeFailed) console.error('[diary] photo cleanup failed');
+  return diaryJson({ ...stored, purged, purgeFailed });
 }

@@ -4,11 +4,17 @@
 // and HTTP responses come from the test, never the network.
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createSocket, type Socket } from 'node:dgram';
 import { mock } from 'node:test';
 import { deflateSync } from 'node:zlib';
 import sharp from 'sharp';
 import {
   oneAtATime,
+  PHOTO_BUSY,
+  PHOTO_JOB_TIMEOUT_MS,
+  PHOTO_QUEUE_WAITING_MAX,
+  PhotoQueueBusy,
+  PhotoJobTimeout,
   processPhoto,
   readCapped,
   sniffPhoto,
@@ -281,6 +287,56 @@ test('oneAtATime runs work one after another and keeps going after a failure', a
   );
 });
 
+/** Lets every promise callback that is ready run. */
+async function settle(): Promise<void> {
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+}
+
+test('past the waiting limit the queue refuses at once, and processPhoto says busy', async () => {
+  const gate = Promise.withResolvers<void>();
+  const running = oneAtATime(() => gate.promise);
+  const waiting = Array.from({ length: PHOTO_QUEUE_WAITING_MAX }, (_, i) =>
+    oneAtATime(async () => i)
+  );
+  await settle();
+  await assert.rejects(
+    oneAtATime(async () => 'one too many'),
+    PhotoQueueBusy
+  );
+  assert.deepEqual(await processPhoto(await jpeg(10, 10)), {
+    ok: false,
+    busy: true,
+    reason: PHOTO_BUSY,
+  });
+  gate.resolve();
+  await running;
+  assert.deepEqual(await Promise.all(waiting), [...waiting.keys()]);
+  // Room again once the queue drains.
+  assert.equal(await oneAtATime(async () => 'next'), 'next');
+});
+
+test('a job that never settles is given up after its time limit, and the queue moves on', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const stuck = oneAtATime(() => Promise.withResolvers<never>().promise);
+    stuck.catch(() => {});
+    let ran = false;
+    const next = oneAtATime(async () => {
+      ran = true;
+      return 'next';
+    });
+    await settle();
+    mock.timers.tick(PHOTO_JOB_TIMEOUT_MS - 1);
+    await settle();
+    assert.equal(ran, false, 'still waiting just before the limit');
+    mock.timers.tick(1);
+    await assert.rejects(stuck, PhotoJobTimeout);
+    assert.equal(await next, 'next');
+  } finally {
+    mock.timers.reset();
+  }
+});
+
 test('readCapped stops reading past its limit', async () => {
   let pulled = 0;
   async function* chunks() {
@@ -543,4 +599,80 @@ test('a DNS lookup that never answers counts against the time limit', async () =
   assert.equal(got.ok, false);
   assert.match(!got.ok ? got.reason : '', /took longer than/);
   assert.equal(get.mock.callCount(), 0);
+});
+
+// --- the real resolver, against a DNS server on this machine ----------------------
+
+/**
+ * A UDP DNS server on 127.0.0.1 that answers every A query with 93.184.215.14
+ * and every AAAA query with 2606:4700:4700::1111, or, `silent`, never answers.
+ */
+async function dnsServer(silent: boolean): Promise<{ server: string; socket: Socket }> {
+  const socket = createSocket('udp4');
+  socket.on('message', (query, from) => {
+    if (silent) return;
+    let end = 12;
+    while (query[end] !== 0) end += query[end] + 1;
+    end += 5; // the name's zero byte, then type and class
+    const type = query.readUInt16BE(end - 4);
+    const rdata =
+      type === 1
+        ? Buffer.from([93, 184, 215, 14])
+        : type === 28
+          ? Buffer.from('26064700470000000000000000001111', 'hex')
+          : null;
+    const header = Buffer.alloc(12);
+    query.copy(header, 0, 0, 2);
+    header.writeUInt16BE(0x8180, 2); // a response, recursion available, no error
+    header.writeUInt16BE(1, 4);
+    header.writeUInt16BE(rdata ? 1 : 0, 6);
+    const answer = Buffer.alloc(rdata ? 12 + rdata.length : 0);
+    if (rdata) {
+      answer.writeUInt16BE(0xc00c, 0); // the name: a pointer to the question's
+      answer.writeUInt16BE(type, 2);
+      answer.writeUInt16BE(1, 4);
+      answer.writeUInt32BE(60, 6);
+      answer.writeUInt16BE(rdata.length, 10);
+      rdata.copy(answer, 12);
+    }
+    socket.send(
+      Buffer.concat([header, query.subarray(12, end), answer]),
+      from.port,
+      from.address
+    );
+  });
+  const bound = Promise.withResolvers<void>();
+  socket.bind(0, '127.0.0.1', bound.resolve);
+  await bound.promise;
+  return { server: `127.0.0.1:${socket.address().port}`, socket };
+}
+
+test('the resolver asks DNS directly for both address families', async () => {
+  const { server, socket } = await dnsServer(false);
+  try {
+    mock.property(photoTransport, 'dnsServers', [server]);
+    const got = await photoTransport.resolve(
+      'photos.example',
+      new AbortController().signal
+    );
+    assert.deepEqual(got, [
+      { address: '93.184.215.14', family: 4 },
+      { address: '2606:4700:4700::1111', family: 6 },
+    ]);
+  } finally {
+    socket.close();
+  }
+});
+
+test('a DNS server that never answers is cancelled when the download gives up', async () => {
+  const { server, socket } = await dnsServer(true);
+  try {
+    mock.property(photoTransport, 'dnsServers', [server]);
+    const giveUp = new AbortController();
+    const lookup = photoTransport.resolve('photos.example', giveUp.signal);
+    giveUp.abort();
+    await assert.rejects(lookup, { code: 'ECANCELLED' });
+  } finally {
+    socket.close();
+  }
 });

@@ -977,8 +977,10 @@ test('the backup needs its token before it reads anything, and returns no diary 
     'entries',
     'key',
     'photos',
+    'purgeFailed',
     'purged',
   ]);
+  assert.equal(out.purgeFailed, false);
   assert.match(String(out.key), /^backups\/diary-\d{4}-\d{2}-\d{2}\.json$/);
   assert.equal(out.entries, 1);
   assert.equal(r2Puts.length, 1);
@@ -1114,6 +1116,48 @@ test('a backup whose export fails purges nothing', async () => {
   assert.deepEqual(r2.deletes, []);
   assert.ok(r2.objects.has(`${PHOTO_BUCKET}/diary/photos/${stale.id}`));
   assert.ok(fake.hashes.get('diary:photos')?.has(stale.id));
+});
+
+test('a stored backup answers 200 even when its purge fails, saying so', async () => {
+  const device = dev.newAuthenticator(0);
+  const { key } = await setUp(device);
+  process.env.DIARY_BACKUP_TOKEN = BACKUP_TOKEN;
+  const refused = await storePhoto(key);
+  const deletable = await storePhoto(key);
+  for (const { id } of [refused, deletable]) {
+    fake.zsets.get('diary:photo-pending')!.set(id, Date.now() - 2 * 3_600_000);
+  }
+  const object = (id: string) => `${PHOTO_BUCKET}/diary/photos/${id}`;
+  const backup = () =>
+    backupRoute.POST(
+      call('/api/diary/backup', {
+        method: 'POST',
+        origin: null,
+        headers: { authorization: `Bearer ${BACKUP_TOKEN}` },
+      })
+    );
+  mock.method(console, 'error', () => {});
+
+  // R2 refuses one object: only the other photo is forgotten.
+  r2.refusedDeletes.add(object(refused.id));
+  const partly = await backup();
+  assert.equal(partly.status, 200);
+  const out = (await partly.json()) as Record<string, unknown>;
+  assert.equal(out.purged, 1);
+  assert.equal(out.purgeFailed, true);
+  assert.ok(r2.text(String(out.key)));
+  assert.ok(fake.hashes.get('diary:photos')?.has(refused.id));
+  assert.equal(fake.hashes.get('diary:photos')?.has(deletable.id), false);
+  assert.ok(r2.objects.has(object(refused.id)));
+
+  // Every delete throws: the backup still stands.
+  r2.deletesFail = true;
+  const failed = await backup();
+  assert.equal(failed.status, 200);
+  const again = (await failed.json()) as Record<string, unknown>;
+  assert.equal(again.purgeFailed, true);
+  assert.equal(again.purged, 0);
+  assert.ok(fake.hashes.get('diary:photos')?.has(refused.id));
 });
 
 test('the backup answers 503 when it is not configured', async () => {
@@ -1309,8 +1353,12 @@ test('the list says when each link expires, and drops links already expired', as
   await diaryStore.touchAgent(used, now - 30 * DAY_MS);
   const edge = await storedAgent(raw, 90 * DAY_MS, 'edge');
   const idle = await storedAgent(raw, 90 * DAY_MS + 1, 'idle');
-  const kept = await storedAgent(raw, 120 * DAY_MS, 'kept');
-  await diaryStore.keepAgent(kept, now - 10 * DAY_MS);
+  // Made 95 days ago and kept 10 days ago, while it still worked.
+  const kept = await storedAgent(raw, 95 * DAY_MS, 'kept');
+  assert.equal(
+    await diaryStore.keepAgent(kept, now - 10 * DAY_MS),
+    now - 10 * DAY_MS + 90 * DAY_MS
+  );
 
   const res = await listAgents(session);
   assert.equal(res.status, 200);

@@ -83,6 +83,19 @@ export const DIARY_PHOTO_BYTES_MAX = 5 * 1024 ** 3;
 /** Encrypted photo bytes one connection may store in any 24 hours. */
 export const PHOTO_AGENT_BYTES_PER_DAY = 1024 ** 3;
 const DAY_MS = 86_400_000;
+/** Days without use or a keep after which a link stops working for good. */
+export const AGENT_IDLE_DAYS = 90;
+const AGENT_IDLE_MS = AGENT_IDLE_DAYS * DAY_MS;
+
+/** When a connection expires: AGENT_IDLE_DAYS after it was last used, kept or made. */
+export function agentExpiresAt(a: {
+  at: number;
+  used: number | null;
+  kept: number | null;
+}): number {
+  return Math.max(a.at, a.used ?? 0, a.kept ?? 0) + AGENT_IDLE_MS;
+}
+
 /** How long an uploaded photo waits for an entry before it is purged. */
 export const PHOTO_PENDING_MS = 3_600_000;
 /** How long a deleted entry's photos stay, so a backup from before can restore them. */
@@ -203,7 +216,10 @@ end
 if at > want + tonumber(ARGV[6]) then return -3 end
 local pending = '{"v":1,"e":null'
 local photos = {}
+local seen = {}
 for i = 8, #ARGV do
+  if seen[ARGV[i]] then return -4 end
+  seen[ARGV[i]] = true
   local since = redis.call('ZSCORE', KEYS[6], ARGV[i])
   if not since or tonumber(since) < tonumber(ARGV[7]) then return -4 end
   local record = redis.call('HGET', KEYS[5], ARGV[i])
@@ -317,11 +333,51 @@ if redis.call('HLEN', KEYS[2]) >= tonumber(ARGV[3]) then return -2 end
 return redis.call('HSETNX', KEYS[2], ARGV[1], ARGV[2])
 `;
 
-/** Marks a connection kept at ARGV[2], only while it exists: 1 kept, 0 no such connection. */
-export const KEEP_AGENT_LUA = `
+/**
+ * Lua, shared by the agent scripts below: when connection ARGV[1] was last
+ * active (made at ARGV[3], used in KEYS[2], kept in KEYS[3]), and how to
+ * remove it from all three keys. ARGV[2] is the idle cutoff: last active
+ * before it means expired.
+ */
+const AGENT_ACTIVITY_LUA = `
+local function lastActive()
+  local used = tonumber(redis.call('HGET', KEYS[2], ARGV[1]) or '0') or 0
+  local kept = tonumber(redis.call('HGET', KEYS[3], ARGV[1]) or '0') or 0
+  return math.max(tonumber(ARGV[3]), used, kept)
+end
+local function remove()
+  local removed = redis.call('HDEL', KEYS[1], ARGV[1])
+  redis.call('HDEL', KEYS[2], ARGV[1])
+  redis.call('HDEL', KEYS[3], ARGV[1])
+  return removed
+end
+`;
+
+/**
+ * Marks a connection kept at ARGV[4], deciding expiry in the same script so
+ * a link another request is expiring is never answered as kept: 0 no such
+ * connection, -1 it was already idle past ARGV[2] (it is removed, not
+ * revived), else the new last-active ms.
+ */
+export const KEEP_AGENT_LUA = `${AGENT_ACTIVITY_LUA}
 if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0 then return 0 end
-redis.call('HSET', KEYS[2], ARGV[1], ARGV[2])
-return 1
+local last = lastActive()
+if last < tonumber(ARGV[2]) then
+  remove()
+  return -1
+end
+redis.call('HSET', KEYS[3], ARGV[1], ARGV[4])
+return math.max(last, tonumber(ARGV[4]))
+`;
+
+/**
+ * Removes a connection from all three keys: 1 removed, 0 there was none.
+ * With ARGV[2] (and its made-at ARGV[3]), only while it is still idle past
+ * that cutoff, so a use or keep a moment ago saves it.
+ */
+export const REMOVE_AGENT_LUA = `${AGENT_ACTIVITY_LUA}
+if ARGV[2] and lastActive() >= tonumber(ARGV[2]) then return 0 end
+return remove()
 `;
 
 export async function getRecovery(): Promise<RecoveryRecord | null> {
@@ -709,20 +765,51 @@ export async function touchAgent(id: string, at: number): Promise<void> {
   await db().hset(AGENT_USED, { [id]: at });
 }
 
-/** The owner kept a connection at `at`: false when there is no such connection. */
-export async function keepAgent(id: string, at: number): Promise<boolean> {
-  return (await db().eval(KEEP_AGENT_LUA, [AGENTS, AGENT_KEPT], [id, String(at)])) === 1;
+/**
+ * The owner keeps a connection at `now`: its new expiry, 'expired' when it
+ * was already past its idle days (it is removed instead), or null when there
+ * is no such connection.
+ */
+export async function keepAgent(
+  id: string,
+  now: number
+): Promise<number | 'expired' | null> {
+  const record = await getAgent(id);
+  if (!record) return null;
+  const result = Number(
+    await db().eval(
+      KEEP_AGENT_LUA,
+      [AGENTS, AGENT_USED, AGENT_KEPT],
+      [id, String(now - AGENT_IDLE_MS), String(record.at), String(now)]
+    )
+  );
+  if (result === 0) return null;
+  return result === -1 ? 'expired' : result + AGENT_IDLE_MS;
 }
 
 /** Turns a connection off: its wrap is gone, so its secret opens nothing. */
 export async function removeAgent(id: string): Promise<boolean> {
-  const client = db();
-  const [removed] = await Promise.all([
-    client.hdel(AGENTS, id),
-    client.hdel(AGENT_USED, id),
-    client.hdel(AGENT_KEPT, id),
-  ]);
-  return removed === 1;
+  return (
+    (await db().eval(REMOVE_AGENT_LUA, [AGENTS, AGENT_USED, AGENT_KEPT], [id])) === 1
+  );
+}
+
+/**
+ * Removes a connection made at `at` that is past its idle days at `now`,
+ * judged on its latest use and keep in the same script: false when it is
+ * gone already or was used or kept meanwhile.
+ */
+export async function removeExpiredAgent(
+  id: string,
+  at: number,
+  now: number
+): Promise<boolean> {
+  const result = await db().eval(
+    REMOVE_AGENT_LUA,
+    [AGENTS, AGENT_USED, AGENT_KEPT],
+    [id, String(now - AGENT_IDLE_MS), String(at)]
+  );
+  return result === 1;
 }
 
 export type DiaryExport = {

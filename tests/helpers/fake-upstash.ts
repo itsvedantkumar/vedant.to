@@ -8,8 +8,8 @@
 //   ks:wa:creds     the credential removal
 //   diary:*         INIT_LUA, LINK_LUA, ADD_ENTRY_LUA (with its photos),
 //                   DELETE_ENTRY_LUA, ADD_PHOTO_LUA, PURGE_PHOTOS_LUA,
-//                   ADD_AGENT_LUA and KEEP_AGENT_LUA, matched by their text in
-//                   lib/diary/store
+//                   ADD_AGENT_LUA, KEEP_AGENT_LUA and REMOVE_AGENT_LUA, matched
+//                   by their text in lib/diary/store
 //
 // tests/integration/*.test.ts lock each emulated contract against the real
 // script on redis-server.
@@ -330,6 +330,7 @@ export class FakeRedis {
         let at = Number(a);
         while (taken.has(at)) at++;
         if (at > Number(a) + Number(nudge)) return -3;
+        if (new Set(photoIds).size !== photoIds.length) return -4;
         const pending = this.zsets.get(pendingKey);
         for (const photo of photoIds) {
           const score = pending?.get(photo);
@@ -444,12 +445,41 @@ export class FakeRedis {
         return 1;
       }
       case diary.KEEP_AGENT_LUA: {
-        if (!this.hashes.get(keys[0])?.has(args[0])) return 0;
-        this.hash(keys[1]).set(args[0], args[1]);
-        return 1;
+        const [id, cutoff, , now] = args;
+        if (!this.hashes.get(keys[0])?.has(id)) return 0;
+        const last = this.agentLastActive(keys, args);
+        if (last < Number(cutoff)) {
+          this.removeAgentFields(keys, id);
+          return -1;
+        }
+        this.hash(keys[2]).set(id, now);
+        return Math.max(last, Number(now));
+      }
+      case diary.REMOVE_AGENT_LUA: {
+        const [id, cutoff] = args;
+        if (cutoff !== undefined && this.agentLastActive(keys, args) >= Number(cutoff)) {
+          return 0;
+        }
+        return this.removeAgentFields(keys, id);
       }
       default:
         throw new Error(`fake redis: no script emulation for ${keys.join(' ')}`);
     }
+  }
+
+  /** KEEP_AGENT_LUA and REMOVE_AGENT_LUA's lastActive(). */
+  private agentLastActive([, usedKey, keptKey]: string[], [id, , at]: string[]): number {
+    return Math.max(
+      Number(at),
+      Number(this.hashes.get(usedKey)?.get(id) ?? 0),
+      Number(this.hashes.get(keptKey)?.get(id) ?? 0)
+    );
+  }
+
+  /** Their remove(): 1 when the connection was there, else 0. */
+  private removeAgentFields(keys: string[], id: string): number {
+    const had = this.hashes.get(keys[0])?.has(id) ? 1 : 0;
+    for (const key of keys) this.hdelRaw(key, id);
+    return had;
   }
 }

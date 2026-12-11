@@ -4,11 +4,15 @@
  * runtime only.
  *
  * - https only, on the default or an explicit port; no cookies, no auth.
- * - The host is resolved first, and every address it resolves to must be
- *   public: no private, loopback, link-local, CGNAT, multicast, unspecified,
- *   reserved or IPv6 ULA/link-local/mapped address. The connection then goes
- *   to that vetted address (pinnedLookup), so a second DNS answer cannot move
- *   it inside (DNS rebinding). TLS still checks the certificate for the host.
+ * - The host is resolved first, straight from DNS (A and AAAA, through a
+ *   Resolver that is cancelled when the download gives up, so a silent DNS
+ *   server holds no thread of Node's shared pool, as dns.lookup would), and
+ *   every address it resolves to must be public: no private, loopback,
+ *   link-local, CGNAT, multicast, unspecified, reserved or IPv6
+ *   ULA/link-local/mapped address. An IP literal needs no lookup. The
+ *   connection then goes to that vetted address (pinnedLookup), so a second
+ *   DNS answer cannot move it inside (DNS rebinding). TLS still checks the
+ *   certificate for the host.
  * - At most PHOTO_REDIRECTS_MAX redirects, each checked the same way.
  * - photoTransport.timeoutMs (15 s) for everything, DNS lookups included;
  *   DIARY_PHOTO_URL_MAX bytes at most, by the declared length and while
@@ -19,13 +23,16 @@
  * DNS and HTTP without the network, and shorten the time limit.
  */
 
-import { lookup } from 'node:dns/promises';
+import { Resolver } from 'node:dns/promises';
 import { request } from 'node:https';
 import { BlockList, isIP, type LookupFunction } from 'node:net';
 import { readCapped, sniffPhoto } from '@/lib/diary/photos';
 import { DIARY_PHOTO_URL_MAX } from '@/lib/validation';
 
 export const PHOTO_REDIRECTS_MAX = 3;
+/** Per DNS query: how long one try waits, and how many tries. */
+const DNS_TRY_MS = 4_000;
+const DNS_TRIES = 2;
 
 export type Address = { address: string; family: 4 | 6 };
 
@@ -101,14 +108,41 @@ export function pinnedLookup(vetted: Address): LookupFunction {
 export const photoTransport = {
   /** The whole download's time limit: lookups, redirects and body. */
   timeoutMs: 15_000,
+  /** DNS servers to ask instead of the system's; empty means the system's. */
+  dnsServers: new Array<string>(),
 
-  /** Every address a host resolves to. */
-  async resolve(host: string): Promise<Address[]> {
-    const found = await lookup(host, { all: true, verbatim: true });
-    return found.map(({ address, family }) => ({
-      address,
-      family: family === 6 ? 6 : 4,
-    }));
+  /**
+   * Every IPv4 and IPv6 address a host resolves to; the queries are
+   * cancelled (rejecting with ECANCELLED) when `signal` aborts.
+   */
+  async resolve(host: string, signal: AbortSignal): Promise<Address[]> {
+    signal.throwIfAborted();
+    const resolver = new Resolver({ timeout: DNS_TRY_MS, tries: DNS_TRIES });
+    if (photoTransport.dnsServers.length > 0) {
+      resolver.setServers(photoTransport.dnsServers);
+    }
+    const cancel = () => resolver.cancel();
+    signal.addEventListener('abort', cancel, { once: true });
+    try {
+      const [v4, v6] = await Promise.allSettled([
+        resolver.resolve4(host),
+        resolver.resolve6(host),
+      ]);
+      const found: Address[] = [
+        ...(v4.status === 'fulfilled' ? v4.value : []).map((address) => ({
+          address,
+          family: 4 as const,
+        })),
+        ...(v6.status === 'fulfilled' ? v6.value : []).map((address) => ({
+          address,
+          family: 6 as const,
+        })),
+      ];
+      if (found.length === 0 && v4.status === 'rejected') throw v4.reason;
+      return found;
+    } finally {
+      signal.removeEventListener('abort', cancel);
+    }
   },
 
   /** A GET of `url` over a fresh TLS connection to `address`. */
@@ -146,9 +180,10 @@ export type PhotoFetch =
 const refuse = (reason: string): PhotoFetch => ({ ok: false, reason });
 
 /**
- * The vetted address for an https URL, or why there is none. A lookup is
- * raced against `deadline` (which rejects when `signal` aborts), since
- * dns.lookup itself cannot be cancelled.
+ * The vetted address for an https URL, or why there is none. The lookup is
+ * cancelled when `signal` aborts, and raced against `deadline` (which
+ * rejects then) so a stand-in transport that ignores the signal cannot hold
+ * the download either.
  */
 async function vet(
   url: URL,
@@ -162,7 +197,7 @@ async function vet(
   if (isIP(host)) {
     addresses = [{ address: host, family: isIP(host) === 6 ? 6 : 4 }];
   } else {
-    const lookedUp = photoTransport.resolve(host);
+    const lookedUp = photoTransport.resolve(host, signal);
     lookedUp.catch(() => {}); // a lookup that loses the race may still fail later
     try {
       addresses = await Promise.race([lookedUp, deadline]);
