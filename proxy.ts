@@ -82,9 +82,10 @@ const DIARY_PASSTHROUGH = /^\/(?:api\/diary\/|_next\/|icon\.png$|apple-icon\.png
 
 /**
  * Everything the diary host serves. The page lives at the internal route
- * /diary, reachable only by this rewrite; the diary API passes through; every
- * other path, the public site and the PostHog proxy included, is a 404 here.
- * Every response is off the record.
+ * /diary, which next.config.mjs maps `/` to on this host (a direct /diary is
+ * a 404 here); the diary API passes through; every other path, the public
+ * site and the PostHog proxy included, is a 404 here. Every response is off
+ * the record.
  */
 function diaryProxy(req: NextRequest): NextResponse {
   const { pathname } = req.nextUrl;
@@ -98,9 +99,7 @@ function diaryProxy(req: NextRequest): NextResponse {
     const requestHeaders = new Headers(req.headers);
     requestHeaders.set('x-nonce', nonce);
     requestHeaders.set('Content-Security-Policy', csp);
-    res = NextResponse.rewrite(new URL('/diary', req.url), {
-      request: { headers: requestHeaders },
-    });
+    res = NextResponse.next({ request: { headers: requestHeaders } });
   } else if (pathname === '/') {
     res = new NextResponse('method not allowed', {
       status: 405,

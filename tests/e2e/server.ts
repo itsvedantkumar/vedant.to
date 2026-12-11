@@ -31,13 +31,10 @@ export type Server = {
 };
 
 /**
- * `next start` on localhost. `env` is merged over the process environment;
- * an `undefined` value removes the variable.
- *
- * Not 127.0.0.1: Next hands the proxy a URL with 127.0.0.1 rewritten to
- * localhost, then treats a proxy rewrite whose origin differs from the
- * listen address as an external one, so the diary's rewrite would leave the
- * server and arrive without its host.
+ * `next start` on localhost, as a Vercel build runs it (NOW_BUILDER makes
+ * Next trust the Host header the way it does there, so a routing bug that
+ * shows up only in the Vercel build shows up here too). `env` is merged over
+ * the process environment; an `undefined` value removes the variable.
  */
 export async function startServer(
   port: number,
@@ -50,6 +47,7 @@ export async function startServer(
   const merged: Record<string, string | undefined> = {
     ...process.env,
     NODE_ENV: 'production',
+    NOW_BUILDER: '1',
     KEYSTATIC_SESSION_SECRET: randomBytes(32).toString('hex'),
     KEYSTATIC_GITHUB_CLIENT_ID: 'e2e',
     KEYSTATIC_GITHUB_CLIENT_SECRET: 'e2e',

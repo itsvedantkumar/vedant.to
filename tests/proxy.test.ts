@@ -193,7 +193,14 @@ test('matcher runs on every diary-host path except build output', () => {
 
 test('the diary page gets a nonce CSP that allows no third party', async () => {
   const res = await inProduction(() => proxy(onDiary('/')));
-  assert.match(res.headers.get('x-middleware-rewrite') ?? '', /\/diary$/);
+  // The page is reached by next.config's rewrite, not a proxy rewrite (which
+  // Next can treat as external); the nonce rides on the request headers.
+  assert.equal(res.headers.get('x-middleware-rewrite'), null);
+  assert.equal(res.headers.get('x-middleware-next'), '1');
+  assert.match(
+    res.headers.get('x-middleware-request-x-nonce') ?? '',
+    /^[A-Za-z0-9+/=]+$/
+  );
   const csp = res.headers.get('content-security-policy') ?? '';
   assert.match(csp, /script-src 'self' 'nonce-[A-Za-z0-9+/=]+'/);
   assert.match(csp, /connect-src 'self';/);

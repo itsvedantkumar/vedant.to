@@ -20,6 +20,7 @@ type CustomRoute = {
   match: (pathname: string) => false | Record<string, string>;
 };
 type HeaderRoute = CustomRoute & { headers: { key: string; value: string }[] };
+type RewriteRoute = CustomRoute & { destination: string };
 
 /** True when `route` applies to `pathname` requested on `host`, as Next decides it. */
 function applies(route: CustomRoute, pathname: string, host: string): boolean {
@@ -126,4 +127,19 @@ test('the PostHog proxy does not exist on the diary host', async () => {
       );
     }
   }
+});
+
+test('on the diary host, and only there, `/` is the diary page before any file route', async () => {
+  const { rewrites } = await loadCustomRoutes({ ...nextConfig });
+  const before: RewriteRoute[] = rewrites.beforeFiles.map((r: object) =>
+    buildCustomRoute('rewrite', r, '', false)
+  );
+  const diary = before.filter((r) => r.destination === '/diary');
+  assert.equal(diary.length, 1);
+  for (const host of [DIARY_HOST, 'diary.localhost:3000']) {
+    assert.equal(applies(diary[0], '/', host), true, host);
+    assert.equal(applies(diary[0], '/blog', host), false, host);
+  }
+  assert.equal(applies(diary[0], '/', SITE_HOST), false);
+  assert.equal(applies(diary[0], '/', `x${DIARY_HOST}`), false);
 });

@@ -97,19 +97,27 @@ export default {
   // to this origin: connect-src 'self' covers it and ad blockers see nothing.
   skipTrailingSlashRedirect: true,
   async rewrites() {
-    return [
-      {
-        source: '/ingest/static/:path*',
-        destination: 'https://us-assets.i.posthog.com/static/:path*',
-        // PostHog never loads on the diary; its proxy does not exist there.
-        missing: DIARY_HOSTS,
-      },
-      {
-        source: '/ingest/:path*',
-        destination: 'https://us.i.posthog.com/:path*',
-        missing: DIARY_HOSTS,
-      },
-    ];
+    return {
+      // The diary page lives at the internal route /diary; on its host, `/`
+      // is that page. A config rewrite, not one from proxy.ts: Next treats a
+      // proxy rewrite as external whenever the URL the proxy sees differs
+      // from the one the server resolves against (on Vercel builds it trusts
+      // the Host header and https), and an external rewrite loses the host.
+      beforeFiles: [{ source: '/', has: DIARY_HOSTS, destination: '/diary' }],
+      afterFiles: [
+        {
+          source: '/ingest/static/:path*',
+          destination: 'https://us-assets.i.posthog.com/static/:path*',
+          // PostHog never loads on the diary; its proxy does not exist there.
+          missing: DIARY_HOSTS,
+        },
+        {
+          source: '/ingest/:path*',
+          destination: 'https://us.i.posthog.com/:path*',
+          missing: DIARY_HOSTS,
+        },
+      ],
+    };
   },
   async headers() {
     // Public CSP is the static PUBLIC_CSP above. Only /keystatic and
