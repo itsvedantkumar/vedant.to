@@ -9,8 +9,10 @@ export const dynamic = 'force-dynamic';
 type Context = { params: Promise<{ id: string }> };
 
 /**
- * Deletes one entry, from the entries and the timeline together. Needs the
- * manage proof: a stolen session cookie can read ciphertext, never delete.
+ * Deletes one entry, from the entries and the timeline together, and moves
+ * its photos to the trash in the same store script (they 404 at once; the
+ * nightly backup purges their bytes after 30 days). Needs the manage proof:
+ * a stolen session cookie can read ciphertext, never delete.
  */
 export async function DELETE(
   req: NextRequest,

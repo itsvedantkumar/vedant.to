@@ -1,12 +1,17 @@
 // The agent link (app/api/diary/mcp/**, lib/diary/agent.ts): an MCP server
 // over streamable HTTP that adds, reads, searches and deletes diary entries,
-// driven against the in-memory Upstash fake with a real diary built from the
-// real crypto. Outside production the diary is http://diary.localhost.
+// with photos, driven against the in-memory Upstash and R2 fakes with a real
+// diary built from the real crypto. Photo links never reach the network: the
+// download's DNS and HTTP are mocked (lib/diary/fetch-photo.ts photoTransport).
+// Outside production the diary is http://diary.localhost.
 import { afterEach, beforeEach, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
+import sharp from 'sharp';
 import { stub } from '@/tests/alias-hook.mjs';
 import { limiter, resetLimiter } from '@/tests/fakes/ratelimit';
+import { setR2 } from '@/tests/fakes/r2';
 import { setRedis } from '@/tests/fakes/redis';
+import { FakeR2 } from '@/tests/helpers/fake-r2';
 import { FakeRedis } from '@/tests/helpers/fake-upstash';
 import {
   agentSecretHash,
@@ -17,27 +22,38 @@ import {
   kekFromAgentSecret,
   kekFromPrf,
   open,
+  openBytes,
   newAgentToken,
   newDataKeyBytes,
   newEntryId,
+  photoAad,
   seal,
   wrapForPasskey,
   wrapForRecovery,
 } from '@/lib/diary/crypto.mjs';
-import { DIARY_AGENT_BODY_MAX } from '@/lib/validation';
+import { DIARY_AGENT_BODY_MAX, DIARY_PHOTO_UPLOAD_MAX } from '@/lib/validation';
 import { isoIn } from '@/lib/diary/day';
 
 const fake = new FakeRedis();
+const r2 = new FakeR2();
 stub('@/lib/redis', '@/tests/fakes/redis');
+stub('@/lib/r2', '@/tests/fakes/r2');
 stub('@upstash/ratelimit', '@/tests/fakes/ratelimit');
 setRedis(fake);
+setR2(r2);
 
 // Dynamic, not static: the stubs above have to be in place before the routes
 // and their imports load, and static imports are hoisted above them.
 const pathRoute = await import('@/app/api/diary/mcp/[token]/route');
 const headerRoute = await import('@/app/api/diary/mcp/route');
+const pathPhotosRoute = await import('@/app/api/diary/mcp/[token]/photos/route');
+const headerPhotosRoute = await import('@/app/api/diary/mcp/photos/route');
 const store = await import('@/lib/diary/store');
+const { processPhoto } = await import('@/lib/diary/photos');
+const { photoTransport } = await import('@/lib/diary/fetch-photo');
 const { NextRequest } = await import('next/server');
+
+const BUCKET = 'diary-backups';
 
 // 2026-12-11 19:42 in Asia/Kolkata (+05:30).
 const NOW = Date.UTC(2026, 11, 11, 14, 12);
@@ -82,7 +98,9 @@ async function makeDiary(): Promise<Diary> {
 
 beforeEach(async () => {
   fake.reset();
+  r2.reset();
   resetLimiter();
+  process.env.R2_BACKUP_BUCKET_NAME = BUCKET;
   mock.timers.enable({ apis: ['Date'], now: NOW });
   diary = await makeDiary();
   fake.calls.length = 0;
@@ -90,6 +108,8 @@ beforeEach(async () => {
 
 afterEach(() => {
   mock.timers.reset();
+  mock.restoreAll();
+  delete process.env.R2_BACKUP_BUCKET_NAME;
 });
 
 type Send = {
@@ -166,6 +186,7 @@ type Entry = {
   time: string;
   text?: string;
   unreadable?: boolean;
+  photos?: number;
 };
 const entriesOf = (r: ToolResult) => r.structuredContent?.entries as Entry[];
 
@@ -830,4 +851,417 @@ test('the token works as a bearer header on /api/diary/mcp', async () => {
     body: {},
   });
   assert.equal(wrong.status, 404);
+});
+
+// --- photos ---------------------------------------------------------------------
+
+async function jpeg(width = 64, height = 48): Promise<Buffer> {
+  return sharp({ create: { width, height, channels: 3, background: '#4a8' } })
+    .jpeg({ quality: 95 })
+    .withExif({ IFD3: { GPSLatitudeRef: 'N', GPSLatitude: '12/1 58/1 30/1' } })
+    .toBuffer();
+}
+
+type Upload = {
+  token?: string;
+  bearer?: boolean;
+  contentType?: string;
+  /** The content-length header; null streams the body with none. */
+  length?: string | null;
+};
+
+/** POSTs raw bytes to the link's photo upload endpoint. */
+async function upload(bytes: Uint8Array, u: Upload = {}) {
+  const token = u.token ?? diary.token;
+  const headers = new Headers({
+    host: HOST,
+    'x-vercel-forwarded-for': '203.0.113.9',
+    'content-type': u.contentType ?? 'image/jpeg',
+  });
+  if (u.length !== null) headers.set('content-length', u.length ?? String(bytes.length));
+  if (u.bearer) headers.set('authorization', `Bearer ${token}`);
+  const data = new Uint8Array(bytes);
+  const body =
+    u.length === null
+      ? new ReadableStream<Uint8Array<ArrayBuffer>>({
+          start(c) {
+            for (let at = 0; at < data.length; at += 65_536) {
+              c.enqueue(data.subarray(at, at + 65_536));
+            }
+            c.close();
+          },
+        })
+      : data;
+  const path = u.bearer ? '/api/diary/mcp/photos' : `/api/diary/mcp/${token}/photos`;
+  const req = new NextRequest(`http://${HOST}${path}`, {
+    method: 'POST',
+    headers,
+    body,
+    duplex: 'half',
+  });
+  const res = u.bearer
+    ? await headerPhotosRoute.POST(req)
+    : await pathPhotosRoute.POST(req, { params: Promise.resolve({ token }) });
+  return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+}
+
+/** The decrypted bytes of a stored photo. */
+async function storedPhoto(id: string): Promise<Buffer> {
+  const body = r2.objects.get(`${BUCKET}/diary/photos/${id}`);
+  assert.ok(body, `no object for photo ${id}`);
+  return Buffer.from(await openBytes(diary.key, body, photoAad(id)));
+}
+
+/** The sealed plaintext of the one stored entry. */
+async function onlyEntryPlain() {
+  const [listed] = await store.allEntries();
+  return JSON.parse(await open(diary.key, listed, entryAad(listed.id)));
+}
+
+test('an uploaded photo is stored encrypted, attached, and only counted on reads', async () => {
+  const input = await jpeg();
+  const up = await upload(input);
+  assert.equal(up.status, 201);
+  assert.deepEqual(Object.keys(up.json).sort(), ['expires_in', 'photo']);
+  assert.equal(up.json.expires_in, 3600);
+  const photo = String(up.json.photo);
+  assert.match(photo, /^[A-Za-z0-9_-]{16}$/);
+
+  // R2 holds ciphertext that opens, under this id only, to the processed image.
+  const [put] = r2.puts;
+  assert.equal(put.Key, `diary/photos/${photo}`);
+  assert.equal(put.Bucket, BUCKET);
+  assert.equal(put.ContentType, 'application/octet-stream');
+  assert.ok(!Buffer.from(put.Body).includes(input.subarray(0, 64)));
+  const processed = await processPhoto(input);
+  assert.ok(processed.ok);
+  assert.deepEqual(await storedPhoto(photo), Buffer.from(processed.photo.bytes));
+  await assert.rejects(
+    openBytes(
+      diary.key,
+      r2.objects.get(`${BUCKET}/diary/photos/${photo}`)!,
+      photoAad('A'.repeat(16))
+    )
+  );
+  assert.ok(await store.pendingPhoto(photo));
+  assert.equal(await store.livePhoto(photo), null);
+
+  const added = await tool('add_entry', {
+    text: 'the lake',
+    photos: [{ upload: photo }],
+  });
+  assert.equal(added.isError, undefined, added.content[0].text);
+  assert.match(added.content[0].text, /with 1 photo \(id/);
+  assert.equal(added.structuredContent?.photos, 1);
+  assert.deepEqual((await onlyEntryPlain()).photos, [
+    { id: photo, t: 'image/jpeg', w: 64, h: 48 },
+  ]);
+  assert.equal(await store.pendingPhoto(photo), null);
+  assert.equal((await store.livePhoto(photo))?.e, (await store.allEntries())[0].id);
+
+  for (const read of [
+    await tool('read_entries'),
+    await tool('search_entries', { query: 'lake' }),
+  ]) {
+    assert.match(read.content[0].text, /via instinct \(1 photo\)\n {2}the lake/);
+    assert.equal(entriesOf(read)[0].photos, 1);
+    const all = JSON.stringify(read);
+    assert.ok(!all.includes(photo), 'a read names no photo');
+    assert.ok(all.length < 2_000, 'a read carries no image bytes');
+  }
+
+  // An upload belongs to one entry.
+  const again = await tool('add_entry', { text: 'again', photos: [{ upload: photo }] });
+  assert.equal(again.isError, true);
+  assert.equal((await store.allEntries()).length, 1);
+});
+
+test('a photo alone is an entry; reads say how many', async () => {
+  const ids: string[] = [];
+  for (let i = 0; i < 2; i++)
+    ids.push(String((await upload(await jpeg(20 + i, 20))).json.photo));
+  const added = await tool('add_entry', { photos: ids.map((upload) => ({ upload })) });
+  assert.equal(added.isError, undefined, added.content[0].text);
+  const plain = await onlyEntryPlain();
+  assert.equal(plain.text, '');
+  assert.deepEqual(
+    plain.photos.map((p: { id: string }) => p.id),
+    ids
+  );
+  const read = await tool('read_entries');
+  assert.match(read.content[0].text, /via instinct \(2 photos\)$/m);
+});
+
+test('a photo link is downloaded from the vetted address, processed and stored encrypted', async () => {
+  const served = await jpeg(80, 60);
+  const asked: string[] = [];
+  mock.method(photoTransport, 'resolve', async () => [
+    { address: '93.184.215.14', family: 4 },
+  ]);
+  mock.method(photoTransport, 'get', async (url: URL, address: { address: string }) => {
+    asked.push(`${url.href} @ ${address.address}`);
+    return {
+      status: 200,
+      location: null,
+      length: served.length,
+      body: (async function* () {
+        yield served;
+      })(),
+      cancel: () => {},
+    };
+  });
+  const added = await tool('add_entry', {
+    photos: [{ url: 'https://photos.example/lake.jpg' }],
+  });
+  assert.equal(added.isError, undefined, added.content[0].text);
+  assert.deepEqual(asked, ['https://photos.example/lake.jpg @ 93.184.215.14']);
+  const [ref] = (await onlyEntryPlain()).photos;
+  const again = await processPhoto(served);
+  assert.ok(again.ok);
+  assert.deepEqual(await storedPhoto(ref.id), Buffer.from(again.photo.bytes));
+  assert.equal((await store.livePhoto(ref.id))?.t, 'image/jpeg');
+});
+
+test('a refused photo link saves nothing and says why', async () => {
+  mock.method(photoTransport, 'resolve', async () => [
+    { address: '10.0.0.7', family: 4 },
+  ]);
+  const get = mock.method(photoTransport, 'get', async () => {
+    throw new Error('must not connect');
+  });
+  for (const url of ['https://inside.example/a.jpg', 'http://photos.example/a.jpg']) {
+    const r = await tool('add_entry', { text: 'look', photos: [{ url }] });
+    assert.equal(r.isError, true, url);
+    assert.match(r.content[0].text, /^Photo 1: .*Nothing was saved\.$/);
+  }
+  assert.equal(get.mock.callCount(), 0);
+  assert.deepEqual(await store.allEntries(), []);
+  assert.equal(r2.puts.length, 0);
+});
+
+test('five photos, or neither text nor photos, are refused before any work', async () => {
+  const five = Array.from({ length: 5 }, () => ({ upload: newEntryId() }));
+  for (const args of [
+    { text: 'many', photos: five },
+    {},
+    { text: '   ' },
+    { photos: [] },
+  ]) {
+    const r = await tool('add_entry', args);
+    assert.equal(r.isError, true, JSON.stringify(args));
+    assert.match(r.content[0].text, /^Invalid arguments/);
+  }
+  const twice = newEntryId();
+  const dup = await tool('add_entry', { photos: [{ upload: twice }, { upload: twice }] });
+  assert.equal(dup.isError, true);
+  assert.deepEqual(await store.allEntries(), []);
+});
+
+test('an unknown or expired upload cannot be attached', async () => {
+  const unknown = await tool('add_entry', {
+    text: 'x',
+    photos: [{ upload: newEntryId() }],
+  });
+  assert.equal(unknown.isError, true);
+  const photo = String((await upload(await jpeg())).json.photo);
+  mock.timers.setTime(NOW + store.PHOTO_PENDING_MS + 1);
+  const late = await tool('add_entry', { text: 'x', photos: [{ upload: photo }] });
+  assert.equal(late.isError, true);
+  assert.match(late.content[0].text, /older than an hour/);
+  assert.deepEqual(await store.allEntries(), []);
+});
+
+test('upload refusals: not an image, too large, wrong type, bad token, rate', async () => {
+  const notImage = await upload(Buffer.from('<!doctype html><p>hello'));
+  assert.equal(notImage.status, 415);
+
+  fake.calls.length = 0;
+  const declared = await upload(Buffer.from('x'), {
+    length: String(DIARY_PHOTO_UPLOAD_MAX + 1),
+  });
+  assert.equal(declared.status, 413);
+  assert.deepEqual(fake.calls, [], 'refused before the token lookup');
+
+  const big = Buffer.concat([await jpeg(), Buffer.alloc(DIARY_PHOTO_UPLOAD_MAX)]);
+  const streamed = await upload(big, { length: null });
+  assert.equal(streamed.status, 413);
+
+  const text = await upload(await jpeg(), { contentType: 'text/plain' });
+  assert.equal(text.status, 415);
+  const raw = await upload(await jpeg(), { contentType: 'application/octet-stream' });
+  assert.equal(raw.status, 201);
+
+  const wrong = await upload(await jpeg(), { token: `${diary.id}.${'A'.repeat(43)}` });
+  assert.equal(wrong.status, 404);
+
+  limiter.answer = (prefix) => ({ success: prefix !== 'diary-agent-photo' });
+  const limited = await upload(await jpeg());
+  assert.equal(limited.status, 429);
+  const linked = await tool('add_entry', {
+    photos: [{ url: 'https://photos.example/a.jpg' }],
+  });
+  assert.equal(linked.isError, true);
+  assert.match(linked.content[0].text, /Too many photos/);
+  resetLimiter();
+
+  // One stored photo: the octet-stream upload.
+  assert.equal(r2.puts.length, 1);
+
+  const bearer = await upload(await jpeg(), { bearer: true });
+  assert.equal(bearer.status, 201);
+});
+
+test('the photo bytes cap refuses uploads and links alike', async () => {
+  fake.strings.set('diary:photo-bytes', String(store.DIARY_PHOTO_BYTES_MAX - 10));
+  const up = await upload(await jpeg());
+  assert.equal(up.status, 409);
+  assert.deepEqual(up.json, { error: 'no room for more photos' });
+  const served = await jpeg();
+  mock.method(photoTransport, 'resolve', async () => [
+    { address: '93.184.215.14', family: 4 },
+  ]);
+  mock.method(photoTransport, 'get', async () => ({
+    status: 200,
+    location: null,
+    length: null,
+    body: (async function* () {
+      yield served;
+    })(),
+    cancel: () => {},
+  }));
+  const linked = await tool('add_entry', {
+    photos: [{ url: 'https://photos.example/a.jpg' }],
+  });
+  assert.equal(linked.isError, true);
+  assert.match(linked.content[0].text, /no room for more photos/);
+  assert.equal(r2.puts.length, 0);
+  assert.deepEqual(await store.allEntries(), []);
+});
+
+test('delete_entry moves the entry’s photos to the trash, out of the cap', async () => {
+  const photo = String((await upload(await jpeg())).json.photo);
+  const { id } = (
+    await tool('add_entry', { text: 'gone soon', photos: [{ upload: photo }] })
+  ).structuredContent as Entry;
+  assert.ok(await store.livePhoto(photo));
+  const stored = Number(fake.strings.get('diary:photo-bytes'));
+  assert.ok(stored > 0);
+  const del = await tool('delete_entry', { id });
+  assert.equal(del.isError, undefined);
+  assert.equal(await store.livePhoto(photo), null);
+  assert.equal(fake.zsets.get('diary:photo-trash')?.get(photo), NOW);
+  // Its bytes no longer count toward the cap; they are tracked as trash.
+  assert.equal(Number(fake.strings.get('diary:photo-bytes')), 0);
+  assert.equal(Number(fake.strings.get('diary:photo-trash-bytes')), stored);
+  // The bytes stay until the backup purges them, 30 days on.
+  assert.ok(r2.objects.has(`${BUCKET}/diary/photos/${photo}`));
+});
+
+/** Every photo link resolves to a public address and answers `bytes`. */
+function serveLinks(bytes: Uint8Array) {
+  mock.method(photoTransport, 'resolve', async () => [
+    { address: '93.184.215.14', family: 4 },
+  ]);
+  mock.method(photoTransport, 'get', async () => ({
+    status: 200,
+    location: null,
+    length: null,
+    body: (async function* () {
+      yield bytes;
+    })(),
+    cancel: () => {},
+  }));
+}
+
+/** A 16000 × 16000 lossless WebP in 34 bytes: about 1 GB once decoded. */
+const WEBP_BOMB = Buffer.from(
+  '524946461a000000574542505650384c0e0000002f7ffe9f0f071011fd0f4444ff03',
+  'hex'
+);
+
+test('a pixel bomb is refused, uploaded or linked, and nothing is stored', async () => {
+  const up = await upload(WEBP_BOMB, { contentType: 'image/webp' });
+  assert.equal(up.status, 422);
+  assert.match(String(up.json.error), /too many pixels/);
+  serveLinks(WEBP_BOMB);
+  const linked = await tool('add_entry', {
+    photos: [{ url: 'https://photos.example/bomb.webp' }],
+  });
+  assert.equal(linked.isError, true);
+  assert.match(linked.content[0].text, /^Photo 1: the image has too many pixels/);
+  assert.equal(r2.puts.length, 0);
+  assert.equal(fake.hashes.has('diary:photos'), false);
+  assert.deepEqual(await store.allEntries(), []);
+});
+
+test('one connection stores at most 1 GiB of photos in 24 hours', async () => {
+  const GiB = 1024 ** 3;
+  fake.zsets.set(
+    `diary:photo-budget:${diary.id}`,
+    new Map([[`${newEntryId()}:${GiB - 100}`, NOW - 1_000]])
+  );
+  const up = await upload(await jpeg());
+  assert.equal(up.status, 429);
+  assert.deepEqual(up.json, { error: 'daily photo budget used up' });
+  serveLinks(await jpeg());
+  const linked = await tool('add_entry', {
+    photos: [{ url: 'https://photos.example/a.jpg' }],
+  });
+  assert.equal(linked.isError, true);
+  assert.match(linked.content[0].text, /1 GiB of photos in the last 24 hours/);
+  assert.equal(r2.puts.length, 0);
+
+  // A day after that upload, its bytes no longer count.
+  mock.timers.setTime(NOW + 86_400_000);
+  assert.equal((await upload(await jpeg())).status, 201);
+  assert.equal(fake.zsets.get(`diary:photo-budget:${diary.id}`)?.size, 1);
+});
+
+test('an expired upload stops counting toward the cap at the next save', async () => {
+  const first = String((await upload(await jpeg())).json.photo);
+  const firstBytes = Number(fake.strings.get('diary:photo-bytes'));
+  // The diary is full but for 100 bytes; the first upload is in that total.
+  fake.strings.set('diary:photo-bytes', String(store.DIARY_PHOTO_BYTES_MAX - 100));
+
+  // At 64 minutes it may still be claimed, so it still counts.
+  mock.timers.setTime(NOW + 64 * 60_000);
+  assert.equal((await upload(await jpeg())).status, 409);
+  assert.ok(r2.objects.has(`${BUCKET}/diary/photos/${first}`));
+
+  // Past 65 minutes the next save purges it, bytes and object, and fits.
+  mock.timers.setTime(NOW + 66 * 60_000);
+  const second = await upload(await jpeg());
+  assert.equal(second.status, 201);
+  assert.equal(r2.objects.has(`${BUCKET}/diary/photos/${first}`), false);
+  assert.equal(fake.hashes.get('diary:photos')?.has(first), false);
+  // The second photo is the same image, so the same size as the first.
+  assert.equal(
+    Number(fake.strings.get('diary:photo-bytes')),
+    store.DIARY_PHOTO_BYTES_MAX - 100
+  );
+  assert.ok(firstBytes > 100);
+});
+
+test('without R2 an entry with photos is refused, and the upload is 503', async () => {
+  delete process.env.R2_BACKUP_BUCKET_NAME;
+  assert.equal((await upload(await jpeg())).status, 503);
+  const r = await tool('add_entry', { text: 'x', photos: [{ upload: newEntryId() }] });
+  assert.equal(r.isError, true);
+  assert.match(r.content[0].text, /cannot store photos/);
+});
+
+test('the instructions and add_entry explain photos', async () => {
+  const get = await send({ method: 'GET' });
+  assert.match(get.body, /Prefer a link/);
+  assert.match(get.body, /25 MB/);
+  assert.match(get.body, /4 MB; shrink it first/);
+  assert.match(get.body, /<this link>\/photos/);
+  assert.match(get.body, /location/);
+  const list = await rpc('tools/list');
+  const add = list.json.result.tools.find(
+    (t: { name: string }) => t.name === 'add_entry'
+  );
+  assert.match(add.description, /photos/);
+  assert.ok(add.inputSchema.properties.photos);
+  assert.deepEqual(add.inputSchema.required ?? [], []);
 });

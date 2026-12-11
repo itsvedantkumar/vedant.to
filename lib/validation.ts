@@ -19,7 +19,11 @@ import type {
   RegistrationResponseJSON,
 } from '@simplewebauthn/server';
 import { isCalendarDay, isTimeZone } from '@/lib/diary/day';
-import { DIARY_TEXT_MAX } from '@/lib/diary/schema';
+import {
+  DIARY_PHOTO_TYPES,
+  DIARY_PHOTOS_PER_ENTRY,
+  DIARY_TEXT_MAX,
+} from '@/lib/diary/schema';
 
 // --- result type -------------------------------------------------------------
 
@@ -265,7 +269,8 @@ const epochMs = z.number().int().min(0).max(8.64e15);
 /**
  * Base64url ciphertext of one entry, at its worst: JSON.stringify writes a
  * control character or lone surrogate as `\uXXXX`, 6 bytes for each of
- * DIARY_TEXT_MAX code units, plus `at`, `via`, framing and the GCM tag.
+ * DIARY_TEXT_MAX code units, plus `at`, `via` (escaped the same way), the
+ * references of DIARY_PHOTOS_PER_ENTRY photos, framing and the GCM tag.
  * The write side checks it too (lib/diary/store.ts addEntry), so a stored
  * entry can never fail the read schema on size.
  */
@@ -276,6 +281,13 @@ export const DIARY_BODY_MAX = 8_000;
 export const DIARY_AGENT_BODY_MAX = 150_000;
 /** Agent connections at once. */
 export const DIARY_AGENTS_MAX = 10;
+/**
+ * Bytes an agent may upload as one photo (POST /api/diary/mcp/photos): under
+ * the platform's 4.5 MB request body limit.
+ */
+export const DIARY_PHOTO_UPLOAD_MAX = 4 * 1024 * 1024;
+/** Bytes the server downloads for one photo link. */
+export const DIARY_PHOTO_URL_MAX = 25 * 1024 * 1024;
 
 export const diaryKeyWrapSchema = z.object({
   v: z.literal(1),
@@ -361,9 +373,47 @@ const wallOrOffset = z
   )
   .refine((s) => isCalendarDay(s.slice(0, 10)), 'not a calendar day');
 
-export const diaryAddEntryArgsSchema = z.object({
-  text: z.string().trim().min(1).max(DIARY_TEXT_MAX),
-  at: wallOrOffset.optional(),
+/** A photo for add_entry: a link the server downloads, or an id the upload endpoint gave. */
+const diaryPhotoArgSchema = z.union([
+  z.strictObject({ url: z.string().min(1).max(2048) }),
+  z.strictObject({ upload: diaryIdSchema }),
+]);
+
+export const diaryAddEntryArgsSchema = z
+  .object({
+    text: z.string().trim().max(DIARY_TEXT_MAX).optional(),
+    at: wallOrOffset.optional(),
+    photos: z.array(diaryPhotoArgSchema).min(1).max(DIARY_PHOTOS_PER_ENTRY).optional(),
+  })
+  .refine((a) => (a.text ?? '').length > 0 || a.photos !== undefined, {
+    message: 'text is required unless photos are given',
+    path: ['text'],
+  })
+  .refine(
+    (a) => {
+      const uploads = (a.photos ?? []).flatMap((p) => ('upload' in p ? [p.upload] : []));
+      return new Set(uploads).size === uploads.length;
+    },
+    { message: 'each upload may be attached once', path: ['photos'] }
+  );
+
+/**
+ * A stored photo's record in `diary:photos` (lib/diary/store.ts): the entry
+ * it belongs to (null while pending), its stored (encrypted) size, type,
+ * pixel size and upload time. The bytes are in R2.
+ */
+export const diaryPhotoRecordSchema = z.object({
+  v: z.literal(1),
+  e: diaryIdSchema.nullable(),
+  b: z
+    .number()
+    .int()
+    .min(1)
+    .max(64 * 1024 * 1024),
+  t: z.enum(DIARY_PHOTO_TYPES),
+  w: z.number().int().min(0).max(100_000),
+  h: z.number().int().min(0).max(100_000),
+  at: epochMs,
 });
 
 export const diaryReadEntriesArgsSchema = z.object({

@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // Opens the diary without a passkey (docs/diary.md, "Recovery"): decrypts a
 // backup (export v2) with the recovery private key alone and writes one
-// Markdown file per day, each entry under its time and "via" label.
+// Markdown file per day, each entry under its time and "via" label, its
+// photos written next to the day files and linked from their entry.
 //
-//   node scripts/diary-recover.mjs <export.json> <out-dir> [--tz <IANA zone>]
+//   node scripts/diary-recover.mjs <export.json> <out-dir> [--tz <IANA zone>] [--photos <dir>]
 //
 // Days and times are in --tz, by default this machine's zone. Plain `node`
 // (24.x, engines) strips the types of the lib/diary .ts modules it imports.
@@ -12,6 +13,12 @@
 // CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID injected by `secrets run`:
 //   npx --yes wrangler@4.169.1 r2 object get <backup bucket>/backups/diary-<date>.json \
 //     --remote --file /tmp/diary.json
+// Photos are separate objects in the same bucket, still encrypted. For each
+// `id` in the export's `photos` records, fetch it into one dir under its id:
+//   npx --yes wrangler@4.169.1 r2 object get <backup bucket>/diary/photos/<id> \
+//     --remote --file /tmp/diary-photos/<id>
+// and pass that dir as --photos. A photo absent from it is counted, not fatal;
+// without --photos the entries still come back, each photo noted by id.
 //
 // Run it only through the secrets catalog, so the private key never reaches a
 // terminal, a file or a log: `secrets run` with env
@@ -20,7 +27,7 @@
 //   ["node","scripts/diary-recover.mjs","/tmp/diary.json","<out-dir outside any checkout>"]
 //
 // The repo is public, so the out dir must be outside it and outside any git
-// checkout, and empty. Only counts are printed, never entry text.
+// checkout, and empty. Only counts and ids are printed, never entry text.
 
 import { spawnSync } from 'node:child_process';
 import {
@@ -40,6 +47,8 @@ import {
   entryAad,
   importDataKey,
   open,
+  openBytes,
+  photoAad,
   unwrapWithRecovery,
 } from '../lib/diary/crypto.mjs';
 import { DAY_RE, dayIn, formatDay, formatTime, isTimeZone } from '../lib/diary/day.ts';
@@ -48,7 +57,26 @@ import { diaryEntryPlainSchema } from '../lib/diary/schema.ts';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 const USAGE =
-  'usage: node scripts/diary-recover.mjs <export.json> <out-dir> [--tz <zone>]';
+  'usage: node scripts/diary-recover.mjs <export.json> <out-dir> [--tz <zone>] [--photos <dir>]';
+
+/** @type {Record<import('../lib/diary/schema.ts').DiaryPhotoType, string>} stored type → file extension */
+const PHOTO_EXT = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'image/heic': 'heic',
+  'image/heif': 'heif',
+};
+
+/**
+ * @typedef {{
+ *   read: (id: string) => Uint8Array<ArrayBuffer> | null,
+ *   write: (file: string, bytes: Uint8Array) => void,
+ * }} PhotoStore
+ *   `read` gives a photo's encrypted object, or null when it is not there;
+ *   `write` saves a decrypted photo under a file name next to the day files
+ */
 
 /**
  * @param {{
@@ -58,11 +86,22 @@ const USAGE =
  * }} exportObj
  * @param {JsonWebKey} privateJwk
  * @param {string} tz IANA zone the days and times are in
- * @returns {Promise<{ pages: { day: string, markdown: string }[], entries: number, failed: string[] }>}
+ * @param {PhotoStore} [store] where the photos come from and go; without it
+ *   every photo is counted as missing
+ * @returns {Promise<{
+ *   pages: { day: string, markdown: string }[],
+ *   entries: number,
+ *   failed: string[],
+ *   photos: number,
+ *   missingPhotos: number,
+ *   failedPhotos: string[],
+ * }>}
  *   one page per day, oldest first, each the whole file's text; `entries`
- *   counts the entries opened, `failed` names the ids that would not open
+ *   counts the entries opened, `failed` names the ids that would not open;
+ *   `photos` counts the photos written, `missingPhotos` those with no object,
+ *   `failedPhotos` names those whose object would not open
  */
-export async function recoverDiary(exportObj, privateJwk, tz) {
+export async function recoverDiary(exportObj, privateJwk, tz, store) {
   if (exportObj.v !== 2) {
     throw new Error(
       `export version ${exportObj.v} is not supported; this script reads v2`
@@ -84,7 +123,11 @@ export async function recoverDiary(exportObj, privateJwk, tz) {
   const days = new Map();
   /** @type {string[]} */
   const failed = [];
+  /** @type {string[]} */
+  const failedPhotos = [];
   let entries = 0;
+  let photos = 0;
+  let missingPhotos = 0;
   for (const entry of sorted) {
     try {
       // The day becomes a file name, so it comes only from the instant.
@@ -93,7 +136,30 @@ export async function recoverDiary(exportObj, privateJwk, tz) {
       const plain = diaryEntryPlainSchema.parse(
         JSON.parse(await open(key, entry, entryAad(entry.id)))
       );
-      const section = `\n## ${formatTime(entry.a, tz)}\n\n${plain.text}\n\n_via ${plain.via}_\n`;
+      /** @type {string[]} */
+      const lines = [];
+      for (const { id, t } of plain.photos ?? []) {
+        const note = `_photo ${id} not recovered_`;
+        try {
+          const body = store ? store.read(id) : null;
+          if (!store || !body) {
+            missingPhotos++;
+            lines.push(note);
+            continue;
+          }
+          // The schema holds id to 16 base64url chars and t to PHOTO_EXT's keys,
+          // so this is a plain file name.
+          const file = `${id}.${PHOTO_EXT[t]}`;
+          store.write(file, await openBytes(key, body, photoAad(id)));
+          photos++;
+          lines.push(`![photo](${file})`);
+        } catch {
+          failedPhotos.push(String(id));
+          lines.push(note);
+        }
+      }
+      const blocks = [plain.text, lines.join('\n'), `_via ${plain.via}_`].filter(Boolean);
+      const section = `\n## ${formatTime(entry.a, tz)}\n\n${blocks.join('\n\n')}\n`;
       days.set(day, [...(days.get(day) ?? []), section]);
       entries++;
     } catch {
@@ -104,7 +170,7 @@ export async function recoverDiary(exportObj, privateJwk, tz) {
     day,
     markdown: `# ${formatDay(day)}\n${(days.get(day) ?? []).join('')}`,
   }));
-  return { pages, entries, failed };
+  return { pages, entries, failed, photos, missingPhotos, failedPhotos };
 }
 
 /** The real path of p, even when its tail does not exist yet. @param {string} p */
@@ -141,7 +207,7 @@ async function main(args) {
   try {
     parsed = parseArgs({
       args,
-      options: { tz: { type: 'string' } },
+      options: { tz: { type: 'string' }, photos: { type: 'string' } },
       allowPositionals: true,
     });
   } catch {
@@ -169,32 +235,71 @@ async function main(args) {
     console.error(`refused: ${refused}`);
     return 2;
   }
+  const photosDir = parsed.values.photos;
+  if (
+    photosDir !== undefined &&
+    !(existsSync(photosDir) && statSync(photosDir).isDirectory())
+  ) {
+    console.error('refused: --photos is not a directory');
+    return 2;
+  }
 
+  // Made on the first write, so a run that cannot open the diary writes nothing.
+  const makeOut = () => {
+    mkdirSync(out, { recursive: true, mode: 0o700 });
+    chmodSync(out, 0o700);
+  };
   let result;
   try {
     result = await recoverDiary(
       JSON.parse(readFileSync(exportPath, 'utf8')),
       JSON.parse(rawKey),
-      tz
+      tz,
+      photosDir === undefined
+        ? undefined
+        : {
+            read: (id) => {
+              const path = join(photosDir, id);
+              return existsSync(path) ? new Uint8Array(readFileSync(path)) : null;
+            },
+            write: (file, bytes) => {
+              makeOut();
+              writeFileSync(join(out, file), bytes, { mode: 0o600, flag: 'wx' });
+            },
+          }
     );
   } catch (err) {
     console.error(`cannot recover: ${err instanceof Error ? err.message : String(err)}`);
     return 1;
   }
 
-  mkdirSync(out, { recursive: true, mode: 0o700 });
-  chmodSync(out, 0o700);
+  makeOut();
   for (const { day, markdown } of result.pages) {
     writeFileSync(join(out, `${day}.md`), markdown, { mode: 0o600, flag: 'wx' });
   }
   console.log(
     `recovered ${result.entries} entries in ${result.pages.length} days to ${out}`
   );
+  if (result.photos > 0) console.log(`recovered ${result.photos} photos`);
+  if (result.missingPhotos > 0) {
+    console.log(
+      photosDir === undefined
+        ? `${result.missingPhotos} photos not recovered; add them with --photos <dir>`
+        : `${result.missingPhotos} photos missing from ${photosDir}`
+    );
+  }
+  let code = 0;
   if (result.failed.length > 0) {
     console.error(`${result.failed.length} entries failed: ${result.failed.join(', ')}`);
-    return 1;
+    code = 1;
   }
-  return 0;
+  if (result.failedPhotos.length > 0) {
+    console.error(
+      `${result.failedPhotos.length} photos failed: ${result.failedPhotos.join(', ')}`
+    );
+    code = 1;
+  }
+  return code;
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {

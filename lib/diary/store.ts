@@ -15,6 +15,17 @@
  *                             restarts its idle expiry (lib/diary/agent.ts)
  *   diary:manage      string  SHA-256 of the manage proof (lib/diary/crypto.mjs),
  *                             which the page sends to change or delete anything
+ *   diary:photos       hash  photo id → { v: 1, e: entry id | null, b: stored
+ *                             bytes, t: type, w, h, at: upload ms }; the bytes
+ *                             are the R2 object diary/photos/<id> (lib/diary/photos.ts)
+ *   diary:photo-pending zset photo ids uploaded and not yet attached, by upload ms
+ *   diary:photo-trash  zset  photo ids whose entry was deleted, by deletion ms
+ *   diary:photo-bytes  string bytes of photos pending or attached, for the cap
+ *   diary:photo-trash-bytes string bytes of trashed photos, until purged
+ *   diary:photo-budget:<agent id> zset what one connection stored in the
+ *                             last 24 hours, "<photo id>:<bytes>" by upload ms
+ *   diary:entry-photos hash  entry id → its photo ids, space separated, so
+ *                             deleting an entry finds its photos without its key
  *
  * lib/diary/credentials.ts keeps the diary's passkeys in its own keys; LINK_LUA
  * reads its diary:cred-cids (credential hash → id of each current passkey).
@@ -31,6 +42,7 @@ import {
   diaryAgentRecordSchema,
   diaryKeyWrapSchema,
   diaryRecoverySchema,
+  diaryPhotoRecordSchema,
   diaryStoredEntrySchema,
 } from '@/lib/validation';
 import type { KeyWrap, RecoveryRecord, Sealed } from '@/lib/diary/crypto.mjs';
@@ -46,6 +58,13 @@ const AGENT_KEPT = 'diary:agent-kept';
 const MANAGE = 'diary:manage';
 /** lib/diary/credentials.ts's current passkeys, by credential hash. */
 const CRED_CIDS = 'diary:cred-cids';
+const PHOTOS = 'diary:photos';
+const PHOTO_PENDING = 'diary:photo-pending';
+const PHOTO_TRASH = 'diary:photo-trash';
+const PHOTO_BYTES = 'diary:photo-bytes';
+const PHOTO_TRASH_BYTES = 'diary:photo-trash-bytes';
+const ENTRY_PHOTOS = 'diary:entry-photos';
+const photoBudget = (agent: string) => `diary:photo-budget:${agent}`;
 
 /** Entries the diary holds at most: a bound on what a leaked link can pile up. */
 export const DIARY_ENTRIES_MAX = 100_000;
@@ -55,6 +74,27 @@ export const DIARY_ENTRIES_MAX = 100_000;
  * it; years of daily writing take a few megabytes.
  */
 export const DIARY_BYTES_MAX = 64 * 1024 * 1024;
+/**
+ * Encrypted photo bytes the diary may hold in R2 together, pending or
+ * attached: years of photos, not an unbounded bill for a leaked link.
+ * Trashed photos do not count, so deleting junk frees room at once.
+ */
+export const DIARY_PHOTO_BYTES_MAX = 5 * 1024 ** 3;
+/** Encrypted photo bytes one connection may store in any 24 hours. */
+export const PHOTO_AGENT_BYTES_PER_DAY = 1024 ** 3;
+const DAY_MS = 86_400_000;
+/** How long an uploaded photo waits for an entry before it is purged. */
+export const PHOTO_PENDING_MS = 3_600_000;
+/** How long a deleted entry's photos stay, so a backup from before can restore them. */
+export const PHOTO_TRASH_MS = 30 * DAY_MS;
+/**
+ * How much longer than PHOTO_PENDING_MS a pending photo waits to be purged:
+ * past its claim window by more than clocks on two servers may differ, so no
+ * entry can claim a photo whose bytes are being deleted.
+ */
+const PURGE_SLACK_MS = 5 * 60_000;
+export type PhotoRecord = z.output<typeof diaryPhotoRecordSchema>;
+export type ListedPhoto = { id: string } & PhotoRecord;
 
 export type StoredEntry = z.output<typeof diaryStoredEntrySchema>;
 /** A stored entry as served; one whose stored value is malformed is left out. */
@@ -135,12 +175,17 @@ return redis.call('HSETNX', KEYS[2], ARGV[1], ARGV[2])
 
 /**
  * Adds an entry under a fresh id: -1 no diary, -2 full, -3 no free instant,
- * 0 id taken, 1 added. Instants are unique so the timeline pages exactly by
+ * -4 a photo is not pending (unknown, expired, or claimed), 0 id taken,
+ * 1 added. Instants are unique so the timeline pages exactly by
  * them: when another entry has this instant (two entries "at 7:30 pm"), the
  * entry takes the first free millisecond within ARGV[6] after it; its sealed
  * text and displayed time are unchanged. ARGV[2] is the stored JSON without
- * its closing brace; the script appends the instant it chose. The hash, the
- * timeline and the byte count change together or not at all.
+ * its closing brace; the script appends the instant it chose. ARGV[8..] are
+ * photo ids, each pending since ARGV[7] or later: they are claimed for the
+ * entry (their record's `e` set, out of the pending set, listed under the
+ * entry). The hash, the timeline, the byte count and the photos change
+ * together or not at all. A pending record is written by addPendingPhoto
+ * alone, so it always starts `{"v":1,"e":null`.
  */
 export const ADD_ENTRY_LUA = `
 if redis.call('EXISTS', KEYS[1]) == 0 then return -1 end
@@ -156,24 +201,113 @@ for i = 2, #taken, 2 do
   if score == at then at = at + 1 end
 end
 if at > want + tonumber(ARGV[6]) then return -3 end
+local pending = '{"v":1,"e":null'
+local photos = {}
+for i = 8, #ARGV do
+  local since = redis.call('ZSCORE', KEYS[6], ARGV[i])
+  if not since or tonumber(since) < tonumber(ARGV[7]) then return -4 end
+  local record = redis.call('HGET', KEYS[5], ARGV[i])
+  if not record or string.sub(record, 1, #pending) ~= pending then return -4 end
+  photos[#photos + 1] = record
+end
 local value = ARGV[2] .. ',"a":' .. string.format('%.0f', at) .. '}'
 redis.call('HSET', KEYS[2], ARGV[1], value)
 redis.call('ZADD', KEYS[3], at, ARGV[1])
 redis.call('INCRBY', KEYS[4], #value)
+for i, record in ipairs(photos) do
+  local id = ARGV[i + 7]
+  redis.call('HSET', KEYS[5], id, '{"v":1,"e":"' .. ARGV[1] .. '"' .. string.sub(record, #pending + 1))
+  redis.call('ZREM', KEYS[6], id)
+end
+if #photos > 0 then
+  redis.call('HSET', KEYS[7], ARGV[1], table.concat(ARGV, ' ', 8))
+end
 return 1
 `;
 
 /** How far (ms) an entry's instant may move to make room for another at the same instant. */
 const NUDGE_MAX = 1000;
 
-/** Removes an entry from all three keys: 1 removed, 0 there was none. */
+/**
+ * Removes an entry from all three keys and moves its photos to the trash,
+ * scored ARGV[2], their bytes from the cap's count to the trash's (records
+ * and R2 objects stay until purged): 1 removed, 0 there was none.
+ */
 export const DELETE_ENTRY_LUA = `
 local value = redis.call('HGET', KEYS[1], ARGV[1])
 redis.call('ZREM', KEYS[2], ARGV[1])
 if not value then return 0 end
 redis.call('HDEL', KEYS[1], ARGV[1])
 redis.call('DECRBY', KEYS[3], #value)
+local photos = redis.call('HGET', KEYS[4], ARGV[1])
+if photos then
+  for id in string.gmatch(photos, '%S+') do
+    redis.call('ZADD', KEYS[5], ARGV[2], id)
+    local record = redis.call('HGET', KEYS[6], id)
+    local bytes = record and tonumber(string.match(record, '"b":(%d+)'))
+    if bytes then
+      redis.call('DECRBY', KEYS[7], bytes)
+      redis.call('INCRBY', KEYS[8], bytes)
+    end
+  end
+  redis.call('HDEL', KEYS[4], ARGV[1])
+end
 return 1
+`;
+
+/**
+ * Stores an uploaded photo's record as pending: -1 no diary, -2 the diary's
+ * photo cap would be passed, -3 the connection's daily budget would be,
+ * 0 id taken, 1 added. ARGV[2] is the record JSON (`e` null), ARGV[3] the
+ * upload ms, ARGV[4] its stored bytes. KEYS[5] is the connection's budget:
+ * "<id>:<bytes>" members by upload ms; those at or before ARGV[7] have left
+ * the 24-hour window, and the key expires ARGV[8] ms after the last upload.
+ */
+export const ADD_PHOTO_LUA = `
+if redis.call('EXISTS', KEYS[1]) == 0 then return -1 end
+local bytes = tonumber(ARGV[4])
+if tonumber(redis.call('GET', KEYS[4]) or '0') + bytes > tonumber(ARGV[5]) then return -2 end
+redis.call('ZREMRANGEBYSCORE', KEYS[5], '-inf', ARGV[7])
+local used = 0
+for _, spent in ipairs(redis.call('ZRANGE', KEYS[5], 0, -1)) do
+  used = used + tonumber(string.match(spent, ':(%d+)$'))
+end
+if used + bytes > tonumber(ARGV[6]) then return -3 end
+if redis.call('HSETNX', KEYS[2], ARGV[1], ARGV[2]) == 0 then return 0 end
+redis.call('ZADD', KEYS[3], ARGV[3], ARGV[1])
+redis.call('INCRBY', KEYS[4], bytes)
+redis.call('ZADD', KEYS[5], ARGV[3], ARGV[1] .. ':' .. ARGV[4])
+redis.call('PEXPIRE', KEYS[5], ARGV[8])
+return 1
+`;
+
+/**
+ * Forgets the photos ARGV[3..] that are still stale: pending since before
+ * ARGV[1] (their bytes leave the cap's count), or trashed before ARGV[2]
+ * (theirs leave the trash's). A photo an entry claimed meanwhile is left
+ * alone. Returns how many were forgotten; their R2 objects are deleted
+ * before this runs.
+ */
+export const PURGE_PHOTOS_LUA = `
+local n = 0
+for i = 3, #ARGV do
+  local id = ARGV[i]
+  local pending = redis.call('ZSCORE', KEYS[2], id)
+  local trashed = redis.call('ZSCORE', KEYS[3], id)
+  local stalePending = pending and tonumber(pending) < tonumber(ARGV[1])
+  if stalePending or (trashed and tonumber(trashed) < tonumber(ARGV[2])) then
+    local record = redis.call('HGET', KEYS[1], id)
+    if record then
+      local bytes = tonumber(string.match(record, '"b":(%d+)'))
+      if bytes then redis.call('DECRBY', stalePending and KEYS[4] or KEYS[5], bytes) end
+      redis.call('HDEL', KEYS[1], id)
+    end
+    redis.call('ZREM', KEYS[2], id)
+    redis.call('ZREM', KEYS[3], id)
+    n = n + 1
+  end
+end
+return n
 `;
 
 /** Adds an agent connection: -1 no diary, -2 at the limit, 0 id taken, 1 added. */
@@ -247,20 +381,24 @@ export async function linkKey(
 
 /**
  * Stores a sealed entry at instant `a`, or the first free millisecond after
- * it. Refused before Redis sees it when its ciphertext is larger than a read
- * may accept, so one stored entry can never make the diary unreadable.
+ * it, claiming the pending photos `photos` for it. Refused before Redis sees
+ * it when its ciphertext is larger than a read may accept, so one stored
+ * entry can never make the diary unreadable.
  */
 export async function addEntry(
   id: string,
   a: number,
-  sealed: Sealed
-): Promise<'added' | 'exists' | 'too-long' | 'busy' | 'full' | 'uninitialized'> {
+  sealed: Sealed,
+  photos: string[] = []
+): Promise<
+  'added' | 'exists' | 'too-long' | 'busy' | 'full' | 'photo-gone' | 'uninitialized'
+> {
   const value: StoredEntry = { v: 1, iv: sealed.iv, ct: sealed.ct, a };
   if (!diaryStoredEntrySchema.safeParse(value).success) return 'too-long';
   const open = JSON.stringify({ v: 1, iv: sealed.iv, ct: sealed.ct }).slice(0, -1);
   const result = await db().eval(
     ADD_ENTRY_LUA,
-    [RECOVERY, ENTRIES, TIMELINE, BYTES],
+    [RECOVERY, ENTRIES, TIMELINE, BYTES, PHOTOS, PHOTO_PENDING, ENTRY_PHOTOS],
     [
       id,
       open,
@@ -268,17 +406,146 @@ export async function addEntry(
       String(DIARY_ENTRIES_MAX),
       String(DIARY_BYTES_MAX),
       String(NUDGE_MAX),
+      String(Date.now() - PHOTO_PENDING_MS),
+      ...photos,
     ]
   );
   if (result === 1) return 'added';
   if (result === 0) return 'exists';
   if (result === -2) return 'full';
   if (result === -3) return 'busy';
+  if (result === -4) return 'photo-gone';
   return 'uninitialized';
 }
 
+/** Deletes an entry; its photos go to the trash in the same script. */
 export async function deleteEntry(id: string): Promise<boolean> {
-  return (await db().eval(DELETE_ENTRY_LUA, [ENTRIES, TIMELINE, BYTES], [id])) === 1;
+  const result = await db().eval(
+    DELETE_ENTRY_LUA,
+    [
+      ENTRIES,
+      TIMELINE,
+      BYTES,
+      ENTRY_PHOTOS,
+      PHOTO_TRASH,
+      PHOTOS,
+      PHOTO_BYTES,
+      PHOTO_TRASH_BYTES,
+    ],
+    [id, String(Date.now())]
+  );
+  return result === 1;
+}
+
+/**
+ * Records a photo connection `agent` uploaded as pending; its bytes go to R2
+ * right after. The record is serialised here, `v` and `e` first, as
+ * ADD_ENTRY_LUA expects.
+ */
+export async function addPendingPhoto(
+  id: string,
+  { b, t, w, h, at }: Omit<PhotoRecord, 'v' | 'e'>,
+  agent: string
+): Promise<'added' | 'exists' | 'full' | 'budget' | 'uninitialized'> {
+  const result = await db().eval(
+    ADD_PHOTO_LUA,
+    [RECOVERY, PHOTOS, PHOTO_PENDING, PHOTO_BYTES, photoBudget(agent)],
+    [
+      id,
+      JSON.stringify({ v: 1, e: null, b, t, w, h, at }),
+      String(at),
+      String(b),
+      String(DIARY_PHOTO_BYTES_MAX),
+      String(PHOTO_AGENT_BYTES_PER_DAY),
+      String(at - DAY_MS),
+      String(DAY_MS),
+    ]
+  );
+  if (result === 1) return 'added';
+  if (result === 0) return 'exists';
+  if (result === -2) return 'full';
+  if (result === -3) return 'budget';
+  return 'uninitialized';
+}
+
+/** A photo's record, or null when there is none or it is malformed. */
+async function photoRecord(id: string): Promise<PhotoRecord | null> {
+  const value = await db().hget(PHOTOS, id);
+  const result = diaryPhotoRecordSchema.safeParse(
+    typeof value === 'string' ? safeJson(value) : value
+  );
+  return result.success ? result.data : null;
+}
+
+/** An uploaded photo still waiting for its entry (and not expired), or null. */
+export async function pendingPhoto(id: string): Promise<PhotoRecord | null> {
+  const [record, since] = await Promise.all([
+    photoRecord(id),
+    db().zscore(PHOTO_PENDING, id),
+  ]);
+  const fresh = since !== null && Number(since) >= Date.now() - PHOTO_PENDING_MS;
+  return record && record.e === null && fresh ? record : null;
+}
+
+/** A photo that belongs to an entry still in the diary, or null (unknown, pending, trashed). */
+export async function livePhoto(id: string): Promise<PhotoRecord | null> {
+  const [record, trashed] = await Promise.all([
+    photoRecord(id),
+    db().zscore(PHOTO_TRASH, id),
+  ]);
+  return record && record.e !== null && trashed === null ? record : null;
+}
+
+/**
+ * Up to `limit` photos due to be purged at `now`: pending for longer than
+ * PHOTO_PENDING_MS plus PURGE_SLACK_MS, and with `trash`, up to `limit`
+ * more trashed longer than PHOTO_TRASH_MS.
+ */
+export async function stalePhotos(
+  now: number,
+  limit: number,
+  { trash }: { trash: boolean }
+): Promise<string[]> {
+  const client = db();
+  const range = (key: string, before: number) =>
+    client.zrange<string[]>(key, '-inf', `(${before}`, {
+      byScore: true,
+      offset: 0,
+      count: limit,
+    });
+  const [pending, trashed] = await Promise.all([
+    range(PHOTO_PENDING, now - PHOTO_PENDING_MS - PURGE_SLACK_MS),
+    trash ? range(PHOTO_TRASH, now - PHOTO_TRASH_MS) : [],
+  ]);
+  return [...pending, ...trashed].map(String);
+}
+
+/**
+ * Forgets the photos `ids` that are still stale at `now` (stalePhotos' rule),
+ * after their R2 objects were deleted; returns how many.
+ */
+export async function purgePhotos(ids: string[], now: number): Promise<number> {
+  if (ids.length === 0) return 0;
+  const result = await db().eval(
+    PURGE_PHOTOS_LUA,
+    [PHOTOS, PHOTO_PENDING, PHOTO_TRASH, PHOTO_BYTES, PHOTO_TRASH_BYTES],
+    [
+      String(now - PHOTO_PENDING_MS - PURGE_SLACK_MS),
+      String(now - PHOTO_TRASH_MS),
+      ...ids,
+    ]
+  );
+  return Number(result);
+}
+
+/** Every readable photo record, with its id. */
+async function allPhotos(): Promise<ListedPhoto[]> {
+  const all = (await db().hgetall<Record<string, unknown>>(PHOTOS)) ?? {};
+  return Object.entries(all).flatMap(([id, value]) => {
+    const raw = typeof value === 'string' ? safeJson(value) : value;
+    const result = diaryPhotoRecordSchema.safeParse(raw);
+    return result.success ? [{ id, ...result.data }] : [];
+  });
 }
 
 /** When an entry is dated (ms), or null when there is none; its ciphertext is not read. */
@@ -464,6 +731,8 @@ export type DiaryExport = {
   recovery: RecoveryRecord | null;
   keys: Record<string, KeyWrap>;
   entries: ListedEntry[];
+  /** Which R2 photo object belongs to which entry; the bytes stay in R2. */
+  photos: ListedPhoto[];
 };
 
 /**
@@ -473,10 +742,11 @@ export type DiaryExport = {
  */
 export async function exportAll(): Promise<DiaryExport> {
   const client = db();
-  const [recovery, keys, entries] = await Promise.all([
+  const [recovery, keys, entries, photos] = await Promise.all([
     client.get(RECOVERY),
     client.hgetall<Record<string, unknown>>(KEYS),
     allEntries(),
+    allPhotos(),
   ]);
   return {
     v: 2,
@@ -489,5 +759,6 @@ export async function exportAll(): Promise<DiaryExport> {
       ])
     ),
     entries,
+    photos,
   };
 }

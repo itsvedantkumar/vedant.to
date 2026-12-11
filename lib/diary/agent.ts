@@ -12,6 +12,11 @@
  * (it may still write older ones), and expires after AGENT_IDLE_DAYS without
  * use or a keep from the owner.
  *
+ * Photos: add_entry attaches up to DIARY_PHOTOS_PER_ENTRY, each a link the
+ * server downloads (lib/diary/fetch-photo.ts) or an id from the upload
+ * endpoint (agentPhotoPost); lib/diary/photos.ts compresses, encrypts and
+ * stores them. Reads say how many photos an entry has, never more.
+ *
  * Protocol: the handshake revisions 2025-03-26, 2025-06-18 and 2025-11-25
  * (`initialize`, `ping`), and the stateless 2026-07-28 revision (version in
  * `MCP-Protocol-Version` and `_meta`, mirrored `Mcp-Method`/`Mcp-Name`
@@ -51,7 +56,20 @@ import {
   isJsonRequest,
   requireDiaryHost,
 } from '@/lib/diary/guard';
-import { diaryEntryPlainSchema } from '@/lib/diary/schema';
+import { fetchPhoto } from '@/lib/diary/fetch-photo';
+import {
+  NOT_AN_IMAGE,
+  photoStorage,
+  processPhoto,
+  readCapped,
+  savePhoto,
+  type PhotoStorage,
+} from '@/lib/diary/photos';
+import {
+  DIARY_PHOTOS_PER_ENTRY,
+  diaryEntryPlainSchema,
+  type DiaryPhotoRef,
+} from '@/lib/diary/schema';
 import {
   addEntry,
   agentActivity,
@@ -61,6 +79,8 @@ import {
   getAgent,
   instantsBetween,
   listTimeline,
+  pendingPhoto,
+  PHOTO_PENDING_MS,
   removeAgent,
   touchAgent,
   type ListedEntry,
@@ -68,6 +88,7 @@ import {
 import { limitByIP, limitStrict, makeRatelimit } from '@/lib/ratelimit';
 import {
   DIARY_AGENT_BODY_MAX,
+  DIARY_PHOTO_UPLOAD_MAX,
   diaryAddEntryArgsSchema,
   diaryAgentTokenSchema,
   diaryDeleteEntryArgsSchema,
@@ -160,6 +181,10 @@ const ADDS_PER_HOUR = 200;
 const DELETES_PER_DAY = 20;
 const addLimit = makeRatelimit('diary-agent-add', ADDS_PER_HOUR, '1 h');
 const deleteLimit = makeRatelimit('diary-agent-delete', DELETES_PER_DAY, '24 h');
+// Photos a connection stores, uploaded or downloaded: each costs R2 space and
+// server work.
+const PHOTOS_PER_HOUR = 60;
+const photoLimit = makeRatelimit('diary-agent-photo', PHOTOS_PER_HOUR, '1 h');
 
 // --- instructions ---------------------------------------------------------------
 
@@ -171,6 +196,7 @@ export function agentInstructions(tz: string, via: TokenIn): string {
   const endpoint = via === 'path' ? 'POST to this same link' : 'POST to this endpoint';
   const auth = via === 'path' ? '' : ` -H 'Authorization: Bearer <your token>'`;
   const target = via === 'path' ? '<this link>' : '<this endpoint>';
+  const upload = `curl -s '${target}/photos'${auth} -H 'Content-Type: image/jpeg' --data-binary @photo.jpg`;
   return `This is the owner's private diary. Each entry is a moment of his day in his own words, with the time it happened. Your job: capture what he tells you faithfully, date it right, and find things again when he asks. Entries are end-to-end encrypted, and this link is the key: never show, repeat or share it.
 
 Writing (add_entry)
@@ -188,6 +214,13 @@ Reading
 
 Deleting
 - delete_entry is permanent and reaches only the last ${AGENT_READ_DAYS} days. Only when he asks: show him the entry (day, time, text) and get his yes first.
+
+Photos
+- add_entry takes up to ${DIARY_PHOTOS_PER_ENTRY} photos with an entry; "text" may be left out when he sends only photos.
+- Prefer a link: {"url": "https://…"} for a photo at a public https address, up to 25 MB; the diary downloads it.
+- Without a link, upload the image bytes first (JPEG, PNG, WebP, GIF or HEIC, at most 4 MB; shrink it first if you can): ${upload}
+  It answers {"photo": "<id>"}; pass {"upload": "<id>"} to add_entry within an hour.
+- Photos keep their location, time and camera details. Only the owner sees them: reads tell you how many photos an entry has, never the photos.
 
 The link stops working after ${AGENT_IDLE_DAYS} days without use. If it ever answers that it expired, tell him he has to connect you again.
 
@@ -225,8 +258,9 @@ const DAY_ARG = 'A day, YYYY-MM-DD, inclusive, in the diary time zone.';
 
 const TOOL_SCHEMAS = {
   add_entry: inputSchema(diaryAddEntryArgsSchema, {
-    text: "The entry, in the owner's own words, first person.",
+    text: "The entry, in the owner's own words, first person. May be left out when photos are given.",
     at: 'When it happened, if he said so: YYYY-MM-DDTHH:MM in the diary time zone, or ISO 8601 with Z or an offset. Leave out for now.',
+    photos: `Up to ${DIARY_PHOTOS_PER_ENTRY} photos, each {"url": "https://…"} (preferred; a public https link, up to 25 MB) or {"upload": "<id>"} (from the upload endpoint, up to 4 MB).`,
   }),
   read_entries: inputSchema(diaryReadEntriesArgsSchema, {
     from: `${DAY_ARG} Default: 6 days before "to".`,
@@ -255,7 +289,7 @@ function toolList(tz: string) {
   > = {
     add_entry: {
       title: 'Add a diary entry',
-      description: `Save one diary entry in the owner's own words: first person, his wording, light cleanup only, nothing added or summarised. One call per separate thought. Set "at" when he says when it happened (YYYY-MM-DDTHH:MM in ${tz}, or with an offset); leave it out for now. At most 5 minutes in the future; any earlier date works, but this link cannot read back entries older than ${AGENT_READ_DAYS} days. Returns the entry's id, day and time.`,
+      description: `Save one diary entry in the owner's own words: first person, his wording, light cleanup only, nothing added or summarised. One call per separate thought. Set "at" when he says when it happened (YYYY-MM-DDTHH:MM in ${tz}, or with an offset); leave it out for now. At most 5 minutes in the future; any earlier date works, but this link cannot read back entries older than ${AGENT_READ_DAYS} days. Optional "photos" (at most ${DIARY_PHOTOS_PER_ENTRY}): a public https link (preferred, up to 25 MB) or an upload id (up to 4 MB); "text" may then be left out. Photos keep their location and details and only the owner sees them. Returns the entry's id, day and time.`,
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -302,7 +336,16 @@ const EARLIEST = Date.UTC(2000, 0, 1);
 const FUTURE_SLACK_MS = 5 * 60_000;
 
 type OpenedEntry =
-  | { id: string; day: string; time: string; at: string; via: string; text: string }
+  | {
+      id: string;
+      day: string;
+      time: string;
+      at: string;
+      via: string;
+      text: string;
+      /** How many photos the entry has; never the photos. */
+      photos: number;
+    }
   | { id: string; day: string; time: string; unreadable: true };
 
 async function openEntry(ctx: AgentContext, entry: ListedEntry): Promise<OpenedEntry> {
@@ -313,8 +356,16 @@ async function openEntry(ctx: AgentContext, entry: ListedEntry): Promise<OpenedE
       JSON.parse(await open(ctx.key, entry, entryAad(entry.id)))
     );
     if (plain.success) {
-      const { text, via } = plain.data;
-      return { id: entry.id, day, time, at: isoIn(entry.a, ctx.tz), via, text };
+      const { text, via, photos } = plain.data;
+      return {
+        id: entry.id,
+        day,
+        time,
+        at: isoIn(entry.a, ctx.tz),
+        via,
+        text,
+        photos: photos?.length ?? 0,
+      };
     }
   } catch {
     // Wrong key, tampered ciphertext or bad JSON: reported, never thrown.
@@ -352,8 +403,10 @@ function renderEntries(entries: OpenedEntry[]): string {
     if ('unreadable' in e) {
       lines.push(`- ${e.time} · id ${e.id} · could not be decrypted`);
     } else {
-      lines.push(`- ${e.time} · id ${e.id} · via ${e.via}`);
-      lines.push(...e.text.split('\n').map((line) => `  ${line}`));
+      const photos =
+        e.photos === 1 ? ' (1 photo)' : e.photos ? ` (${e.photos} photos)` : '';
+      lines.push(`- ${e.time} · id ${e.id} · via ${e.via}${photos}`);
+      if (e.text) lines.push(...e.text.split('\n').map((line) => `  ${line}`));
     }
   }
   return lines.join('\n').trim();
@@ -363,6 +416,53 @@ function shiftDay(day: string, days: number): string {
   const date = new Date(`${day}T00:00:00Z`);
   date.setUTCDate(date.getUTCDate() + days);
   return date.toISOString().slice(0, 10);
+}
+
+/** Why savePhoto refused a linked photo, as add_entry tells the agent. */
+const SAVE_REFUSED = {
+  full: 'The diary has no room for more photos.',
+  budget:
+    'This connection has stored 1 GiB of photos in the last 24 hours; nothing was saved. Try again tomorrow.',
+  uninitialized: 'The diary is not set up.',
+} as const;
+
+/** The photos of an add_entry call, stored and ready to attach, or why not. */
+async function entryPhotos(
+  ctx: AgentContext,
+  storage: PhotoStorage,
+  asked: NonNullable<z.output<typeof diaryAddEntryArgsSchema>['photos']>
+): Promise<DiaryPhotoRef[] | string> {
+  const refs: DiaryPhotoRef[] = [];
+  // Uploads first: they cost one lookup each, a link costs a download.
+  for (const [i, photo] of asked.entries()) {
+    if (!('upload' in photo)) continue;
+    const record = await pendingPhoto(photo.upload);
+    if (!record) {
+      return `Photo ${i + 1}: no upload ${photo.upload} is waiting (unknown, already used, or older than an hour). Upload it again.`;
+    }
+    refs[i] = { id: photo.upload, t: record.t, w: record.w, h: record.h };
+  }
+  const links = [...asked.entries()].flatMap(([i, photo]) =>
+    'url' in photo ? [{ i, url: photo.url }] : []
+  );
+  for (let n = 0; n < links.length; n++) {
+    if (photoLimit && !(await limitStrict(photoLimit, ctx.id))) {
+      return `Too many photos: at most ${PHOTOS_PER_HOUR} an hour. Try again later.`;
+    }
+  }
+  const fetched = await Promise.all(
+    links.map(async ({ i, url }) => {
+      const got = await fetchPhoto(url);
+      if (!got.ok) return `Photo ${i + 1}: ${got.reason}.`;
+      const processed = await processPhoto(got.bytes);
+      if (!processed.ok) return `Photo ${i + 1}: ${processed.reason}.`;
+      const saved = await savePhoto(storage, ctx.key, processed.photo, ctx.id);
+      if (!saved.ok) return SAVE_REFUSED[saved.why];
+      refs[i] = saved.ref;
+      return null;
+    })
+  );
+  return fetched.find((why) => why !== null) ?? refs;
 }
 
 async function addEntryTool(
@@ -389,12 +489,30 @@ async function addEntryTool(
     );
   }
 
+  let photos: DiaryPhotoRef[] = [];
+  if (args.photos) {
+    const storage = photoStorage();
+    if (!storage) {
+      return toolError('This diary cannot store photos right now; nothing was saved.');
+    }
+    const got = await entryPhotos(ctx, storage, args.photos);
+    if (typeof got === 'string') return toolError(`${got} Nothing was saved.`);
+    photos = got;
+  }
+
   const id = newEntryId();
-  const plain = { v: 1, text: args.text, at: isoIn(ms, ctx.tz), via: ctx.label };
+  const plain = {
+    v: 1,
+    text: args.text ?? '',
+    at: isoIn(ms, ctx.tz),
+    via: ctx.label,
+    ...(photos.length > 0 && { photos }),
+  };
   const result = await addEntry(
     id,
     ms,
-    await seal(ctx.key, JSON.stringify(plain), entryAad(id))
+    await seal(ctx.key, JSON.stringify(plain), entryAad(id)),
+    photos.map((p) => p.id)
   );
   if (result === 'too-long') {
     return toolError(
@@ -407,6 +525,11 @@ async function addEntryTool(
     );
   }
   if (result === 'full') return toolError('The diary is full; nothing was saved.');
+  if (result === 'photo-gone') {
+    return toolError(
+      'An uploaded photo was used by another entry or expired meanwhile; nothing was saved. Upload it again.'
+    );
+  }
   if (result === 'uninitialized')
     return toolError('The diary is not set up; nothing was saved.');
   if (result === 'exists') return toolError('Nothing was saved; try again.');
@@ -417,14 +540,18 @@ async function addEntryTool(
     ms < readFloor()
       ? ` It is older than ${AGENT_READ_DAYS} days, so this link cannot read it back.`
       : '';
+  const withPhotos =
+    photos.length === 0
+      ? ''
+      : ` with ${photos.length} photo${photos.length === 1 ? '' : 's'}`;
   return {
     content: [
       {
         type: 'text',
-        text: `Saved for ${formatDay(day)} at ${time} (id ${id}).${unreadable}`,
+        text: `Saved for ${formatDay(day)} at ${time}${withPhotos} (id ${id}).${unreadable}`,
       },
     ],
-    structuredContent: { id, day, time, at: plain.at },
+    structuredContent: { id, day, time, at: plain.at, photos: photos.length },
   };
 }
 
@@ -763,8 +890,20 @@ const TEXT_HEADERS = {
 /** What an expired link answers: as a JSON-RPC error to a POST, plain text to a GET. */
 const EXPIRED = `This diary link expired after ${AGENT_IDLE_DAYS} days unused. Ask the owner to connect you again from the diary; this link will not work again.`;
 
+/** The body a request carries: a JSON-RPC message, a photo's bytes, or none (GET). */
+type BodyKind = 'json' | 'photo' | null;
+
+/** An upload's content type: any image, or raw bytes; the bytes themselves decide. */
+function isPhotoRequest(req: NextRequest): boolean {
+  const essence = (req.headers.get('content-type') ?? '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+  return essence.startsWith('image/') || essence === 'application/octet-stream';
+}
+
 /**
- * The checks both methods run, in order: diary host (404), Origin (403; an
+ * The checks every method runs, in order: diary host (404), Origin (403; an
  * agent sends none), the per-IP bucket (429) before any lookup, the token's
  * shape (404), the body's type and declared length on POST (415/413), the token
  * itself (404, or 410 once it went AGENT_IDLE_DAYS unused), the
@@ -773,7 +912,7 @@ const EXPIRED = `This diary link expired after ${AGENT_IDLE_DAYS} days unused. A
 async function admit(
   req: NextRequest,
   token: string | null,
-  body: boolean
+  body: BodyKind
 ): Promise<{ ctx: AgentContext } | { response: NextResponse }> {
   const offHost = requireDiaryHost(req);
   if (offHost) return { response: offHost };
@@ -787,30 +926,34 @@ async function admit(
     if (token === null || !diaryAgentTokenSchema.safeParse(token).success) {
       return { response: NOT_FOUND() };
     }
+    if (body === 'json' && !isJsonRequest(req)) {
+      return { response: diaryError(415, 'expected application/json') };
+    }
+    if (body === 'photo' && !isPhotoRequest(req)) {
+      return { response: diaryError(415, 'expected an image') };
+    }
     if (body) {
-      if (!isJsonRequest(req)) {
-        return { response: diaryError(415, 'expected application/json') };
-      }
       // Unlike the browser routes, a missing length is allowed: some agent
-      // HTTP clients send chunked bodies. agentPost measures what it reads,
-      // and the platform caps a request body at 4.5 MB.
+      // HTTP clients send chunked bodies. Each handler measures what it
+      // reads, and the platform caps a request body at 4.5 MB.
+      const max = body === 'json' ? DIARY_AGENT_BODY_MAX : DIARY_PHOTO_UPLOAD_MAX;
       const length = req.headers.get('content-length');
-      if (
-        length !== null &&
-        !(/^\d+$/.test(length) && Number(length) <= DIARY_AGENT_BODY_MAX)
-      ) {
+      if (length !== null && !(/^\d+$/.test(length) && Number(length) <= max)) {
         return { response: diaryError(413, 'too large') };
       }
     }
     const ctx = await authenticateAgent(token);
     if (ctx === 'expired') {
       return {
-        response: body
-          ? diaryJson(
-              { jsonrpc: '2.0', id: null, error: { code: -32001, message: EXPIRED } },
-              410
-            )
-          : new NextResponse(EXPIRED, { status: 410, headers: TEXT_HEADERS }),
+        response:
+          body === 'json'
+            ? diaryJson(
+                { jsonrpc: '2.0', id: null, error: { code: -32001, message: EXPIRED } },
+                410
+              )
+            : body === 'photo'
+              ? diaryJson({ error: EXPIRED }, 410)
+              : new NextResponse(EXPIRED, { status: 410, headers: TEXT_HEADERS }),
       };
     }
     if (!ctx) return { response: NOT_FOUND() };
@@ -834,7 +977,7 @@ export async function agentPost(
   token: string | null,
   via: TokenIn
 ): Promise<NextResponse> {
-  const admitted = await admit(req, token, true);
+  const admitted = await admit(req, token, 'json');
   if ('response' in admitted) return admitted.response;
 
   const text = await req.text();
@@ -874,7 +1017,7 @@ export async function agentGet(
   token: string | null,
   via: TokenIn
 ): Promise<NextResponse> {
-  const admitted = await admit(req, token, false);
+  const admitted = await admit(req, token, null);
   if ('response' in admitted) return admitted.response;
   const accepts = (req.headers.get('accept') ?? '')
     .split(',')
@@ -888,4 +1031,46 @@ export async function agentGet(
   return new NextResponse(agentInstructions(admitted.ctx.tz, via), {
     headers: TEXT_HEADERS,
   });
+}
+
+/**
+ * POST <link>/photos: one photo's raw bytes, at most DIARY_PHOTO_UPLOAD_MAX.
+ * It is processed, encrypted and stored at once as pending, and answers 201
+ * `{photo, expires_in}`: the id add_entry takes as `{upload}` within the hour.
+ */
+export async function agentPhotoPost(
+  req: NextRequest,
+  token: string | null
+): Promise<NextResponse> {
+  const admitted = await admit(req, token, 'photo');
+  if ('response' in admitted) return admitted.response;
+  const storage = photoStorage();
+  if (!storage) return diaryError(503, 'photos unavailable');
+  try {
+    if (photoLimit && !(await limitStrict(photoLimit, admitted.ctx.id))) {
+      return diaryError(429, 'too many photos');
+    }
+    const bytes = await readCapped(req.body, DIARY_PHOTO_UPLOAD_MAX);
+    if (!bytes) return diaryError(413, 'too large');
+    const processed = await processPhoto(bytes);
+    if (!processed.ok) {
+      return diaryError(processed.reason === NOT_AN_IMAGE ? 415 : 422, processed.reason);
+    }
+    const saved = await savePhoto(
+      storage,
+      admitted.ctx.key,
+      processed.photo,
+      admitted.ctx.id
+    );
+    if (saved.ok) {
+      return diaryJson({ photo: saved.ref.id, expires_in: PHOTO_PENDING_MS / 1000 }, 201);
+    }
+    if (saved.why === 'budget') return diaryError(429, 'daily photo budget used up');
+    return diaryError(
+      409,
+      saved.why === 'full' ? 'no room for more photos' : 'not set up'
+    );
+  } catch (err) {
+    return diaryUnavailable(err);
+  }
 }

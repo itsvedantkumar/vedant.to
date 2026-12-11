@@ -5,9 +5,10 @@
 // are opened here with the data key and shown as plain text, never as HTML.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { EntryPhotos } from '@/components/diary/photo';
 import { DIARY_PROOF_HEADER, entryAad, open } from '@/lib/diary/crypto.mjs';
 import { dayIn, formatDay, formatTime, isoIn } from '@/lib/diary/day';
-import { diaryEntryPlainSchema } from '@/lib/diary/schema';
+import { type DiaryPhotoRef, diaryEntryPlainSchema } from '@/lib/diary/schema';
 import type { ListedEntry } from '@/lib/diary/store';
 import { FOCUS_RING } from '@/lib/styles';
 
@@ -25,8 +26,14 @@ export const DANGER_ACTION = `text-sm font-medium text-red-600 underline-offset-
 
 export const browserZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 
-/** An entry once opened; `text` is null when it could not be read. */
-type Shown = { id: string; a: number; text: string | null; via: string | null };
+/** An entry once opened; `text` is null when it could not be read, '' when it is photos only. */
+type Shown = {
+  id: string;
+  a: number;
+  text: string | null;
+  via: string | null;
+  photos: DiaryPhotoRef[];
+};
 
 type EntriesPage = { entries: ListedEntry[]; next: number | null };
 
@@ -52,9 +59,15 @@ async function readEntry(key: CryptoKey, entry: ListedEntry): Promise<Shown> {
     const plain = diaryEntryPlainSchema.parse(
       JSON.parse(await open(key, sealed, entryAad(entry.id)))
     );
-    return { id: entry.id, a: entry.a, text: plain.text, via: plain.via };
+    return {
+      id: entry.id,
+      a: entry.a,
+      text: plain.text,
+      via: plain.via,
+      photos: plain.photos ?? [],
+    };
   } catch {
-    return { id: entry.id, a: entry.a, text: null, via: null };
+    return { id: entry.id, a: entry.a, text: null, via: null, photos: [] };
   }
 }
 
@@ -197,6 +210,7 @@ export function Timeline({
               <EntryRow
                 key={entry.id}
                 entry={entry}
+                dataKey={dataKey}
                 tz={tz}
                 proof={proof}
                 onDeleted={removed}
@@ -255,12 +269,14 @@ type Deleting = 'idle' | 'confirm' | 'working' | 'failed';
 
 function EntryRow({
   entry,
+  dataKey,
   tz,
   proof,
   onDeleted,
   onExpired,
 }: {
   entry: Shown;
+  dataKey: CryptoKey;
   tz: string;
   proof: string;
   onDeleted: (id: string) => void;
@@ -308,9 +324,19 @@ function EntryRow({
             (couldn&apos;t read this entry)
           </p>
         ) : (
-          <p className="whitespace-pre-wrap wrap-break-word leading-relaxed text-gray-800 dark:text-zinc-300">
-            {entry.text}
-          </p>
+          entry.text !== '' && (
+            <p className="whitespace-pre-wrap wrap-break-word leading-relaxed text-gray-800 dark:text-zinc-300">
+              {entry.text}
+            </p>
+          )
+        )}
+        {entry.photos.length > 0 && (
+          <EntryPhotos
+            dataKey={dataKey}
+            photos={entry.photos}
+            label={time}
+            onExpired={onExpired}
+          />
         )}
         <div className="mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-sm text-gray-500 dark:text-zinc-400">
           {entry.via !== null && <span>via {entry.via}</span>}

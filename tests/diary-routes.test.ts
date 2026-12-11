@@ -9,10 +9,12 @@
 // its own rpID; the production rows set VERCEL_ENV and use the real hosts.
 import { afterEach, beforeEach, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
+import sharp from 'sharp';
 import { stub } from '@/tests/alias-hook.mjs';
 import { limiter, resetLimiter } from '@/tests/fakes/ratelimit';
 import { setR2 } from '@/tests/fakes/r2';
 import { setRedis } from '@/tests/fakes/redis';
+import { FakeR2 } from '@/tests/helpers/fake-r2';
 import { FakeDiaryRedis } from '@/tests/helpers/fake-diary-credentials';
 import {
   b64u,
@@ -34,6 +36,8 @@ import {
   newDataKeyBytes,
   newEntryId,
   open,
+  openBytes,
+  photoAad,
   seal,
   unwrapForPasskey,
   wrapForPasskey,
@@ -59,6 +63,7 @@ const initRoute = await import('@/app/api/diary/init/route');
 const keysRoute = await import('@/app/api/diary/keys/route');
 const entriesRoute = await import('@/app/api/diary/entries/route');
 const entryRoute = await import('@/app/api/diary/entries/[id]/route');
+const photoRoute = await import('@/app/api/diary/photos/[id]/route');
 const agentsRoute = await import('@/app/api/diary/agents/route');
 const agentRoute = await import('@/app/api/diary/agents/[id]/route');
 const lockRoute = await import('@/app/api/diary/lock/route');
@@ -75,6 +80,7 @@ const { requireAdmin } = await import('@/lib/auth/guard');
 const { signSession } = await import('@/lib/auth/session');
 const { credentialHash } = await import('@/lib/diary/crypto.mjs');
 const diaryStore = await import('@/lib/diary/store');
+const diaryPhotos = await import('@/lib/diary/photos');
 const diaryCreds = await import('@/lib/diary/credentials');
 const { getDiaryRelyingParty } = await import('@/lib/webauthn/config');
 const { NextRequest } = await import('next/server');
@@ -83,13 +89,9 @@ const cidOf = (a: Authenticator) => credentialHash(b64u(a.id));
 
 fake.counterAdvances = webauthnStore.counterAdvances;
 
-const r2Puts: { Bucket: string; Key: string; Body: string }[] = [];
-setR2({
-  async send(cmd: { input: { Bucket: string; Key: string; Body: string } }) {
-    r2Puts.push(cmd.input);
-    return {};
-  },
-});
+const r2 = new FakeR2();
+setR2(r2);
+const r2Puts = r2.puts;
 
 /**
  * The data-key proof (X-Diary-Proof) of the diary setUp() created. `call`
@@ -99,7 +101,7 @@ let diaryProof: string | undefined;
 
 beforeEach(() => {
   fake.reset();
-  r2Puts.length = 0;
+  r2.reset();
   resetLimiter();
   diaryProof = undefined;
 });
@@ -302,6 +304,55 @@ async function storeEntry(key: CryptoKey, a: number, text: string) {
   return id;
 }
 
+const PHOTO_BUCKET = 'backups-bucket';
+
+/** A photo uploaded the way the agent link stores one: pending until claimed. */
+async function storePhoto(key: CryptoKey) {
+  process.env.R2_BACKUP_BUCKET_NAME = PHOTO_BUCKET;
+  const storage = diaryPhotos.photoStorage();
+  assert.ok(storage);
+  const image = await sharp({
+    create: { width: 30, height: 20, channels: 3, background: '#a52' },
+  })
+    .jpeg()
+    .toBuffer();
+  const processed = await diaryPhotos.processPhoto(image);
+  assert.ok(processed.ok);
+  const saved = await diaryPhotos.savePhoto(
+    storage,
+    key,
+    processed.photo,
+    'A'.repeat(16)
+  );
+  assert.ok(saved.ok);
+  return saved.ref;
+}
+
+/** An entry with one photo, as add_entry stores it. */
+async function storePhotoEntry(key: CryptoKey, a: number, text: string) {
+  const ref = await storePhoto(key);
+  const id = newEntryId();
+  const plain = JSON.stringify({
+    v: 1,
+    text,
+    at: new Date(a).toISOString(),
+    via: 'test',
+    photos: [ref],
+  });
+  assert.equal(
+    await diaryStore.addEntry(id, a, await seal(key, plain, entryAad(id)), [ref.id]),
+    'added'
+  );
+  return { id, photo: ref.id };
+}
+
+function getPhoto(id: string, session: string, c: Call = {}) {
+  return photoRoute.GET(
+    call(`/api/diary/photos/${id}`, { cookies: { diary_session: session }, ...c }),
+    idParams(id)
+  );
+}
+
 /** What the browser posts to connect an agent, and the link's secret. */
 async function agentBody(raw: Uint8Array<ArrayBuffer>, label = 'instinct') {
   const { id, secret, token } = newAgentToken();
@@ -387,6 +438,10 @@ const SOME_ID = 'AAAAAAAAAAAAAAAA';
 function everyDataRoute(c: Call) {
   return [
     ['GET entries', () => entriesRoute.GET(call('/api/diary/entries', c))],
+    [
+      'GET photo',
+      () => photoRoute.GET(call(`/api/diary/photos/${SOME_ID}`, c), idParams(SOME_ID)),
+    ],
     [
       'DELETE entry',
       () =>
@@ -917,23 +972,31 @@ test('the backup needs its token before it reads anything, and returns no diary 
   );
   assert.equal(res.status, 200);
   const out = (await res.json()) as Record<string, unknown>;
-  assert.deepEqual(Object.keys(out).sort(), ['bytes', 'entries', 'key']);
+  assert.deepEqual(Object.keys(out).sort(), [
+    'bytes',
+    'entries',
+    'key',
+    'photos',
+    'purged',
+  ]);
   assert.match(String(out.key), /^backups\/diary-\d{4}-\d{2}-\d{2}\.json$/);
   assert.equal(out.entries, 1);
   assert.equal(r2Puts.length, 1);
   assert.equal(r2Puts[0].Bucket, 'backups-bucket');
-  assert.equal(out.bytes, Buffer.byteLength(r2Puts[0].Body));
-  assert.doesNotMatch(r2Puts[0].Body, /secret words/);
+  const text = r2.text(String(out.key));
+  assert.equal(out.bytes, Buffer.byteLength(text));
+  assert.doesNotMatch(text, /secret words/);
   // Agent connections stay out: an old link plus a backup must open nothing.
   assert.doesNotMatch(
-    r2Puts[0].Body,
+    text,
     new RegExp(`${agent.body.id}|${agent.body.hash}|backup-agent-label`)
   );
-  const backup = JSON.parse(r2Puts[0].Body);
+  const backup = JSON.parse(text);
   assert.deepEqual(Object.keys(backup).sort(), [
     'entries',
     'exportedAt',
     'keys',
+    'photos',
     'recovery',
     'v',
   ]);
@@ -942,6 +1005,115 @@ test('the backup needs its token before it reads anything, and returns no diary 
   assert.equal(backup.entries.length, 1);
   assert.equal(backup.entries[0].id, id);
   assert.deepEqual(Object.keys(backup.entries[0]).sort(), ['a', 'ct', 'id', 'iv', 'v']);
+  assert.deepEqual(backup.photos, []);
+});
+
+test('the backup stores the night’s export, then purges stale photos', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key } = await setUp(device);
+  process.env.DIARY_BACKUP_TOKEN = BACKUP_TOKEN;
+  const HOUR = 3_600_000;
+  const now = Date.now();
+  const kept = await storePhotoEntry(key, 1_000, 'kept');
+  const fresh = await storePhoto(key);
+  const stale = await storePhoto(key);
+  const recentlyDeleted = await storePhotoEntry(key, 2_000, 'deleted today');
+  const longDeleted = await storePhotoEntry(key, 3_000, 'deleted long ago');
+  for (const { id } of [recentlyDeleted, longDeleted]) {
+    assert.equal((await deleteEntry(id, session)).status, 200);
+  }
+  // Backdate: an upload nobody claimed for over an hour, a delete 31 days ago.
+  fake.zsets.get('diary:photo-pending')!.set(stale.id, now - 2 * HOUR);
+  fake.zsets.get('diary:photo-trash')!.set(longDeleted.photo, now - 31 * 24 * HOUR);
+  const counted = () => Number(fake.strings.get('diary:photo-bytes'));
+  const trashed = () => Number(fake.strings.get('diary:photo-trash-bytes'));
+  const photoBytes = (id: string) =>
+    JSON.parse(fake.hashes.get('diary:photos')?.get(id) ?? '{}').b;
+  const [countedBefore, trashedBefore] = [counted(), trashed()];
+  // Pending and attached photos count toward the cap; trashed ones apart.
+  assert.equal(
+    countedBefore,
+    photoBytes(kept.photo) + photoBytes(fresh.id) + photoBytes(stale.id)
+  );
+  assert.equal(
+    trashedBefore,
+    photoBytes(recentlyDeleted.photo) + photoBytes(longDeleted.photo)
+  );
+  const staleBytes = photoBytes(stale.id);
+  const longDeletedBytes = photoBytes(longDeleted.photo);
+
+  const res = await backupRoute.POST(
+    call('/api/diary/backup', {
+      method: 'POST',
+      origin: null,
+      headers: { authorization: `Bearer ${BACKUP_TOKEN}` },
+    })
+  );
+  assert.equal(res.status, 200);
+  const out = (await res.json()) as Record<string, unknown>;
+  assert.equal(out.purged, 2);
+  // The export ran first, so it still lists the photos purged after it.
+  assert.equal(out.photos, 5);
+  const object = (id: string) => `${PHOTO_BUCKET}/diary/photos/${id}`;
+  assert.deepEqual(
+    r2.deletes.sort(),
+    [object(stale.id), object(longDeleted.photo)].sort()
+  );
+  for (const id of [kept.photo, fresh.id, recentlyDeleted.photo]) {
+    assert.ok(r2.objects.has(object(id)), id);
+  }
+  assert.equal(fake.hashes.get('diary:photos')?.has(stale.id), false);
+  assert.equal(fake.hashes.get('diary:photos')?.has(longDeleted.photo), false);
+  assert.equal(counted(), countedBefore - staleBytes);
+  assert.equal(trashed(), trashedBefore - longDeletedBytes);
+
+  const backup = JSON.parse(r2.text(String(out.key)));
+  const records = new Map(
+    backup.photos.map((p: { id: string; e: string | null }) => [p.id, p.e])
+  );
+  assert.deepEqual(
+    records,
+    new Map([
+      [kept.photo, kept.id],
+      [fresh.id, null],
+      [stale.id, null],
+      [recentlyDeleted.photo, recentlyDeleted.id],
+      [longDeleted.photo, longDeleted.id],
+    ])
+  );
+  assert.deepEqual(Object.keys(backup.photos[0]).sort(), [
+    'at',
+    'b',
+    'e',
+    'h',
+    'id',
+    't',
+    'v',
+    'w',
+  ]);
+});
+
+test('a backup whose export fails purges nothing', async () => {
+  const device = dev.newAuthenticator(0);
+  const { key } = await setUp(device);
+  process.env.DIARY_BACKUP_TOKEN = BACKUP_TOKEN;
+  const stale = await storePhoto(key);
+  fake.zsets.get('diary:photo-pending')!.set(stale.id, Date.now() - 2 * 3_600_000);
+  const failing = mock.method(r2, 'send', async () => {
+    throw new Error('r2 down');
+  });
+  const res = await backupRoute.POST(
+    call('/api/diary/backup', {
+      method: 'POST',
+      origin: null,
+      headers: { authorization: `Bearer ${BACKUP_TOKEN}` },
+    })
+  );
+  failing.mock.restore();
+  assert.equal(res.status, 503);
+  assert.deepEqual(r2.deletes, []);
+  assert.ok(r2.objects.has(`${PHOTO_BUCKET}/diary/photos/${stale.id}`));
+  assert.ok(fake.hashes.get('diary:photos')?.has(stale.id));
 });
 
 test('the backup answers 503 when it is not configured', async () => {
@@ -1225,6 +1397,44 @@ test('deleting an entry removes it; an unknown one is 404', async () => {
     assert.equal(again.status, 404);
     assert.deepEqual(await again.json(), { error: 'no entry' });
   }
+});
+
+// --- photos ----------------------------------------------------------------------------
+
+test('a photo is served to the session as ciphertext that opens to the image', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key } = await setUp(device);
+  const { photo } = await storePhotoEntry(key, 1_000, 'with a photo');
+  const res = await getPhoto(photo, session, { origin: null });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-type'), 'application/octet-stream');
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  const body = new Uint8Array(await res.arrayBuffer());
+  assert.deepEqual(body, r2.objects.get(`${PHOTO_BUCKET}/diary/photos/${photo}`));
+  const image = await openBytes(key, body, photoAad(photo));
+  assert.equal((await sharp(image).metadata()).format, 'jpeg');
+
+  // A cross-site page cannot fetch it with the cookie.
+  const foreign = await getPhoto(photo, session, { origin: 'https://evil.example' });
+  assert.equal(foreign.status, 403);
+});
+
+test('an unknown, pending or deleted entry’s photo is 404; a bad id is 400', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key } = await setUp(device);
+  const pending = await storePhoto(key);
+  const { id, photo } = await storePhotoEntry(key, 1_000, 'soon gone');
+  assert.equal((await getPhoto(photo, session)).status, 200);
+  assert.equal((await deleteEntry(id, session)).status, 200);
+  for (const missing of [photo, pending.id, SOME_ID]) {
+    const res = await getPhoto(missing, session);
+    assert.equal(res.status, 404, missing);
+    assert.deepEqual(await res.json(), { error: 'no photo' });
+  }
+  // The deleted entry's photo is in the trash, its bytes still in R2.
+  assert.ok(fake.zsets.get('diary:photo-trash')?.has(photo));
+  assert.ok(r2.objects.has(`${PHOTO_BUCKET}/diary/photos/${photo}`));
+  assert.equal((await getPhoto('not-an-id', session)).status, 400);
 });
 
 test('the timeline pages newest first by `before`, and says where the next page starts', async () => {

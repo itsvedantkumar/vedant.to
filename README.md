@@ -155,6 +155,19 @@ slug or to the archive (`lib/legacy-redirects.mjs`). Production answers on the s
 Passkeys only. Recovery and first enrollment use a temporary `KEYSTATIC_ENROLL_TOKEN`.
 Design, request flow and the recovery runbook: [docs/auth.md](docs/auth.md).
 
+## Diary
+
+A private diary on its own host (`diaryHost` in `site.config.mjs`), separate from the blog
+and its CMS. An AI agent writes entries and photos through a private MCP link; the owner
+reads them in the browser after unlocking with the diary's own passkey. Text and photos
+are encrypted with a key the server never stores in usable form, and agents read only the
+last 30 days.
+
+- Architecture, diagrams, threat model, limits and recovery: [docs/diary.md](docs/diary.md).
+- Code: `app/diary/`, `app/api/diary/`, `components/diary/`, `lib/diary/`.
+- Tests: `tests/diary-*.test.ts`, and `npm run e2e:diary` (real Redis, a browser with a
+  virtual passkey, an agent over MCP).
+
 ## /whisper and /sidequests
 
 `/whisper` takes anonymous messages behind a personal-trivia quiz kept in `WHISPER_QUIZ`.
@@ -213,13 +226,9 @@ serves until then.
 
 ## Forking
 
-Edit `site.config.mjs`; everything that names the owner, a domain or an account derives
-from it, and `npm run check` (`scripts/check-identity.mjs`) fails on a copy anywhere else.
-What is not a string and still needs replacing by hand: the icons in `app/` and
-`public/icon-192.png`, the IndexNow key file `public/<key>.txt`, `package.json` metadata,
-`LICENSE`, `SECURITY.md`, and everything in `content/`. `/whisper` and `/sidequests` fail
-closed until you set their variables; delete them if you don't want them. `legacy/` and the
-`legacy:*` scripts serve my old site; delete them too.
+[DEPLOY.md](DEPLOY.md) takes a fork from zero to a live copy: accounts, `site.config.mjs`
+(the one file naming the owner, domains and accounts), the files to replace by hand, every
+environment variable, domains, first passkeys, the ops Worker and a final check.
 
 ## Docs
 

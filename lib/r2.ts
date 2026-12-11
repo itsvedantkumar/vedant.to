@@ -14,7 +14,7 @@ if (partiallyConfigured) {
 export const r2 = credentials
   ? new S3Client({
       region: 'auto',
-      endpoint: `https://${credentials.accountId}.r2.cloudflarestorage.com`,
+      endpoint: credentials.endpoint,
       credentials: {
         accessKeyId: credentials.accessKeyId,
         secretAccessKey: credentials.secretAccessKey,

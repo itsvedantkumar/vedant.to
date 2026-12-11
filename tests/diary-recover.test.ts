@@ -24,7 +24,9 @@ import {
   importDataKey,
   newDataKeyBytes,
   newEntryId,
+  photoAad,
   seal,
+  sealBytes,
   wrapForRecovery,
 } from '@/lib/diary/crypto.mjs';
 import { isoIn, wallToMs } from '@/lib/diary/day';
@@ -144,7 +146,7 @@ async function makeDiary() {
     keys: { cidhash: { v: 1, iv: 'aaaa', ct: 'bbbb', at: Date.now() } },
     entries,
   };
-  return { exportObj, privateJwk, ids };
+  return { exportObj, privateJwk, ids, key };
 }
 
 function tempDir(t: { after: (fn: () => void) => void }, prefix: string): string {
@@ -194,6 +196,9 @@ test('recoverDiary groups entries by day in the zone, oldest first', async () =>
     ],
     entries: 4,
     failed: [],
+    photos: 0,
+    missingPhotos: 0,
+    failedPhotos: [],
   });
   const utc = await recoverDiary(exportObj, privateJwk, 'UTC');
   assert.deepEqual(
@@ -326,4 +331,216 @@ test('an unreadable entry is listed by id and the rest are still written', async
   assert.equal(files['2026-12-10.md'], KOLKATA_FILES['2026-12-10.md']);
   assert.doesNotMatch(files['2026-12-11.md'], /12:20 am/);
   assert.match(files['2026-12-11.md'], /## 7:42 am/);
+});
+
+// On 2026-12-12 (Kolkata): an entry with text and two photos, then one with
+// a photo and no text.
+const PHOTO_DAY = '2026-12-12.md';
+
+/** makeDiary plus entries with photos, exported the way the server does. */
+async function makePhotoDiary() {
+  const diary = await makeDiary();
+  const { exportObj, key } = diary;
+  const shots = [
+    { t: 'image/jpeg', ext: 'jpg', wall: '2026-12-12T08:05', text: 'lunch' },
+    { t: 'image/webp', ext: 'webp', wall: '2026-12-12T08:05', text: 'lunch' },
+    { t: 'image/heic', ext: 'heic', wall: '2026-12-12T21:30', text: '' },
+  ].map((s) => ({
+    ...s,
+    id: newEntryId(),
+    plain: crypto.getRandomValues(new Uint8Array(3000)),
+  }));
+  const objects: Record<string, Uint8Array<ArrayBuffer>> = {};
+  for (const s of shots) objects[s.id] = await sealBytes(key, s.plain, photoAad(s.id));
+  const records = [];
+  for (const wall of ['2026-12-12T08:05', '2026-12-12T21:30']) {
+    const id = newEntryId();
+    const a = wallToMs(wall, KOLKATA);
+    const mine = shots.filter((s) => s.wall === wall);
+    const plain = JSON.stringify({
+      v: 1,
+      text: mine[0].text,
+      at: isoIn(a, KOLKATA),
+      via: 'instinct',
+      photos: mine.map((s) => ({ id: s.id, t: s.t, w: 0, h: 0 })),
+    });
+    exportObj.entries.push({ id, v: 1, a, ...(await seal(key, plain, entryAad(id))) });
+    records.push(
+      ...mine.map((s) => ({
+        id: s.id,
+        v: 1,
+        e: id,
+        b: objects[s.id].length,
+        t: s.t,
+        w: 0,
+        h: 0,
+        at: a,
+      }))
+    );
+  }
+  return { ...diary, exportObj: { ...exportObj, photos: records }, shots, objects };
+}
+
+/** The 2026-12-12 page, each photo either linked or noted as not recovered. */
+function photoPage(shots: { id: string; ext: string }[], recovered: string[]) {
+  const line = (s: { id: string; ext: string }) =>
+    recovered.includes(s.id)
+      ? `![photo](${s.id}.${s.ext})`
+      : `_photo ${s.id} not recovered_`;
+  return [
+    '# saturday, december 12, 2026',
+    '',
+    '## 8:05 am',
+    '',
+    'lunch',
+    '',
+    line(shots[0]),
+    line(shots[1]),
+    '',
+    '_via instinct_',
+    '',
+    '## 9:30 pm',
+    '',
+    line(shots[2]),
+    '',
+    '_via instinct_',
+    '',
+  ].join('\n');
+}
+
+async function setupPhotos(
+  t: { after: (fn: () => void) => void },
+  objects: Record<string, Uint8Array>
+) {
+  const dir = tempDir(t, 'diary-recover-photos-');
+  for (const [id, body] of Object.entries(objects)) writeFileSync(join(dir, id), body);
+  return dir;
+}
+
+test('recoverDiary decrypts each photo to identical bytes and links it from its entry', async () => {
+  const { exportObj, privateJwk, shots, objects } = await makePhotoDiary();
+  const written = new Map<string, Uint8Array>();
+  const result = await recoverDiary(exportObj, privateJwk, KOLKATA, {
+    read: (id) => objects[id] ?? null,
+    write: (file, bytes) => written.set(file, bytes),
+  });
+  assert.equal(result.entries, 6);
+  assert.deepEqual(result.failed, []);
+  assert.equal(result.photos, 3);
+  assert.equal(result.missingPhotos, 0);
+  assert.deepEqual(result.failedPhotos, []);
+  assert.deepEqual(
+    result.pages.find((p) => p.day === '2026-12-12')?.markdown,
+    photoPage(
+      shots,
+      shots.map((s) => s.id)
+    )
+  );
+  assert.deepEqual(new Map(shots.map((s) => [`${s.id}.${s.ext}`, s.plain])), written);
+});
+
+test('the CLI with --photos writes each photo next to its day, private, byte for byte', async (t) => {
+  const { exportObj, privateJwk, shots, objects } = await makePhotoDiary();
+  const { exportPath, outDir } = await setup(t, exportObj);
+  const photosDir = await setupPhotos(t, objects);
+
+  const run = runCli(
+    [exportPath, outDir, '--tz', KOLKATA, '--photos', photosDir],
+    privateJwk
+  );
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /recovered 6 entries in 3 days to /);
+  assert.match(run.stdout, /recovered 3 photos/);
+  assert.doesNotMatch(run.stdout + run.stderr, /lunch|instinct/);
+
+  const files = readAll(outDir);
+  assert.equal(
+    files[PHOTO_DAY],
+    photoPage(
+      shots,
+      shots.map((s) => s.id)
+    )
+  );
+  for (const s of shots) {
+    const file = join(outDir, `${s.id}.${s.ext}`);
+    assert.deepEqual(new Uint8Array(readFileSync(file)), s.plain);
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+  }
+});
+
+test('a photo missing from --photos is counted and the run still succeeds', async (t) => {
+  const { exportObj, privateJwk, shots, objects } = await makePhotoDiary();
+  const { exportPath, outDir } = await setup(t, exportObj);
+  const rest = { ...objects };
+  delete rest[shots[1].id];
+  const photosDir = await setupPhotos(t, rest);
+
+  const run = runCli(
+    [exportPath, outDir, '--tz', KOLKATA, '--photos', photosDir],
+    privateJwk
+  );
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /recovered 2 photos/);
+  assert.match(run.stdout, /1 photos missing from /);
+  assert.equal(readAll(outDir)[PHOTO_DAY], photoPage(shots, [shots[0].id, shots[2].id]));
+  assert.equal(existsSync(join(outDir, `${shots[1].id}.webp`)), false);
+});
+
+test('a tampered photo fails alone: its id is listed, everything else is written', async (t) => {
+  const { exportObj, privateJwk, shots, objects } = await makePhotoDiary();
+  const { exportPath, outDir } = await setup(t, exportObj);
+  const bad = objects[shots[0].id].slice();
+  bad[40] ^= 1;
+  const photosDir = await setupPhotos(t, { ...objects, [shots[0].id]: bad });
+
+  const run = runCli(
+    [exportPath, outDir, '--tz', KOLKATA, '--photos', photosDir],
+    privateJwk
+  );
+  assert.equal(run.status, 1);
+  assert.match(run.stdout, /recovered 6 entries in 3 days to /);
+  assert.match(run.stdout, /recovered 2 photos/);
+  assert.match(run.stderr, new RegExp(`1 photos failed: ${shots[0].id}`));
+  const files = readAll(outDir);
+  assert.equal(files[PHOTO_DAY], photoPage(shots, [shots[1].id, shots[2].id]));
+  assert.equal(files['2026-12-10.md'], KOLKATA_FILES['2026-12-10.md']);
+  assert.equal(existsSync(join(outDir, `${shots[0].id}.jpg`)), false);
+  for (const s of shots.slice(1)) {
+    assert.deepEqual(
+      new Uint8Array(readFileSync(join(outDir, `${s.id}.${s.ext}`))),
+      s.plain
+    );
+  }
+});
+
+test('without --photos the entries are written and their photos counted as not recovered', async (t) => {
+  const { exportObj, privateJwk, shots } = await makePhotoDiary();
+  const { exportPath, outDir } = await setup(t, exportObj);
+
+  const run = runCli([exportPath, outDir, '--tz', KOLKATA], privateJwk);
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /3 photos not recovered; add them with --photos <dir>/);
+  const files = readAll(outDir);
+  assert.deepEqual(Object.keys(files), ['2026-12-10.md', '2026-12-11.md', PHOTO_DAY]);
+  assert.equal(files[PHOTO_DAY], photoPage(shots, []));
+});
+
+test('the CLI refuses a --photos path that is not a directory and writes nothing', async (t) => {
+  const { exportObj, privateJwk } = await makePhotoDiary();
+  const { exportPath, outDir } = await setup(t, exportObj);
+
+  const run = runCli(
+    [
+      exportPath,
+      outDir,
+      '--tz',
+      KOLKATA,
+      '--photos',
+      join(tmpdir(), 'no-such-photos-dir'),
+    ],
+    privateJwk
+  );
+  assert.equal(run.status, 2);
+  assert.match(run.stderr, /--photos/);
+  assert.equal(existsSync(outDir), false);
 });

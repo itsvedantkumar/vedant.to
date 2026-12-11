@@ -121,12 +121,16 @@ const r2Schema = z.object({
   R2_SECRET_ACCESS_KEY: optional(secret),
   WHISPER_BUCKET_NAME: optional(z.string().min(1).max(256)),
   R2_BACKUP_BUCKET_NAME: optional(z.string().min(1).max(256)),
+  /** Tests only (the diary e2e's local S3 fake); never set on Vercel. */
+  R2_ENDPOINT: optional(url),
 });
 
 export type R2Credentials = {
   accountId: string;
   accessKeyId: string;
   secretAccessKey: string;
+  /** The S3 API: Cloudflare's for the account unless R2_ENDPOINT is set. */
+  endpoint: string;
 };
 
 export function r2Env(): {
@@ -143,7 +147,12 @@ export function r2Env(): {
   return {
     credentials:
       accountId && accessKeyId && secretAccessKey
-        ? { accountId, accessKeyId, secretAccessKey }
+        ? {
+            accountId,
+            accessKeyId,
+            secretAccessKey,
+            endpoint: env.R2_ENDPOINT ?? `https://${accountId}.r2.cloudflarestorage.com`,
+          }
         : null,
     partiallyConfigured: setCount > 0 && setCount < 3,
     whisperBucketName: env.WHISPER_BUCKET_NAME,
