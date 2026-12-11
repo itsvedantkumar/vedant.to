@@ -22,7 +22,10 @@
  * Decoding is bounded: PNG and WebP decode at full size, so one of more than
  * PHOTO_PIXELS_MAX pixels is refused from its header (a 34-byte WebP can
  * claim 16000 × 16000); JPEG keeps sharp's own limit, since it shrinks while
- * loading. One photo is processed at a time per instance (oneAtATime).
+ * loading. One photo is processed at a time per instance (oneAtATime); at
+ * most PHOTO_QUEUE_WAITING_MAX wait their turn, each holding its bytes, and
+ * more are refused as busy. A job is given up after PHOTO_JOB_TIMEOUT_MS so
+ * one that never finishes cannot hold the queue.
  *
  * Storage: the processed image, AES-GCM under the data key and bound to its
  * id (lib/diary/crypto.mjs sealBytes, photoAad), is the R2 object
@@ -31,7 +34,7 @@
  */
 
 import {
-  DeleteObjectCommand,
+  DeleteObjectsCommand,
   GetObjectCommand,
   PutObjectCommand,
   type S3Client,
@@ -46,17 +49,59 @@ import { r2 } from '@/lib/r2';
 /** The longest side a re-encoded photo keeps, in pixels. */
 export const PHOTO_SIDE_MAX = 3000;
 const QUALITY = 85;
-/** The most pixels a PNG or WebP may have: a 50-megapixel decode is about 200 MB. */
+/**
+ * The most pixels a PNG or WebP may have. Measured: a 7000 × 7000 16-bit
+ * RGBA PNG (582 KB, under the upload cap) raises peak memory by about 310 MB.
+ */
 export const PHOTO_PIXELS_MAX = 50_000_000;
+/** Photos that may wait behind the one being processed; more are refused. */
+export const PHOTO_QUEUE_WAITING_MAX = 8;
+/** How long one photo's processing may take before the queue moves on. */
+export const PHOTO_JOB_TIMEOUT_MS = 20_000;
+
+/** The queue already holds PHOTO_QUEUE_WAITING_MAX waiting photos. */
+export class PhotoQueueBusy extends Error {
+  constructor() {
+    super('photo queue full');
+    this.name = 'PhotoQueueBusy';
+  }
+}
+
+/** A job ran past PHOTO_JOB_TIMEOUT_MS; it may still be running. */
+export class PhotoJobTimeout extends Error {
+  constructor() {
+    super('photo job timed out');
+    this.name = 'PhotoJobTimeout';
+  }
+}
 
 let queue: Promise<unknown> = Promise.resolve();
+/** Jobs in the queue: the one running (or about to) and those waiting. */
+let queued = 0;
 
 /**
- * Runs `work` after every earlier call's work has settled, so image decodes
- * on one instance never overlap; a failure does not stop the next.
+ * Runs `work` after every earlier call's work has settled or timed out, so
+ * image decodes on one instance do not overlap; a failure does not stop the
+ * next. Rejects at once with PhotoQueueBusy when PHOTO_QUEUE_WAITING_MAX
+ * calls are already waiting behind the running one, and with PhotoJobTimeout
+ * when `work` takes longer than PHOTO_JOB_TIMEOUT_MS (the work itself cannot
+ * be stopped; the queue just stops waiting for it).
  */
 export function oneAtATime<T>(work: () => Promise<T>): Promise<T> {
-  const run = queue.then(work, work);
+  if (queued > PHOTO_QUEUE_WAITING_MAX) return Promise.reject(new PhotoQueueBusy());
+  queued++;
+  const start = (): Promise<T> => {
+    const late = Promise.withResolvers<never>();
+    const timer = setTimeout(
+      () => late.reject(new PhotoJobTimeout()),
+      PHOTO_JOB_TIMEOUT_MS
+    );
+    return Promise.race([Promise.resolve().then(work), late.promise]).finally(() => {
+      clearTimeout(timer);
+      queued--;
+    });
+  };
+  const run = queue.then(start, start);
   queue = run.catch(() => {});
   return run;
 }
@@ -93,17 +138,29 @@ function shown(width = 0, height = 0, orientation = 1): { w: number; h: number }
 }
 
 export type ProcessResult =
-  { ok: true; photo: ProcessedPhoto } | { ok: false; reason: string };
+  { ok: true; photo: ProcessedPhoto } | { ok: false; reason: string; busy?: true };
 
 export const NOT_AN_IMAGE = 'not a JPEG, PNG, WebP, GIF or HEIC image';
+/** Why a photo was refused while the queue is full; the agent may retry. */
+export const PHOTO_BUSY = 'the diary is busy with other photos, try again in a moment';
 const UNREADABLE: ProcessResult = { ok: false, reason: 'the image could not be read' };
 
 /**
  * The photo as stored: compressed where that is possible, its metadata kept
- * as the header says. A refusal says why, in words an agent can relay.
+ * as the header says. A refusal says why, in words an agent can relay;
+ * `busy` marks one worth retrying shortly.
  */
-export function processPhoto(input: Uint8Array): Promise<ProcessResult> {
-  return oneAtATime(() => compress(input));
+export async function processPhoto(input: Uint8Array): Promise<ProcessResult> {
+  try {
+    return await oneAtATime(() => compress(input));
+  } catch (err) {
+    if (err instanceof PhotoQueueBusy)
+      return { ok: false, reason: PHOTO_BUSY, busy: true };
+    if (err instanceof PhotoJobTimeout) {
+      return { ok: false, reason: 'the image took too long to process' };
+    }
+    throw err;
+  }
 }
 
 async function compress(input: Uint8Array): Promise<ProcessResult> {
@@ -220,10 +277,12 @@ const PURGE_ON_SAVE = 20;
 /**
  * Encrypts a processed photo under the data key and stores it as pending
  * for connection `agent`: first a bounded batch of expired uploads is purged
- * (so they stop counting toward the cap), then its record (which enforces
- * the diary's cap and the connection's daily budget), then its bytes. A
- * photo no entry claims within the hour is purged later, bytes and all.
- * Throws when Redis or R2 fails.
+ * (so they stop counting toward the cap; a cleanup that fails is logged and
+ * left for the next save or the nightly backup, never in the way of this
+ * one), then its record (which enforces the diary's cap and the
+ * connection's daily budget), then its bytes. A photo no entry claims within
+ * the hour is purged later, bytes and all. Throws when Redis or R2 fails to
+ * store it.
  */
 export async function savePhoto(
   storage: PhotoStorage,
@@ -235,7 +294,10 @@ export async function savePhoto(
   | { ok: false; why: 'full' | 'budget' | 'uninitialized' }
 > {
   const now = Date.now();
-  await purgeStalePhotos(storage, now, PURGE_ON_SAVE, { trash: false });
+  const cleanup = await purgeStalePhotos(storage, now, PURGE_ON_SAVE, {
+    trash: false,
+  }).catch(() => null);
+  if (!cleanup || cleanup.failed > 0) console.error('[diary] photo cleanup failed');
   const id = newEntryId();
   const body = await sealBytes(key, photo.bytes, photoAad(id));
   const { t, w, h } = photo;
@@ -270,32 +332,47 @@ export async function readPhotoObject(
   }
 }
 
+/** Keys per DeleteObjects call: the S3 API's own limit. */
+const DELETE_BATCH = 1000;
+
 /**
  * Purges up to `limit` stale photos at `now` (and as many trashed ones, with
- * `trash`): their R2 objects first, then their records, by a script that
- * re-checks each is still stale. A pending upload can be claimed for
- * PHOTO_PENDING_MS and is purged only 5 minutes after that, so no entry can
- * claim one whose bytes are being deleted. Returns how many were purged.
+ * `trash`): their R2 objects first, in DeleteObjects batches, then the
+ * records of those whose object is gone, by a script that re-checks each is
+ * still stale. A photo whose delete failed keeps its record and is tried
+ * again next time. A pending upload can be claimed for PHOTO_PENDING_MS and
+ * is purged only 5 minutes after that, so no entry can claim one whose bytes
+ * are being deleted. Throws only when Redis fails.
  */
 export async function purgeStalePhotos(
   storage: PhotoStorage,
   now: number,
   limit: number,
   { trash }: { trash: boolean }
-): Promise<number> {
+): Promise<{ purged: number; failed: number }> {
   const ids = await stalePhotos(now, limit, { trash });
-  if (ids.length === 0) return 0;
-  const BATCH = 20;
-  for (let i = 0; i < ids.length; i += BATCH) {
-    await Promise.all(
-      ids
-        .slice(i, i + BATCH)
-        .map((id) =>
-          storage.client.send(
-            new DeleteObjectCommand({ Bucket: storage.bucket, Key: photoObjectKey(id) })
-          )
-        )
-    );
+  if (ids.length === 0) return { purged: 0, failed: 0 };
+  const batches: string[][] = [];
+  for (let i = 0; i < ids.length; i += DELETE_BATCH) {
+    batches.push(ids.slice(i, i + DELETE_BATCH));
   }
-  return purgePhotos(ids, now);
+  const settled = await Promise.allSettled(
+    batches.map((batch) =>
+      storage.client.send(
+        new DeleteObjectsCommand({
+          Bucket: storage.bucket,
+          Delete: {
+            Objects: batch.map((id) => ({ Key: photoObjectKey(id) })),
+            Quiet: true,
+          },
+        })
+      )
+    )
+  );
+  const deleted = settled.flatMap((result, i) => {
+    if (result.status === 'rejected') return [];
+    const refused = new Set(result.value.Errors?.map((error) => error.Key));
+    return batches[i].filter((id) => !refused.has(photoObjectKey(id)));
+  });
+  return { purged: await purgePhotos(deleted, now), failed: ids.length - deleted.length };
 }

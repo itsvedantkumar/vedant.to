@@ -216,6 +216,10 @@ seat or a log integration to the Vercel project while URL-form links are on.
 - **Read window**: an agent reads, searches and deletes only entries from the last 30 days.
   Older entries are never decrypted for an agent. It can still write an entry dated any
   time back to 2000; once older than 30 days, that entry is the owner's alone.
+  Known, accepted leak: because it can write at any date, a link can learn whether an
+  older entry sits at one exact instant by filling the 1 000 ms after it (1 000 entries
+  the owner sees, five hours of the add limit per probe), and it learns when the diary
+  is full.
 - **Expiry**: a link expires 90 days after it was last used, so a link in use never
   expires and a forgotten one dies on its own. The agents list shows each link's expiry,
   and `keep` restarts the 90 days. An expired link answers that it expired, then opens

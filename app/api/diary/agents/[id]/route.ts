@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { agentExpiresAt } from '@/lib/diary/agent';
 import { diaryJson, diaryUnavailable, requireDiaryAccess } from '@/lib/diary/guard';
-import { agentActivity, getAgent, keepAgent, removeAgent } from '@/lib/diary/store';
+import { keepAgent, removeAgent } from '@/lib/diary/store';
 import {
   DIARY_BODY_MAX,
   diaryAgentActionBodySchema,
@@ -18,7 +17,9 @@ type Context = { params: Promise<{ id: string }> };
 /**
  * Keeps a connection (`{"action":"keep"}`): its link's idle days start again
  * from now. Needs the manage proof, like every change to who can open the
- * diary. A link already past its idle days is removed, not revived: 404.
+ * diary. A link already past its idle days is removed, not revived: 404. The
+ * check and the keep are one script, so a link another request is expiring
+ * is never answered as kept.
  */
 export async function POST(req: NextRequest, { params }: Context): Promise<NextResponse> {
   const auth = await requireDiaryAccess(req, { body: DIARY_BODY_MAX, manage: true });
@@ -31,22 +32,10 @@ export async function POST(req: NextRequest, { params }: Context): Promise<NextR
   if (!parsed.ok) return parsed.response;
 
   try {
-    const record = await getAgent(id.data);
-    if (record) {
-      const now = Date.now();
-      const activity = await agentActivity(id.data);
-      if (now > agentExpiresAt({ at: record.at, ...activity })) {
-        await removeAgent(id.data);
-      } else if (await keepAgent(id.data, now)) {
-        const expiresAt = agentExpiresAt({
-          at: record.at,
-          used: activity.used,
-          kept: now,
-        });
-        return diaryJson({ ok: true, expiresAt }, 200, auth.refresh);
-      }
-    }
-    return diaryJson({ error: 'no agent' }, 404, auth.refresh);
+    const expiresAt = await keepAgent(id.data, Date.now());
+    return typeof expiresAt === 'number'
+      ? diaryJson({ ok: true, expiresAt }, 200, auth.refresh)
+      : diaryJson({ error: 'no agent' }, 404, auth.refresh);
   } catch (err) {
     return diaryUnavailable(err);
   }

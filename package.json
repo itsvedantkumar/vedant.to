@@ -50,6 +50,7 @@
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
     "resend": "^6.25.0",
+    "sharp": "^0.35.6",
     "sugar-high": "^2.2.0",
     "zod": "^4.6.7"
   },
@@ -65,7 +66,6 @@
     "playwright-core": "1.65.0",
     "postcss": "^8.5.26",
     "prettier": "^3.9.6",
-    "sharp": "^0.35.6",
     "tailwindcss": "^4.3.3",
     "typescript": "^5.9.3"
   },

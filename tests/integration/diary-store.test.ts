@@ -475,16 +475,53 @@ describe(
     test('keep marks only a connection that exists; removal clears it too', async () => {
       await store.initDiary(CID, wrap(), recovery(), MANAGE);
       await store.addAgent(id('a'), agent('a', 1_000));
-      assert.equal(await store.keepAgent(id('a'), 7_000), true);
-      assert.equal(await store.keepAgent(id('b'), 7_000), false);
+      const idle = store.AGENT_IDLE_DAYS * 86_400_000;
+      assert.equal(await store.keepAgent(id('a'), 7_000), 7_000 + idle);
+      assert.equal(await store.keepAgent(id('b'), 7_000), null);
       assert.equal(await local.raw.send(['HEXISTS', 'diary:agent-kept', id('b')]), 0);
       const [listed] = await store.listAgents();
       assert.deepEqual([listed.id, listed.used, listed.kept], [id('a'), null, 7_000]);
       assert.deepEqual(await store.agentActivity(id('a')), { used: null, kept: 7_000 });
 
+      await store.touchAgent(id('a'), 8_000);
       assert.equal(await store.removeAgent(id('a')), true);
-      assert.equal(await local.raw.send(['HEXISTS', 'diary:agent-kept', id('a')]), 0);
-      assert.equal(await store.keepAgent(id('a'), 8_000), false);
+      for (const key of ['diary:agents', 'diary:agent-kept', 'diary:agent-used']) {
+        assert.equal(await local.raw.send(['HEXISTS', key, id('a')]), 0, key);
+      }
+      assert.equal(await store.keepAgent(id('a'), 8_000), null);
+    });
+
+    test('keep and expiry removal each decide on the latest use and keep', async () => {
+      await store.initDiary(CID, wrap(), recovery(), MANAGE);
+      const idle = store.AGENT_IDLE_DAYS * 86_400_000;
+      await store.addAgent(id('a'), agent('a', 1_000));
+      await store.addAgent(id('b'), agent('b', 1_000));
+      await store.touchAgent(id('b'), 5_000);
+
+      // Past its idle days, keep does not revive a link: it removes it.
+      assert.equal(await store.keepAgent(id('a'), 1_000 + idle + 1), 'expired');
+      for (const key of ['diary:agents', 'diary:agent-kept', 'diary:agent-used']) {
+        assert.equal(await local.raw.send(['HEXISTS', key, id('a')]), 0, key);
+      }
+      // A use after the caller's reading saves a link from expiry removal...
+      assert.equal(
+        await store.removeExpiredAgent(id('b'), 1_000, 1_000 + idle + 1),
+        false
+      );
+      assert.ok(await store.getAgent(id('b')));
+      // ...and a keep does too, while one truly idle is removed, all three keys.
+      assert.equal(await store.keepAgent(id('b'), 5_000 + idle), 5_000 + 2 * idle);
+      assert.equal(
+        await store.removeExpiredAgent(id('b'), 1_000, 5_000 + 2 * idle),
+        false
+      );
+      assert.equal(
+        await store.removeExpiredAgent(id('b'), 1_000, 5_000 + 2 * idle + 1),
+        true
+      );
+      for (const key of ['diary:agents', 'diary:agent-kept', 'diary:agent-used']) {
+        assert.equal(await local.raw.send(['HEXISTS', key, id('b')]), 0, key);
+      }
     });
 
     test('an entry instant is read without its ciphertext', async () => {
@@ -598,8 +635,9 @@ describe(
       await store.addPendingPhoto(id('q'), photo(20), AGENT);
       await store.addPendingPhoto(id('o'), photo(30, Date.now() - HOUR - 1_000), AGENT);
 
-      // An unknown or expired photo: no entry, and the good photo stays pending.
-      for (const bad of [id('u'), id('o')]) {
+      // An unknown, expired or repeated photo: no entry, and the good photo
+      // stays pending.
+      for (const bad of [id('u'), id('o'), id('p')]) {
         assert.equal(
           await store.addEntry(id('x'), 1_000, sealed('x'), [id('p'), bad]),
           'photo-gone'

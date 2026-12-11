@@ -1,7 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { agentExpiresAt } from '@/lib/diary/agent';
 import { diaryJson, diaryUnavailable, requireDiaryAccess } from '@/lib/diary/guard';
-import { addAgent, listAgents, removeAgent } from '@/lib/diary/store';
+import {
+  addAgent,
+  agentExpiresAt,
+  listAgents,
+  removeExpiredAgent,
+} from '@/lib/diary/store';
 import { DIARY_BODY_MAX, diaryAgentCreateBodySchema, parseJson } from '@/lib/validation';
 
 export const runtime = 'nodejs';
@@ -17,7 +21,8 @@ const CONNECT_FRESH_SEC = 5 * 60;
 /**
  * The connections, newest first: names and times only, never the hash or
  * wrap, each with when its link expires. A link already past its idle days
- * is removed here rather than listed: it can never work again.
+ * is removed here rather than listed: it can never work again (removed only
+ * if a use or keep did not just save it).
  */
 export async function GET(req: NextRequest): Promise<NextResponse> {
   const auth = await requireDiaryAccess(req, { read: true });
@@ -33,7 +38,9 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       expiresAt: agentExpiresAt({ at, used, kept }),
     }));
     const expired = listed.filter((agent) => now > agent.expiresAt);
-    await Promise.all(expired.map((agent) => removeAgent(agent.id)));
+    await Promise.all(
+      expired.map((agent) => removeExpiredAgent(agent.id, agent.at, now))
+    );
     const agents = listed.filter((agent) => now <= agent.expiresAt);
     return diaryJson({ agents }, 200, auth.refresh);
   } catch (err) {

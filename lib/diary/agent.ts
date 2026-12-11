@@ -72,7 +72,9 @@ import {
 } from '@/lib/diary/schema';
 import {
   addEntry,
+  AGENT_IDLE_DAYS,
   agentActivity,
+  agentExpiresAt,
   deleteEntry,
   entriesBetween,
   entryInstant,
@@ -81,7 +83,7 @@ import {
   listTimeline,
   pendingPhoto,
   PHOTO_PENDING_MS,
-  removeAgent,
+  removeExpiredAgent,
   touchAgent,
   type ListedEntry,
 } from '@/lib/diary/store';
@@ -110,17 +112,6 @@ const DUMMY_HASH = 'A'.repeat(43);
 const DAY_MS = 86_400_000;
 /** How far back an agent reads: a leaked link exposes a month, not the diary. */
 export const AGENT_READ_DAYS = 30;
-/** Days without use or a keep after which a link stops working for good. */
-export const AGENT_IDLE_DAYS = 90;
-
-/** When a connection expires: AGENT_IDLE_DAYS after it was last used, kept or made. */
-export function agentExpiresAt(a: {
-  at: number;
-  used: number | null;
-  kept: number | null;
-}): number {
-  return Math.max(a.at, a.used ?? 0, a.kept ?? 0) + AGENT_IDLE_DAYS * DAY_MS;
-}
 
 /**
  * The connection a token names, with the data key unwrapped; 'expired' when
@@ -143,8 +134,12 @@ export async function authenticateAgent(
       Buffer.from(record?.hash ?? DUMMY_HASH)
     );
     if (!record || !same) return null;
-    if (Date.now() > agentExpiresAt({ at: record.at, ...(await agentActivity(id)) })) {
-      await removeAgent(id);
+    const now = Date.now();
+    if (
+      now > agentExpiresAt({ at: record.at, ...(await agentActivity(id)) }) &&
+      // Removed only if still idle: a use or keep just now saves it.
+      (await removeExpiredAgent(id, record.at, now))
+    ) {
       return 'expired';
     }
     let raw: Uint8Array<ArrayBuffer>;
@@ -1054,6 +1049,11 @@ export async function agentPhotoPost(
     if (!bytes) return diaryError(413, 'too large');
     const processed = await processPhoto(bytes);
     if (!processed.ok) {
+      if (processed.busy) {
+        const res = diaryError(503, 'busy, try again in a moment');
+        res.headers.set('Retry-After', '5');
+        return res;
+      }
       return diaryError(processed.reason === NOT_AN_IMAGE ? 415 : 422, processed.reason);
     }
     const saved = await savePhoto(

@@ -1,9 +1,12 @@
 // An in-memory stand-in for the R2 S3 client (@/lib/r2's `r2`), installed
-// with setR2 from tests/fakes/r2.ts: PutObject, GetObject and DeleteObject,
-// keyed by bucket and key. GetObject of a missing key throws NoSuchKey, as
-// the SDK does.
+// with setR2 from tests/fakes/r2.ts: PutObject, GetObject, DeleteObject and
+// DeleteObjects, keyed by bucket and key. GetObject of a missing key throws
+// NoSuchKey, as the SDK does. Deletes can be made to fail: all of them
+// (`deletesFail`, as in an outage) or some keys of a DeleteObjects batch
+// (`refusedDeletes`, reported in its Errors as R2 does).
 import {
   DeleteObjectCommand,
+  DeleteObjectsCommand,
   GetObjectCommand,
   PutObjectCommand,
 } from '@aws-sdk/client-s3';
@@ -21,11 +24,17 @@ export class FakeR2 {
   puts: FakePut[] = [];
   /** Every deleted `bucket/key`, in order. */
   deletes: string[] = [];
+  /** When set, every delete command throws. */
+  deletesFail = false;
+  /** `bucket/key`s a DeleteObjects batch reports as not deleted. */
+  refusedDeletes = new Set<string>();
 
   reset(): void {
     this.objects.clear();
     this.puts.length = 0;
     this.deletes.length = 0;
+    this.deletesFail = false;
+    this.refusedDeletes.clear();
   }
 
   /** The text of the object last put at `key`. */
@@ -61,13 +70,31 @@ export class FakeR2 {
         },
       };
     }
+    if (cmd instanceof DeleteObjectCommand || cmd instanceof DeleteObjectsCommand) {
+      if (this.deletesFail) throw new Error('fake r2: delete failed');
+    }
     if (cmd instanceof DeleteObjectCommand) {
-      const at = `${cmd.input.Bucket}/${cmd.input.Key}`;
-      this.deletes.push(at);
-      this.objects.delete(at);
+      this.delete(`${cmd.input.Bucket}/${cmd.input.Key}`);
       return {};
     }
+    if (cmd instanceof DeleteObjectsCommand) {
+      const errors = [];
+      for (const { Key } of cmd.input.Delete?.Objects ?? []) {
+        const at = `${cmd.input.Bucket}/${Key}`;
+        if (this.refusedDeletes.has(at)) {
+          errors.push({ Key, Code: 'InternalError', Message: 'refused' });
+        } else {
+          this.delete(at);
+        }
+      }
+      return { Errors: errors };
+    }
     throw new Error('fake r2: unsupported command');
+  }
+
+  private delete(at: string): void {
+    this.deletes.push(at);
+    this.objects.delete(at);
   }
 }
 
