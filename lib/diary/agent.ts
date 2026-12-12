@@ -23,6 +23,12 @@
  * photo store, sharing its caps, budget and hourly limit. Reads say how many
  * audio files an entry has; nothing here ever returns audio bytes.
  *
+ * Video: add_entry attaches DIARY_VIDEO_PER_ENTRY video, by link only (there
+ * is no video upload endpoint), under `video`. It is sniffed like audio, kept
+ * byte for byte and sealed under its own label (videoAad) as one part of the
+ * photo store, its record marked `k: 'v'`. Reads say an entry has a video;
+ * nothing here ever returns video bytes.
+ *
  * Protocol: the handshake revisions 2025-03-26, 2025-06-18 and 2025-11-25
  * (`initialize`, `ping`), and the stateless 2026-07-28 revision (version in
  * `MCP-Protocol-Version` and `_meta`, mirrored `Mcp-Method`/`Mcp-Name`
@@ -63,7 +69,7 @@ import {
   requireDiaryHost,
 } from '@/lib/diary/guard';
 import { NOT_AUDIO, sniffAudio } from '@/lib/diary/audio';
-import { fetchAudio, fetchPhoto } from '@/lib/diary/fetch-photo';
+import { fetchAudio, fetchPhoto, fetchVideo } from '@/lib/diary/fetch-photo';
 import {
   discardPending,
   NOT_AN_IMAGE,
@@ -76,12 +82,15 @@ import {
 import {
   DIARY_AUDIO_PER_ENTRY,
   DIARY_PHOTOS_PER_ENTRY,
+  DIARY_VIDEO_PER_ENTRY,
   diaryEntryPlainSchema,
   isAudioType,
   type DiaryAudioRef,
   type DiaryAudioType,
   type DiaryPhotoRef,
   type DiaryPhotoType,
+  type DiaryVideoRef,
+  type DiaryVideoType,
 } from '@/lib/diary/schema';
 import {
   addEntry,
@@ -190,13 +199,15 @@ const ADDS_PER_HOUR = 200;
 const DELETES_PER_DAY = 20;
 const addLimit = makeRatelimit('diary-agent-add', ADDS_PER_HOUR, '1 h');
 const deleteLimit = makeRatelimit('diary-agent-delete', DELETES_PER_DAY, '24 h');
-// Photos and audio files a connection stores, uploaded or downloaded, counted
-// together: each costs R2 space and server work.
+// Photos, audio files and videos a connection stores, uploaded or downloaded,
+// counted together: each costs R2 space and server work.
 const FILES_PER_HOUR = 60;
 const fileLimit = makeRatelimit('diary-agent-photo', FILES_PER_HOUR, '1 h');
 
-/** The two kinds of file an entry carries. */
-type FileKind = 'photo' | 'audio';
+/** The three kinds of file an entry carries. */
+type FileKind = 'photo' | 'audio' | 'video';
+/** The kinds an agent may upload; a video comes by link only. */
+type UploadKind = 'photo' | 'audio';
 
 // --- instructions ---------------------------------------------------------------
 
@@ -244,6 +255,13 @@ Audio (voice notes)
   It answers {"audio": "<id>"}; pass {"upload": "<id>"} in "audio" to add_entry within an hour.
 - Only the owner can listen: reads tell you how many audio files an entry has, never the audio.
 
+Video
+- add_entry takes ${DIARY_VIDEO_PER_ENTRY} video with an entry, in "video"; "text" may be left out when he sends only a video.
+- Send the original file as a link: {"url": "https://…"} for a video at a public https address, up to 25 MB; the diary downloads it. There is no video upload. Never a description of the video instead.
+- Accepted: MP4 with AAC sound or WebM with Opus sound. A video without sound is refused.
+- A video passed in "audio" is still kept whole and played as sound; pass it in "video" so he can watch it.
+- Only the owner can watch: reads tell you an entry has a video, never the video.
+
 The link stops working after ${AGENT_IDLE_DAYS} days without use. If it ever answers that it expired, tell him he has to connect you again.
 
 Without MCP: ${endpoint} with a JSON-RPC 2.0 body and Content-Type: application/json. "initialize" is optional; "tools/list" describes every tool. Example:
@@ -280,10 +298,12 @@ const DAY_ARG = 'A day, YYYY-MM-DD, inclusive, in the diary time zone.';
 
 const TOOL_SCHEMAS = {
   add_entry: inputSchema(diaryAddEntryArgsSchema, {
-    text: "The entry, in the owner's own words, first person. May be left out when photos or audio are given. Never a transcript of an audio file.",
+    text: "The entry, in the owner's own words, first person. May be left out when photos, audio or video are given. Never a transcript of an audio file.",
     at: 'When it happened, if he said so: YYYY-MM-DDTHH:MM in the diary time zone, or ISO 8601 with Z or an offset. Leave out for now.',
     photos: `Up to ${DIARY_PHOTOS_PER_ENTRY} photos, each {"url": "https://…"} (preferred; a public https link, up to 25 MB) or {"upload": "<id>"} (from the upload endpoint, up to 4 MB).`,
     audio: `Up to ${DIARY_AUDIO_PER_ENTRY} audio files (voice notes), each the original file: {"url": "https://…"} (preferred; a public https link, up to 25 MB) or {"upload": "<id>"} (from the audio upload endpoint, up to 4 MB). Never a transcript instead.`,
+    video:
+      'One video, the original file: {"url": "https://…"}, a public https link, up to 25 MB; MP4 with AAC sound or WebM with Opus sound. Never a description instead.',
   }),
   read_entries: inputSchema(diaryReadEntriesArgsSchema, {
     from: `${DAY_ARG} Default: 6 days before "to".`,
@@ -312,7 +332,7 @@ function toolList(tz: string) {
   > = {
     add_entry: {
       title: 'Add a diary entry',
-      description: `Save one diary entry in the owner's own words: first person, his wording, light cleanup only, nothing added or summarised. One call per separate thought. Set "at" when he says when it happened (YYYY-MM-DDTHH:MM in ${tz}, or with an offset); leave it out for now. At most 5 minutes in the future; any earlier date works, but this link cannot read back entries older than ${AGENT_READ_DAYS} days. Optional "photos" (at most ${DIARY_PHOTOS_PER_ENTRY}): a public https link (preferred, up to 25 MB) or an upload id (up to 4 MB); "text" may then be left out. Photos keep their location and details and only the owner sees them. Optional "audio" (at most ${DIARY_AUDIO_PER_ENTRY}): the original audio files, voice notes included, passed the same two ways; never a transcript in their place, and only the owner can listen. Returns the entry's id, day and time.`,
+      description: `Save one diary entry in the owner's own words: first person, his wording, light cleanup only, nothing added or summarised. One call per separate thought. Set "at" when he says when it happened (YYYY-MM-DDTHH:MM in ${tz}, or with an offset); leave it out for now. At most 5 minutes in the future; any earlier date works, but this link cannot read back entries older than ${AGENT_READ_DAYS} days. Optional "photos" (at most ${DIARY_PHOTOS_PER_ENTRY}): a public https link (preferred, up to 25 MB) or an upload id (up to 4 MB); "text" may then be left out. Photos keep their location and details and only the owner sees them. Optional "audio" (at most ${DIARY_AUDIO_PER_ENTRY}): the original audio files, voice notes included, passed the same two ways; never a transcript in their place, and only the owner can listen. Optional "video" (at most ${DIARY_VIDEO_PER_ENTRY}): the original video file as a public https link, up to 25 MB, MP4 with AAC sound or WebM with Opus sound; never a description in its place, and only the owner can watch. Returns the entry's id, day and time.`,
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -370,6 +390,8 @@ type OpenedEntry =
       photos: number;
       /** How many audio files the entry has; never the audio. */
       audio: number;
+      /** How many videos the entry has; never the video. */
+      video: number;
     }
   | { id: string; day: string; time: string; unreadable: true };
 
@@ -381,7 +403,7 @@ async function openEntry(ctx: AgentContext, entry: ListedEntry): Promise<OpenedE
       JSON.parse(await open(ctx.key, entry, entryAad(entry.id)))
     );
     if (plain.success) {
-      const { text, via, photos, audio } = plain.data;
+      const { text, via, photos, audio, video } = plain.data;
       return {
         id: entry.id,
         day,
@@ -391,6 +413,7 @@ async function openEntry(ctx: AgentContext, entry: ListedEntry): Promise<OpenedE
         text,
         photos: photos?.length ?? 0,
         audio: audio?.length ?? 0,
+        video: video?.length ?? 0,
       };
     }
   } catch {
@@ -429,7 +452,7 @@ function renderEntries(entries: OpenedEntry[]): string {
     if ('unreadable' in e) {
       lines.push(`- ${e.time} · id ${e.id} · could not be decrypted`);
     } else {
-      const files = fileCounts(e.photos, e.audio).join(', ');
+      const files = fileCounts(e.photos, e.audio, e.video).join(', ');
       lines.push(`- ${e.time} · id ${e.id} · via ${e.via}${files && ` (${files})`}`);
       if (e.text) lines.push(...e.text.split('\n').map((line) => `  ${line}`));
     }
@@ -443,24 +466,28 @@ function shiftDay(day: string, days: number): string {
   return date.toISOString().slice(0, 10);
 }
 
-/** "1 photo", "2 audio files": each count that is not zero, in that order. */
-function fileCounts(photos: number, audio: number): string[] {
+/** "1 photo", "2 audio files", "1 video": each count that is not zero, in that order. */
+function fileCounts(photos: number, audio: number, video: number): string[] {
   const counts: string[] = [];
   if (photos) counts.push(`${photos} photo${photos === 1 ? '' : 's'}`);
   if (audio) counts.push(`${audio} audio file${audio === 1 ? '' : 's'}`);
+  if (video) counts.push(`${video} video${video === 1 ? '' : 's'}`);
   return counts;
 }
 
-/** Why savePhoto refused a linked photo or audio file, as add_entry tells the agent. */
+/** How refusals name each kind of file, as many. */
+const KIND_PLURAL = { photo: 'photos', audio: 'audio', video: 'video' } as const;
+
+/** Why savePhoto refused a linked file, as add_entry tells the agent. */
 function saveRefused(
   kind: FileKind,
   why: 'full' | 'budget' | 'uninitialized' | 'storage'
 ): string {
   switch (why) {
     case 'full':
-      return `The diary has no room for more ${kind === 'photo' ? 'photos' : 'audio'}.`;
+      return `The diary has no room for more ${KIND_PLURAL[kind]}.`;
     case 'budget':
-      return 'This connection has stored 1 GiB of photos and audio in the last 24 hours. Try again tomorrow.';
+      return 'This connection has stored 1 GiB of photos, audio and video in the last 24 hours. Try again tomorrow.';
     case 'uninitialized':
       return 'The diary is not set up.';
     case 'storage':
@@ -471,26 +498,39 @@ function saveRefused(
 type FileArgs = NonNullable<z.output<typeof diaryAddEntryArgsSchema>['photos']>;
 type StoredFile = {
   bytes: Uint8Array<ArrayBuffer>;
-  t: DiaryPhotoType | DiaryAudioType;
+  t: DiaryPhotoType | DiaryAudioType | DiaryVideoType;
   w: number;
   h: number;
+  /** Marks a video, sealed under videoAad. */
+  k?: 'v';
 };
 
-/** How an entry lists a stored file: an audio file by id and type, a photo with its size too. */
+/**
+ * How an entry lists a stored file: an audio file by id and type, a photo
+ * with its size too, a linked video as its one part.
+ */
 function refOf(
   id: string,
   file: Omit<StoredFile, 'bytes'>
-): DiaryPhotoRef | DiaryAudioRef {
+): DiaryPhotoRef | DiaryAudioRef | DiaryVideoRef {
+  if (file.k === 'v' && (file.t === 'video/mp4' || file.t === 'video/webm')) {
+    // Its length and picture size are not known here.
+    return { t: file.t, parts: [id], ms: 0, w: 0, h: 0 };
+  }
   return isAudioType(file.t)
     ? { id, t: file.t }
     : { id, t: file.t, w: file.w, h: file.h };
 }
 
-/** The file at a link, ready to store (a photo processed, audio as is), or why not. */
+/** The file at a link, ready to store (a photo processed, audio and video as is), or why not. */
 async function download(kind: FileKind, url: string): Promise<StoredFile | string> {
   if (kind === 'audio') {
     const got = await fetchAudio(url);
     return got.ok ? { bytes: got.bytes, t: got.t, w: 0, h: 0 } : got.reason;
+  }
+  if (kind === 'video') {
+    const got = await fetchVideo(url);
+    return got.ok ? { bytes: got.bytes, t: got.t, w: 0, h: 0, k: 'v' } : got.reason;
   }
   const got = await fetchPhoto(url);
   if (!got.ok) return got.reason;
@@ -499,7 +539,7 @@ async function download(kind: FileKind, url: string): Promise<StoredFile | strin
 }
 
 /**
- * The photos or audio files of an add_entry call, stored and ready to
+ * The photos, audio files or video of an add_entry call, stored and ready to
  * attach, or why not. Uploads must be pending and of this kind. The id of
  * every file stored here from a link is pushed to `linked`, so the caller
  * can discard them when the entry is not saved.
@@ -521,17 +561,26 @@ async function entryFiles(
 async function entryFiles(
   ctx: AgentContext,
   storage: PhotoStorage,
+  kind: 'video',
+  asked: FileArgs,
+  linked: string[]
+): Promise<DiaryVideoRef[] | string>;
+async function entryFiles(
+  ctx: AgentContext,
+  storage: PhotoStorage,
   kind: FileKind,
   asked: FileArgs,
   linked: string[]
-): Promise<(DiaryPhotoRef | DiaryAudioRef)[] | string> {
-  const label = kind === 'photo' ? 'Photo' : 'Audio';
-  const refs: (DiaryPhotoRef | DiaryAudioRef)[] = [];
-  // Uploads first: they cost one lookup each, a link costs a download.
+): Promise<(DiaryPhotoRef | DiaryAudioRef | DiaryVideoRef)[] | string> {
+  const label = { photo: 'Photo', audio: 'Audio', video: 'Video' }[kind];
+  const refs: (DiaryPhotoRef | DiaryAudioRef | DiaryVideoRef)[] = [];
+  // Uploads first: they cost one lookup each, a link costs a download. The
+  // schema lets no upload into "video".
   for (const [i, file] of asked.entries()) {
     if (!('upload' in file)) continue;
     const record = await pendingPhoto(file.upload);
-    if (!record) {
+    // A video part (the owner's recording) is never an agent's upload.
+    if (!record || record.k === 'v') {
       return `${label} ${i + 1}: no upload ${file.upload} is waiting (unknown, already used, or older than an hour). Upload it again.`;
     }
     if (isAudioType(record.t) !== (kind === 'audio')) {
@@ -546,7 +595,7 @@ async function entryFiles(
   );
   for (let n = 0; n < links.length; n++) {
     if (fileLimit && !(await limitStrict(fileLimit, ctx.id))) {
-      return `Too many files: at most ${FILES_PER_HOUR} photos and audio files an hour. Try again later.`;
+      return `Too many files: at most ${FILES_PER_HOUR} photos, audio files and videos an hour. Try again later.`;
     }
   }
   // Settled, not raced: every file a link stored is in `linked` before this
@@ -558,7 +607,7 @@ async function entryFiles(
       const saved = await savePhoto(storage, ctx.key, file, ctx.id);
       if (!saved.ok) return saveRefused(kind, saved.why);
       linked.push(saved.ref.id);
-      refs[i] = refOf(saved.ref.id, saved.ref);
+      refs[i] = refOf(saved.ref.id, { ...saved.ref, k: file.k });
       return null;
     })
   );
@@ -596,12 +645,11 @@ async function addEntryTool(
   }
 
   let storage: PhotoStorage | null = null;
-  if (args.photos || args.audio) {
+  if (args.photos || args.audio || args.video) {
     storage = photoStorage();
     if (!storage) {
-      return toolError(
-        `This diary cannot store ${args.photos ? 'photos' : 'audio'} right now; nothing was saved.`
-      );
+      const kind = args.photos ? 'photos' : args.audio ? 'audio' : 'video';
+      return toolError(`This diary cannot store ${kind} right now; nothing was saved.`);
     }
   }
   // Files this call stores from links: discarded unless the entry is saved,
@@ -628,6 +676,7 @@ async function saveEntry(
 ): Promise<ToolResult> {
   let photos: DiaryPhotoRef[] = [];
   let audio: DiaryAudioRef[] = [];
+  let video: DiaryVideoRef[] = [];
   if (storage && args.photos) {
     const got = await entryFiles(ctx, storage, 'photo', args.photos, linked);
     if (typeof got === 'string') return toolError(`${got} Nothing was saved.`);
@@ -638,6 +687,11 @@ async function saveEntry(
     if (typeof got === 'string') return toolError(`${got} Nothing was saved.`);
     audio = got;
   }
+  if (storage && args.video) {
+    const got = await entryFiles(ctx, storage, 'video', args.video, linked);
+    if (typeof got === 'string') return toolError(`${got} Nothing was saved.`);
+    video = got;
+  }
 
   const id = newEntryId();
   const plain = {
@@ -647,12 +701,13 @@ async function saveEntry(
     via: ctx.label,
     ...(photos.length > 0 && { photos }),
     ...(audio.length > 0 && { audio }),
+    ...(video.length > 0 && { video }),
   };
   const result = await addEntry(
     id,
     ms,
     await seal(ctx.key, JSON.stringify(plain), entryAad(id)),
-    [...photos, ...audio].map((file) => file.id)
+    [...[...photos, ...audio].map((file) => file.id), ...video.flatMap((v) => v.parts)]
   );
   if (result === 'too-long') {
     return toolError(
@@ -680,7 +735,7 @@ async function saveEntry(
     ms < readFloor()
       ? ` It is older than ${AGENT_READ_DAYS} days, so this link cannot read it back.`
       : '';
-  const files = fileCounts(photos.length, audio.length).join(' and ');
+  const files = fileCounts(photos.length, audio.length, video.length).join(' and ');
   return {
     content: [
       {
@@ -695,6 +750,7 @@ async function saveEntry(
       at: plain.at,
       photos: photos.length,
       audio: audio.length,
+      video: video.length,
     },
   };
 }
@@ -1035,13 +1091,13 @@ const TEXT_HEADERS = {
 const EXPIRED = `This diary link expired after ${AGENT_IDLE_DAYS} days unused. Ask the owner to connect you again from the diary; this link will not work again.`;
 
 /** The body a request carries: a JSON-RPC message, a photo's or audio file's bytes, or none (GET). */
-type BodyKind = 'json' | FileKind | null;
+type BodyKind = 'json' | UploadKind | null;
 
 /**
  * An upload's content type: any image for a photo; any audio or video type
  * or Ogg for audio; raw bytes for either. The bytes themselves decide.
  */
-function isUploadType(req: NextRequest, kind: FileKind): boolean {
+function isUploadType(req: NextRequest, kind: UploadKind): boolean {
   const essence = (req.headers.get('content-type') ?? '')
     .split(';')[0]
     .trim()
@@ -1235,7 +1291,7 @@ function audioUpload(bytes: Uint8Array<ArrayBuffer>): StoredFile | NextResponse 
 export async function agentUpload(
   req: NextRequest,
   token: string | null,
-  kind: FileKind
+  kind: UploadKind
 ): Promise<NextResponse> {
   const admitted = await admit(req, token, kind);
   if ('response' in admitted) return admitted.response;

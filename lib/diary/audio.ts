@@ -16,12 +16,19 @@
  * input is answered with null, never an exception. A file whose first bytes
  * name a container (Ogg, RIFF, FLAC, ISO BMFF, EBML) is judged by that
  * container's rule alone; only other files are searched for MP3 frames.
+ *
+ * A video an agent links (add_entry `video`) is judged by the same rules:
+ * sniffVideo takes MP4 with AAC and WebM with Opus that have a picture.
  */
-import type { DiaryAudioType } from '@/lib/diary/schema';
+import type { DiaryAudioType, DiaryVideoType } from '@/lib/diary/schema';
 
 /** Why a file was refused; an agent can relay it as is. */
 export const NOT_AUDIO =
   'not an audio file the diary can play (send Ogg Opus, MP3, M4A or MP4 with AAC, WAV, WebM with Opus, or FLAC)';
+
+/** Why a linked video was refused; an agent can relay it as is. */
+export const NOT_VIDEO =
+  'not a video the diary can play (send MP4 with AAC sound, or WebM with Opus sound)';
 
 /** The most container elements (boxes, chunks, EBML elements) one sniff visits. */
 const ELEMENTS_MAX = 10_000;
@@ -53,6 +60,15 @@ export function sniffAudio(bytes: Uint8Array): DiaryAudioType | null {
     return webm(bytes);
   }
   return mp3(bytes);
+}
+
+/**
+ * The video type `bytes` are: an MP4 or WebM with a video track and sound
+ * sniffAudio takes; null for anything else, a silent video included.
+ */
+export function sniffVideo(bytes: Uint8Array): DiaryVideoType | null {
+  const t = sniffAudio(bytes);
+  return t === 'video/mp4' || t === 'video/webm' ? t : null;
 }
 
 // --- Ogg --------------------------------------------------------------------------
