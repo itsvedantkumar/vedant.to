@@ -7,9 +7,9 @@
 //                   counterAdvances()
 //   ks:wa:creds     the credential removal
 //   diary:*         INIT_LUA, LINK_LUA, ADD_ENTRY_LUA (with its photos),
-//                   DELETE_ENTRY_LUA, ADD_PHOTO_LUA, PURGE_PHOTOS_LUA,
-//                   ADD_AGENT_LUA, KEEP_AGENT_LUA and REMOVE_AGENT_LUA, matched
-//                   by their text in lib/diary/store
+//                   DELETE_ENTRY_LUA, ADD_PHOTO_LUA, DROP_PHOTO_LUA,
+//                   PURGE_PHOTOS_LUA, ADD_AGENT_LUA, KEEP_AGENT_LUA and
+//                   REMOVE_AGENT_LUA, matched by their text in lib/diary/store
 //
 // tests/integration/*.test.ts lock each emulated contract against the real
 // script on redis-server.
@@ -409,6 +409,22 @@ export class FakeRedis {
         this.strings.set(bytesKey, String(bytes + Number(size)));
         budget.set(`${id}:${size}`, Number(at));
         this.zsets.set(budgetKey, budget);
+        return 1;
+      }
+      case diary.DROP_PHOTO_LUA: {
+        const [photosKey, pendingKey, bytesKey, budgetKey] = keys;
+        const [id] = args;
+        const raw = this.hashes.get(photosKey)?.get(id);
+        if (raw === undefined || !raw.startsWith('{"v":1,"e":null')) return 0;
+        if (!this.zsets.get(pendingKey)?.has(id)) return 0;
+        this.hdelRaw(photosKey, id);
+        this.zrem(pendingKey, id);
+        const size = /"b":(\d+)/.exec(raw)?.[1];
+        if (size !== undefined) {
+          const bytes = Number(this.strings.get(bytesKey) ?? 0);
+          this.strings.set(bytesKey, String(bytes - Number(size)));
+          this.zrem(budgetKey, `${id}:${size}`);
+        }
         return 1;
       }
       case diary.PURGE_PHOTOS_LUA: {

@@ -15,9 +15,11 @@
  *                             restarts its idle expiry (lib/diary/agent.ts)
  *   diary:manage      string  SHA-256 of the manage proof (lib/diary/crypto.mjs),
  *                             which the page sends to change or delete anything
- *   diary:photos       hash  photo id → { v: 1, e: entry id | null, b: stored
- *                             bytes, t: type, w, h, at: upload ms }; the bytes
- *                             are the R2 object diary/photos/<id> (lib/diary/photos.ts)
+ *   diary:photos       hash  id of a photo or audio file → { v: 1, e: entry id
+ *                             | null, b: stored bytes, t: type, w, h (0 for
+ *                             audio), at: upload ms }; the bytes are the R2
+ *                             object diary/photos/<id> (lib/diary/photos.ts).
+ *                             The photo-* keys below hold audio files too.
  *   diary:photo-pending zset photo ids uploaded and not yet attached, by upload ms
  *   diary:photo-trash  zset  photo ids whose entry was deleted, by deletion ms
  *   diary:photo-bytes  string bytes of photos pending or attached, for the cap
@@ -298,6 +300,29 @@ return 1
 `;
 
 /**
+ * Undoes ADD_PHOTO_LUA for a photo or audio file whose bytes never reached
+ * R2, or that an entry was refused with: only while its record is still
+ * pending (starts `{"v":1,"e":null`) and its id is in the pending set, it
+ * forgets the record and the pending member, takes its bytes off the cap's
+ * count and its "<id>:<bytes>" member out of the connection's budget
+ * (KEYS[4]). 1 dropped, 0 not pending (unknown, claimed, trashed or purged).
+ */
+export const DROP_PHOTO_LUA = `
+local pending = '{"v":1,"e":null'
+local record = redis.call('HGET', KEYS[1], ARGV[1])
+if not record or string.sub(record, 1, #pending) ~= pending then return 0 end
+if not redis.call('ZSCORE', KEYS[2], ARGV[1]) then return 0 end
+local bytes = string.match(record, '"b":(%d+)')
+redis.call('HDEL', KEYS[1], ARGV[1])
+redis.call('ZREM', KEYS[2], ARGV[1])
+if bytes then
+  redis.call('DECRBY', KEYS[3], bytes)
+  redis.call('ZREM', KEYS[4], ARGV[1] .. ':' .. bytes)
+end
+return 1
+`;
+
+/**
  * Forgets the photos ARGV[3..] that are still stale: pending since before
  * ARGV[1] (their bytes leave the cap's count), or trashed before ARGV[2]
  * (theirs leave the trash's). A photo an entry claimed meanwhile is left
@@ -494,9 +519,9 @@ export async function deleteEntry(id: string): Promise<boolean> {
 }
 
 /**
- * Records a photo connection `agent` uploaded as pending; its bytes go to R2
- * right after. The record is serialised here, `v` and `e` first, as
- * ADD_ENTRY_LUA expects.
+ * Records a photo or audio file connection `agent` uploaded as pending; its
+ * bytes go to R2 right after. The record is serialised here, `v` and `e`
+ * first, as ADD_ENTRY_LUA and DROP_PHOTO_LUA expect.
  */
 export async function addPendingPhoto(
   id: string,
@@ -522,6 +547,20 @@ export async function addPendingPhoto(
   if (result === -2) return 'full';
   if (result === -3) return 'budget';
   return 'uninitialized';
+}
+
+/**
+ * Forgets a pending photo or audio file of connection `agent` as if it was
+ * never uploaded (DROP_PHOTO_LUA): true when it was dropped, false when it
+ * was not pending. Its R2 object is the caller's to delete.
+ */
+export async function dropPendingPhoto(id: string, agent: string): Promise<boolean> {
+  const result = await db().eval(
+    DROP_PHOTO_LUA,
+    [PHOTOS, PHOTO_PENDING, PHOTO_BYTES, photoBudget(agent)],
+    [id]
+  );
+  return result === 1;
 }
 
 /** A photo's record, or null when there is none or it is malformed. */

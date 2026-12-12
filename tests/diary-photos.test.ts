@@ -1,7 +1,8 @@
 // Diary photos on the server: what processing keeps and shrinks
-// (lib/diary/photos.ts), and what the link download refuses
-// (lib/diary/fetch-photo.ts). The download's transport is mocked: DNS answers
-// and HTTP responses come from the test, never the network.
+// (lib/diary/photos.ts), and what the link download of a photo or audio file
+// refuses (lib/diary/fetch-photo.ts). The download's transport is mocked: DNS
+// answers and HTTP responses come from the test, never the network. Audio
+// bytes are synthetic (tests/helpers/audio-fixtures.ts).
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createSocket, type Socket } from 'node:dgram';
@@ -20,7 +21,9 @@ import {
   sniffPhoto,
   type ProcessedPhoto,
 } from '@/lib/diary/photos';
+import { NOT_AUDIO } from '@/lib/diary/audio';
 import {
+  fetchAudio,
   fetchPhoto,
   isPublicAddress,
   photoTransport,
@@ -28,7 +31,8 @@ import {
   type Address,
   type PhotoResponse,
 } from '@/lib/diary/fetch-photo';
-import { DIARY_PHOTO_URL_MAX } from '@/lib/validation';
+import { DIARY_AUDIO_URL_MAX, DIARY_PHOTO_URL_MAX } from '@/lib/validation';
+import { oggOpus } from '@/tests/helpers/audio-fixtures';
 
 afterEach(() => mock.restoreAll());
 
@@ -599,6 +603,180 @@ test('a DNS lookup that never answers counts against the time limit', async () =
   assert.equal(got.ok, false);
   assert.match(!got.ok ? got.reason : '', /took longer than/);
   assert.equal(get.mock.callCount(), 0);
+});
+
+// --- the link download of an audio file ---------------------------------------
+
+test('each download asks for what it wants: images, or audio', async () => {
+  const accepted: string[] = [];
+  mock.method(photoTransport, 'resolve', async () => [PUBLIC]);
+  mock.method(
+    photoTransport,
+    'get',
+    async (_url: URL, _address: Address, _signal: AbortSignal, accept: string) => {
+      accepted.push(accept);
+      return {
+        status: 404,
+        location: null,
+        length: null,
+        body: (async function* () {})(),
+        cancel: () => {},
+      } satisfies PhotoResponse;
+    }
+  );
+  await fetchPhoto('https://photos.example/a.jpg');
+  await fetchAudio('https://files.example/voice.ogg');
+  assert.deepEqual(accepted, [
+    'image/*',
+    'audio/*, video/mp4, video/webm, application/ogg, application/octet-stream;q=0.9, */*;q=0.5',
+  ]);
+});
+
+test('a public https audio file is downloaded byte for byte from the address that was checked', async () => {
+  const voice = oggOpus();
+  const asked = serve(
+    { 'files.example': [PUBLIC] },
+    {
+      'https://files.example/voice.ogg': {
+        chunks: [voice.subarray(0, 50), voice.subarray(50)],
+      },
+      'https://files.example/voice.opus': { chunks: [voice] },
+    }
+  );
+  for (const url of [
+    'https://files.example/voice.ogg',
+    'https://files.example/voice.opus',
+  ]) {
+    const got = await fetchAudio(url);
+    assert.ok(got.ok, url);
+    assert.deepEqual(got.bytes, voice);
+    assert.equal(got.t, 'audio/ogg');
+  }
+  assert.deepEqual(asked, [
+    { url: 'https://files.example/voice.ogg', address: PUBLIC },
+    { url: 'https://files.example/voice.opus', address: PUBLIC },
+  ]);
+});
+
+test('an audio link to a private, loopback or link-local address is refused', async () => {
+  const asked = serve(
+    {
+      'inside.example': [{ address: '10.0.0.5', family: 4 }],
+      'loop.example': [{ address: '127.0.0.1', family: 4 }],
+      'link.example': [{ address: 'fe80::1', family: 6 }],
+    },
+    {}
+  );
+  for (const url of [
+    'https://inside.example/voice.ogg',
+    'https://loop.example/voice.ogg',
+    'https://link.example/voice.ogg',
+    'https://169.254.169.254/voice.ogg',
+    'https://[::1]/voice.ogg',
+    'http://files.example/voice.ogg',
+  ]) {
+    const got = await fetchAudio(url);
+    assert.equal(got.ok, false, url);
+  }
+  assert.equal(asked.length, 0);
+});
+
+test('an audio link that redirects to a private address is refused', async () => {
+  const asked = serve(
+    {
+      'files.example': [PUBLIC],
+      'evil.example': [{ address: '192.168.0.10', family: 4 }],
+    },
+    {
+      'https://files.example/voice.ogg': {
+        status: 302,
+        location: 'https://evil.example/voice.ogg',
+      },
+    }
+  );
+  const got = await fetchAudio('https://files.example/voice.ogg');
+  assert.deepEqual(got, {
+    ok: false,
+    reason: 'the link does not point to a public address',
+  });
+  assert.deepEqual(
+    asked.map((a) => a.url),
+    ['https://files.example/voice.ogg']
+  );
+});
+
+test('an audio file of more than 25 MB is refused, by its declared length or while streaming', async () => {
+  let pulled = 0;
+  const MB = new Uint8Array(1024 * 1024);
+  const head = oggOpus();
+  mock.method(photoTransport, 'resolve', async () => [PUBLIC]);
+  mock.method(photoTransport, 'get', async (url: URL) => ({
+    status: 200,
+    location: null,
+    length: url.pathname === '/declared' ? DIARY_AUDIO_URL_MAX + 1 : null,
+    body: (async function* () {
+      for (let i = 0; i < 40; i++) {
+        pulled++;
+        yield i === 0 ? head : MB;
+      }
+    })(),
+    cancel: () => {},
+  }));
+  const tooLarge = { ok: false, reason: 'the audio file is larger than 25 MB' };
+  assert.deepEqual(await fetchAudio('https://files.example/declared'), tooLarge);
+  assert.equal(pulled, 0);
+  assert.deepEqual(await fetchAudio('https://files.example/streamed'), tooLarge);
+  assert.ok(pulled <= 27, `read ${pulled} chunks`);
+});
+
+test('a link that is not audio is refused with the formats the diary plays', async () => {
+  serve(
+    { 'files.example': [PUBLIC] },
+    {
+      'https://files.example/page.ogg': {
+        chunks: [Buffer.from('<!doctype html><title>x</title>')],
+      },
+      'https://files.example/photo.ogg': { chunks: [await jpeg(10, 10)] },
+    }
+  );
+  for (const url of [
+    'https://files.example/page.ogg',
+    'https://files.example/photo.ogg',
+  ]) {
+    assert.deepEqual(await fetchAudio(url), {
+      ok: false,
+      reason: `the link is ${NOT_AUDIO}`,
+    });
+  }
+});
+
+test('an audio download is given up after the time limit, 15 s', async () => {
+  assert.equal(photoTransport.timeoutMs, 15_000);
+  mock.property(photoTransport, 'timeoutMs', 20);
+  mock.method(photoTransport, 'resolve', async () => [PUBLIC]);
+  mock.method(
+    photoTransport,
+    'get',
+    async (_url: URL, _address: Address, signal: AbortSignal) => ({
+      status: 200,
+      location: null,
+      length: null,
+      body: (async function* () {
+        yield oggOpus().subarray(0, 40);
+        // A server that stops sending: only the time limit ends the read.
+        const stalled = Promise.withResolvers<never>();
+        signal.addEventListener('abort', () => stalled.reject(signal.reason), {
+          once: true,
+        });
+        await stalled.promise;
+      })(),
+      cancel: () => {},
+    })
+  );
+  assert.deepEqual(await fetchAudio('https://files.example/slow.ogg'), {
+    ok: false,
+    reason: 'the download took longer than 0.02 seconds',
+  });
 });
 
 // --- the real resolver, against a DNS server on this machine ----------------------

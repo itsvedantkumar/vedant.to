@@ -1,9 +1,11 @@
 // An in-memory stand-in for the R2 S3 client (@/lib/r2's `r2`), installed
 // with setR2 from tests/fakes/r2.ts: PutObject, GetObject, DeleteObject and
 // DeleteObjects, keyed by bucket and key. GetObject of a missing key throws
-// NoSuchKey, as the SDK does. Deletes can be made to fail: all of them
-// (`deletesFail`, as in an outage) or some keys of a DeleteObjects batch
-// (`refusedDeletes`, reported in its Errors as R2 does).
+// NoSuchKey, as the SDK does. Writes can be made to fail (`putsFail`: every
+// PutObject throws a ServiceUnavailable error and stores nothing). Deletes can
+// be made to fail: all of them (`deletesFail`, as in an outage) or some keys
+// of a DeleteObjects batch (`refusedDeletes`, reported in its Errors as R2
+// does).
 import {
   DeleteObjectCommand,
   DeleteObjectsCommand,
@@ -24,6 +26,8 @@ export class FakeR2 {
   puts: FakePut[] = [];
   /** Every deleted `bucket/key`, in order. */
   deletes: string[] = [];
+  /** When set, every PutObject throws and stores nothing. */
+  putsFail = false;
   /** When set, every delete command throws. */
   deletesFail = false;
   /** `bucket/key`s a DeleteObjects batch reports as not deleted. */
@@ -33,6 +37,7 @@ export class FakeR2 {
     this.objects.clear();
     this.puts.length = 0;
     this.deletes.length = 0;
+    this.putsFail = false;
     this.deletesFail = false;
     this.refusedDeletes.clear();
   }
@@ -46,6 +51,11 @@ export class FakeR2 {
 
   async send(cmd: unknown): Promise<unknown> {
     if (cmd instanceof PutObjectCommand) {
+      if (this.putsFail) {
+        const err = new Error('fake r2: put failed');
+        err.name = 'ServiceUnavailable';
+        throw err;
+      }
       const input = cmd.input as FakePut;
       this.puts.push(input);
       const body =

@@ -690,6 +690,36 @@ describe(
       assert.equal(await bytesAt('diary:photo-trash-bytes'), 10);
     });
 
+    test('a dropped upload is undone in full; a claimed or trashed file is left alone', async () => {
+      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
+      const budget = `diary:photo-budget:${AGENT}`;
+      const state = async () => ({
+        photos: await local.raw.send(['HGETALL', 'diary:photos']),
+        pending: await local.raw.send(['ZRANGE', 'diary:photo-pending', '0', '-1']),
+        bytes: await bytesAt('diary:photo-bytes'),
+        budget: await local.raw.send(['ZRANGE', budget, '0', '-1']),
+      });
+      await store.addPendingPhoto(id('k'), photo(4), AGENT); // claimed by an entry
+      await store.addPendingPhoto(id('t'), photo(8), AGENT); // trashed with its entry
+      await store.addEntry(id('a'), 1_000, sealed('a'), [id('k')]);
+      await store.addEntry(id('b'), 2_000, sealed('b'), [id('t')]);
+      await store.deleteEntry(id('b'));
+      const before = await state();
+      const voice = { b: 300, t: 'audio/ogg' as const, w: 0, h: 0, at: Date.now() };
+      assert.equal(await store.addPendingPhoto(id('v'), voice, AGENT), 'added');
+      assert.notDeepEqual(await state(), before);
+
+      assert.equal(await store.dropPendingPhoto(id('v'), AGENT), true);
+      assert.deepEqual(await state(), before);
+      assert.equal(await store.dropPendingPhoto(id('v'), AGENT), false);
+      assert.equal(await store.dropPendingPhoto(id('k'), AGENT), false);
+      assert.equal(await store.dropPendingPhoto(id('t'), AGENT), false);
+      assert.equal(await store.dropPendingPhoto(id('u'), AGENT), false);
+      assert.deepEqual(await state(), before);
+      assert.equal((await record(id('k'))).e, id('a'));
+      assert.equal(await bytesAt('diary:photo-trash-bytes'), 8);
+    });
+
     test('the purge forgets stale photos only, even one claimed after it listed them', async () => {
       await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
       const now = Date.now();

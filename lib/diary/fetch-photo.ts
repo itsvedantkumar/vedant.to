@@ -1,7 +1,7 @@
 /**
- * Downloads a photo an agent names by link (add_entry `photos: [{url}]`),
- * without letting the link reach anything but the public internet. Node
- * runtime only.
+ * Downloads a photo or audio file an agent names by link (add_entry
+ * `photos: [{url}]`, `audio: [{url}]`), without letting the link reach
+ * anything but the public internet. Node runtime only.
  *
  * - https only, on the default or an explicit port; no cookies, no auth.
  * - The host is resolved first, straight from DNS (A and AAAA, through a
@@ -15,9 +15,10 @@
  *   certificate for the host.
  * - At most PHOTO_REDIRECTS_MAX redirects, each checked the same way.
  * - photoTransport.timeoutMs (15 s) for everything, DNS lookups included;
- *   DIARY_PHOTO_URL_MAX bytes at most, by the declared length and while
- *   streaming.
- * - The body must sniff as an allowed image (lib/diary/photos.ts).
+ *   DIARY_PHOTO_URL_MAX (DIARY_AUDIO_URL_MAX) bytes at most, by the declared
+ *   length and while streaming.
+ * - The body must sniff as an allowed image (lib/diary/photos.ts) or audio
+ *   file (lib/diary/audio.ts).
  *
  * The transport (`photoTransport`) is an object so tests can stand in for
  * DNS and HTTP without the network, and shorten the time limit.
@@ -26,8 +27,10 @@
 import { Resolver } from 'node:dns/promises';
 import { request } from 'node:https';
 import { BlockList, isIP, type LookupFunction } from 'node:net';
+import { NOT_AUDIO, sniffAudio } from '@/lib/diary/audio';
 import { readCapped, sniffPhoto } from '@/lib/diary/photos';
-import { DIARY_PHOTO_URL_MAX } from '@/lib/validation';
+import type { DiaryAudioType, DiaryPhotoType } from '@/lib/diary/schema';
+import { DIARY_AUDIO_URL_MAX, DIARY_PHOTO_URL_MAX } from '@/lib/validation';
 
 export const PHOTO_REDIRECTS_MAX = 3;
 /** Per DNS query: how long one try waits, and how many tries. */
@@ -145,8 +148,13 @@ export const photoTransport = {
     }
   },
 
-  /** A GET of `url` over a fresh TLS connection to `address`. */
-  get(url: URL, address: Address, signal: AbortSignal): Promise<PhotoResponse> {
+  /** A GET of `url` over a fresh TLS connection to `address`, asking for `accept`. */
+  get(
+    url: URL,
+    address: Address,
+    signal: AbortSignal,
+    accept: string
+  ): Promise<PhotoResponse> {
     const { promise, resolve, reject } = Promise.withResolvers<PhotoResponse>();
     const req = request(
       url,
@@ -154,7 +162,7 @@ export const photoTransport = {
         method: 'GET',
         agent: false,
         lookup: pinnedLookup(address),
-        headers: { accept: 'image/*', 'user-agent': 'diary-photo-fetch' },
+        headers: { accept, 'user-agent': 'diary-photo-fetch' },
         signal,
       },
       (res) => {
@@ -174,10 +182,20 @@ export const photoTransport = {
   },
 };
 
-export type PhotoFetch =
-  { ok: true; bytes: Uint8Array<ArrayBuffer> } | { ok: false; reason: string };
+/** A downloaded file and the type it sniffed as, or why there is none. */
+export type LinkFetch<T> =
+  { ok: true; bytes: Uint8Array<ArrayBuffer>; t: T } | { ok: false; reason: string };
 
-const refuse = (reason: string): PhotoFetch => ({ ok: false, reason });
+/** What one kind of download asks for, how much it takes, and how it refuses. */
+type Wanted<T> = {
+  accept: string;
+  max: number;
+  tooLarge: string;
+  notWanted: string;
+  sniff: (bytes: Uint8Array) => T | null;
+};
+
+const refuse = (reason: string): { ok: false; reason: string } => ({ ok: false, reason });
 
 /**
  * The vetted address for an https URL, or why there is none. The lookup is
@@ -215,7 +233,34 @@ async function vet(
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 
 /** Downloads the image at `link`; a refusal says why, in words an agent can relay. */
-export async function fetchPhoto(link: string): Promise<PhotoFetch> {
+export const fetchPhoto = (link: string): Promise<LinkFetch<DiaryPhotoType>> =>
+  fetchLink(link, {
+    accept: 'image/*',
+    max: DIARY_PHOTO_URL_MAX,
+    tooLarge: 'the photo is larger than 25 MB',
+    notWanted: 'the link is not a JPEG, PNG, WebP, GIF or HEIC image',
+    sniff: sniffPhoto,
+  });
+
+/**
+ * Downloads the audio file at `link`, byte for byte; a refusal says why, in
+ * words an agent can relay.
+ */
+export const fetchAudio = (link: string): Promise<LinkFetch<DiaryAudioType>> =>
+  fetchLink(link, {
+    accept:
+      'audio/*, video/mp4, video/webm, application/ogg, application/octet-stream;q=0.9, */*;q=0.5',
+    max: DIARY_AUDIO_URL_MAX,
+    tooLarge: 'the audio file is larger than 25 MB',
+    notWanted: `the link is ${NOT_AUDIO}`,
+    sniff: sniffAudio,
+  });
+
+/**
+ * Downloads the file at `link` as `wanted` says: vetted, redirects
+ * re-vetted, capped, timed, and sniffed.
+ */
+async function fetchLink<T>(link: string, wanted: Wanted<T>): Promise<LinkFetch<T>> {
   let url: URL;
   try {
     url = new URL(link);
@@ -230,7 +275,7 @@ export async function fetchPhoto(link: string): Promise<PhotoFetch> {
     for (let hop = 0; ; hop++) {
       const address = await vet(url, signal, deadline.promise);
       if (typeof address === 'string') return refuse(address);
-      const res = await photoTransport.get(url, address, signal);
+      const res = await photoTransport.get(url, address, signal, wanted.accept);
       if (REDIRECTS.has(res.status) && res.location) {
         res.cancel();
         if (hop === PHOTO_REDIRECTS_MAX) {
@@ -243,19 +288,18 @@ export async function fetchPhoto(link: string): Promise<PhotoFetch> {
         res.cancel();
         return refuse(`the link answered ${res.status}`);
       }
-      if (res.length !== null && res.length > DIARY_PHOTO_URL_MAX) {
+      if (res.length !== null && res.length > wanted.max) {
         res.cancel();
-        return refuse('the photo is larger than 25 MB');
+        return refuse(wanted.tooLarge);
       }
-      const bytes = await readCapped(res.body, DIARY_PHOTO_URL_MAX);
+      const bytes = await readCapped(res.body, wanted.max);
       if (!bytes) {
         res.cancel();
-        return refuse('the photo is larger than 25 MB');
+        return refuse(wanted.tooLarge);
       }
-      if (!sniffPhoto(bytes)) {
-        return refuse('the link is not a JPEG, PNG, WebP, GIF or HEIC image');
-      }
-      return { ok: true, bytes };
+      const t = wanted.sniff(bytes);
+      if (t === null) return refuse(wanted.notWanted);
+      return { ok: true, bytes, t };
     }
   } catch {
     return refuse(
