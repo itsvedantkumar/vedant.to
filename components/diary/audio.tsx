@@ -10,7 +10,12 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { clock, playerTime, sliderTime } from '@/components/diary/clock';
-import { readSealed, useNear } from '@/components/diary/sealed';
+import {
+  claimPlayback,
+  readSealed,
+  releasePlayback,
+  useNear,
+} from '@/components/diary/sealed';
 import { audioAad } from '@/lib/diary/crypto.mjs';
 import { DIARY_AUDIO_EXT, type DiaryAudioRef } from '@/lib/diary/schema';
 import { FOCUS_RING } from '@/lib/styles';
@@ -21,9 +26,6 @@ type Row =
   /** Opened, but this browser cannot play it (Ogg Opus before iOS 18.4): saved instead. */
   | { kind: 'download'; url: string }
   | { kind: 'failed' };
-
-/** The one file playing on the page: starting another pauses it. */
-let nowPlaying: HTMLAudioElement | null = null;
 
 /** Every row is at least the play button's 44 px, so the entry does not jump as files open. */
 const ROW = 'flex min-h-11 items-center gap-3';
@@ -188,7 +190,7 @@ function Player({
     if (!el) return;
     el.src = url;
     return () => {
-      if (nowPlaying === el) nowPlaying = null;
+      releasePlayback(el);
       el.pause();
       el.removeAttribute('src');
       el.load();
@@ -220,13 +222,11 @@ function Player({
         onDurationChange={(e) => measure(e.currentTarget)}
         onTimeUpdate={(e) => setElapsed(e.currentTarget.currentTime)}
         onPlay={(e) => {
-          const el = e.currentTarget;
-          if (nowPlaying && nowPlaying !== el) nowPlaying.pause();
-          nowPlaying = el;
+          claimPlayback(e.currentTarget);
           setPlaying(true);
         }}
         onPause={(e) => {
-          if (nowPlaying === e.currentTarget) nowPlaying = null;
+          releasePlayback(e.currentTarget);
           setPlaying(false);
         }}
         onEnded={(e) => {

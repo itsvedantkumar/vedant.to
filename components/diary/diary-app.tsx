@@ -3,9 +3,9 @@
 // The whole diary page (docs/diary.md). Locked, it is one button. Unlocked,
 // it holds the data key in memory only, as a non-extractable CryptoKey that
 // a reload, a closed tab or 15 idle minutes throws away. Agents write the
-// entries; this page reads them, deletes them, and connects agents. Opened
-// with a one-time `#setup=<code>` from the CMS, it first makes the diary's
-// own passkey.
+// entries; this page reads them, deletes them, records videos (/record) and
+// connects agents. Opened with a one-time `#setup=<code>` from the CMS, it
+// first makes the diary's own passkey.
 
 import { browserSupportsWebAuthn } from '@simplewebauthn/browser';
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
@@ -35,7 +35,11 @@ import {
 } from '@/lib/diary/unlock';
 import { FOCUS_RING } from '@/lib/styles';
 import { AgentsPanel } from '@/components/diary/agents';
+import { Recorder } from '@/components/diary/recorder';
 import { QUIET_BUTTON, Timeline } from '@/components/diary/timeline';
+import type { Take } from '@/lib/diary/video';
+
+type View = 'timeline' | 'agents' | 'record';
 
 type State =
   | { phase: 'locked'; notice?: Notice }
@@ -46,7 +50,7 @@ type State =
       phase: 'open';
       key: CryptoKey;
       holder: KeyHolder;
-      view: 'timeline' | 'agents';
+      view: View;
       /** The agents view opened from the empty diary: straight to connecting. */
       connect: boolean;
     };
@@ -154,8 +158,16 @@ const BIG_BUTTON = `border border-gray-200 dark:border-zinc-800 rounded-lg px-6 
 const STATUS_TEXT =
   'max-w-[40ch] text-center text-sm leading-relaxed text-gray-500 dark:text-zinc-400';
 
-export function DiaryApp() {
+export function DiaryApp({ start = 'timeline' }: { start?: 'timeline' | 'record' }) {
   const [state, setState] = useState<State>({ phase: 'locked' });
+  /**
+   * A recording not yet saved. Outside `state` so a lock keeps it: after the
+   * next unlock the record screen opens on it.
+   */
+  const [take, setTake] = useState<Take | null>(null);
+  const heldTake = useRef<Take | null>(null);
+  /** The view the address shows (/record or /): an unlock reopens it. */
+  const address = useRef(start);
   const setupCode = useSyncExternalStore(noSubscription, setupCodeSnapshot, () => null);
   /** The setup code was used, or turned out not to work: back to unlocking. */
   const [setupOver, setSetupOver] = useState(false);
@@ -177,6 +189,23 @@ export function DiaryApp() {
 
   const expired = useCallback(() => lock('ended'), [lock]);
 
+  const holdTake = useCallback((next: Take | null) => {
+    heldTake.current = next;
+    setTake(next);
+  }, []);
+
+  /** Shows `view` and puts its address in the bar, without a navigation. */
+  const show = useCallback((view: View, connect = false) => {
+    address.current = view === 'record' ? 'record' : 'timeline';
+    window.history.replaceState(null, '', view === 'record' ? '/record' : '/');
+    setState((s) => (s.phase === 'open' ? { ...s, view, connect } : s));
+  }, []);
+
+  const leaveRecord = useCallback(() => show('timeline'), [show]);
+  const touched = useCallback(() => {
+    lastActivity.current = Date.now();
+  }, []);
+
   const open = useCallback(async (credential?: string) => {
     const opened = await openDiary(credential);
     if (!opened.ok) {
@@ -184,11 +213,16 @@ export function DiaryApp() {
       return;
     }
     lastActivity.current = Date.now();
+    const view = heldTake.current ? 'record' : address.current;
+    if (view !== address.current) {
+      address.current = view;
+      window.history.replaceState(null, '', '/record');
+    }
     setState({
       phase: 'open',
       key: opened.key,
       holder: opened.holder,
-      view: 'timeline',
+      view,
       connect: false,
     });
   }, []);
@@ -331,12 +365,30 @@ export function DiaryApp() {
             <NoticeText notice={notice} />
           </p>
         )}
+        {take && (
+          <p role="status" className={STATUS_TEXT}>
+            a recording is waiting. unlock to finish saving it.
+          </p>
+        )}
       </main>
     );
   }
 
-  const show = (view: 'timeline' | 'agents', connect = false) =>
-    setState({ ...state, view, connect });
+  if (state.view === 'record') {
+    return (
+      <Recorder
+        dataKey={state.key}
+        proof={state.holder.proof}
+        take={take}
+        onTake={holdTake}
+        onSaved={leaveRecord}
+        onLeave={leaveRecord}
+        onLock={() => lock()}
+        onExpired={expired}
+        onActivity={touched}
+      />
+    );
+  }
 
   return (
     <main className="mx-auto max-w-[60ch] px-6 pt-10 pb-24 sm:pt-16">
@@ -346,9 +398,22 @@ export function DiaryApp() {
         </h1>
         <nav aria-label="diary" className="-mr-2 flex shrink-0 gap-1">
           {state.view === 'timeline' ? (
-            <button type="button" className={QUIET_BUTTON} onClick={() => show('agents')}>
-              agents
-            </button>
+            <>
+              <button
+                type="button"
+                className={QUIET_BUTTON}
+                onClick={() => show('record')}
+              >
+                record
+              </button>
+              <button
+                type="button"
+                className={QUIET_BUTTON}
+                onClick={() => show('agents')}
+              >
+                agents
+              </button>
+            </>
           ) : (
             <button
               type="button"

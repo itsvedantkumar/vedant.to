@@ -1,6 +1,7 @@
-// What the diary page's photos and audio share: the server answers a sealed
-// file (iv ‖ ciphertext) only, opened here with the data key; and a file is
-// fetched only once its entry comes near the screen.
+// What the diary page's photos, audio and video share: the server answers a
+// sealed file (iv ‖ ciphertext) only, opened here with the data key; a file
+// is fetched only once its entry comes near the screen; and one player on
+// the page plays at a time.
 
 import { type RefObject, useEffect, useState } from 'react';
 import { openBytes } from '@/lib/diary/crypto.mjs';
@@ -21,6 +22,43 @@ export async function readSealed(
   if (!res.ok) throw new Error(String(res.status));
   const body = new Uint8Array(await res.arrayBuffer());
   return new Blob([await openBytes(key, body, aad)], { type });
+}
+
+/**
+ * A video's sealed parts (ids in order) opened one at a time and joined into
+ * one Blob of `type`, or 'ended' when the session is gone. `onProgress` hears
+ * each part as it opens. Throws on any other failure, as readSealed does.
+ */
+export async function readSealedParts(
+  key: CryptoKey,
+  ids: string[],
+  pathOf: (id: string) => string,
+  aadOf: (id: string) => string,
+  type: string,
+  onProgress: (done: number, total: number) => void
+): Promise<Blob | 'ended'> {
+  const parts: Blob[] = [];
+  for (const id of ids) {
+    const part = await readSealed(key, pathOf(id), aadOf(id), type);
+    if (part === 'ended') return 'ended';
+    parts.push(part);
+    onProgress(parts.length, ids.length);
+  }
+  return new Blob(parts, { type });
+}
+
+/** The one audio or video element playing on the page: starting another pauses it. */
+let nowPlaying: HTMLMediaElement | null = null;
+
+/** `el` started playing: whatever played before stops. */
+export function claimPlayback(el: HTMLMediaElement): void {
+  if (nowPlaying && nowPlaying !== el) nowPlaying.pause();
+  nowPlaying = el;
+}
+
+/** `el` paused or left the page. */
+export function releasePlayback(el: HTMLMediaElement): void {
+  if (nowPlaying === el) nowPlaying = null;
 }
 
 /** True once `ref`'s element has come within 600 px of the screen; it stays true. */
