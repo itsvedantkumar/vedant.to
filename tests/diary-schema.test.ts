@@ -29,7 +29,10 @@ const audioRef = (t: string = 'audio/ogg') => ({ id: newEntryId(), t });
 const photoRef = () => ({ id: newEntryId(), t: 'image/jpeg', w: 4000, h: 3000 });
 
 test('an entry may be audio alone, and old entries still parse', () => {
-  assert.equal(diaryEntryPlainSchema.safeParse({ ...base, text: '', audio: [audioRef()] }).success, true);
+  assert.equal(
+    diaryEntryPlainSchema.safeParse({ ...base, text: '', audio: [audioRef()] }).success,
+    true
+  );
   assert.equal(diaryEntryPlainSchema.safeParse({ ...base, text: 'hi' }).success, true);
   assert.equal(
     diaryEntryPlainSchema.safeParse({ ...base, text: '', photos: [photoRef()] }).success,
@@ -37,14 +40,25 @@ test('an entry may be audio alone, and old entries still parse', () => {
   );
   const empty = diaryEntryPlainSchema.safeParse({ ...base, text: '' });
   assert.equal(empty.success, false);
-  assert.match(JSON.stringify(empty.error?.issues), /an entry needs text, a photo or audio/);
+  assert.match(
+    JSON.stringify(empty.error?.issues),
+    /an entry needs text, a photo or audio/
+  );
 });
 
 test('an entry holds at most four audio files of the listed types', () => {
   const four = Array.from({ length: DIARY_AUDIO_PER_ENTRY }, () => audioRef());
   assert.equal(DIARY_AUDIO_PER_ENTRY, 4);
-  assert.equal(diaryEntryPlainSchema.safeParse({ ...base, text: '', audio: four }).success, true);
-  for (const audio of [[...four, audioRef()], [], [audioRef('audio/aac')], [audioRef('image/jpeg')]]) {
+  assert.equal(
+    diaryEntryPlainSchema.safeParse({ ...base, text: '', audio: four }).success,
+    true
+  );
+  for (const audio of [
+    [...four, audioRef()],
+    [],
+    [audioRef('audio/aac')],
+    [audioRef('image/jpeg')],
+  ]) {
     assert.equal(
       diaryEntryPlainSchema.safeParse({ ...base, text: 'x', audio }).success,
       false,
@@ -52,8 +66,11 @@ test('an entry holds at most four audio files of the listed types', () => {
     );
   }
   assert.equal(
-    diaryEntryPlainSchema.safeParse({ ...base, text: 'x', audio: [{ id: 'short', t: 'audio/ogg' }] })
-      .success,
+    diaryEntryPlainSchema.safeParse({
+      ...base,
+      text: 'x',
+      audio: [{ id: 'short', t: 'audio/ogg' }],
+    }).success,
     false
   );
 });
@@ -80,19 +97,28 @@ test('a stored file record may be a photo or an audio file, with no pixel size f
   for (const t of [...DIARY_AUDIO_TYPES, 'image/jpeg']) {
     assert.equal(diaryPhotoRecordSchema.safeParse({ ...record, t }).success, true, t);
   }
-  assert.equal(diaryPhotoRecordSchema.safeParse({ ...record, t: 'audio/aac' }).success, false);
+  assert.equal(
+    diaryPhotoRecordSchema.safeParse({ ...record, t: 'audio/aac' }).success,
+    false
+  );
 });
 
 test('add_entry takes audio like photos: alone, up to four, each upload once across both', () => {
   const up = () => ({ upload: newEntryId() });
   const ok = (a: unknown) => diaryAddEntryArgsSchema.safeParse(a).success;
   assert.equal(ok({ audio: [up()] }), true);
-  assert.equal(ok({ text: 'x', photos: [up()], audio: [{ url: 'https://example.com/a.ogg' }] }), true);
+  assert.equal(
+    ok({ text: 'x', photos: [up()], audio: [{ url: 'https://example.com/a.ogg' }] }),
+    true
+  );
   assert.equal(ok({ audio: [up(), up(), up(), up()] }), true);
   assert.equal(ok({ audio: [up(), up(), up(), up(), up()] }), false);
   assert.equal(ok({ audio: [] }), false);
   const none = diaryAddEntryArgsSchema.safeParse({ text: ' ' });
-  assert.match(JSON.stringify(none.error?.issues), /text is required unless photos or audio are given/);
+  assert.match(
+    JSON.stringify(none.error?.issues),
+    /text is required unless photos or audio are given/
+  );
   const same = up();
   assert.equal(ok({ photos: [same], audio: [same] }), false);
   assert.equal(ok({ audio: [same, same] }), false);
