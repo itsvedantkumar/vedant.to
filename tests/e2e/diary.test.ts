@@ -17,14 +17,31 @@
 // photos) at phone width and checks their geometry in Chrome and, from a static
 // copy of the page, in WebKit, the engine of every iPhone browser; without
 // WebKit installed (`npx playwright-core install webkit`) that half reports a skip.
+// The audio tests drive the real page in Chrome and in WebKit (WebKit's passkey
+// is a stand-in backed by tests/helpers/webauthn-authenticator.ts, since it
+// has no virtual authenticator): an agent uploads synthetic tones of every
+// accepted type (Opus packets from Chrome's WebCodecs muxed into Ogg, files
+// from Chrome's MediaRecorder and macOS's afconvert, WAV and MP3 built in
+// Node), each plays to its end, muted, and the lock, the idle lock and a delete
+// leave nothing playable behind. One more run makes the bucket refuse a write.
 // E2E_SCREENSHOTS=<dir> saves a PNG of each screen, light and dark (not
 // DIARY_*: tests/setup.mjs clears that prefix).
-import { after, afterEach, before, test } from 'node:test';
+import { after, afterEach, before, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import sharp from 'sharp';
 import {
   webkit,
@@ -32,8 +49,11 @@ import {
   type BrowserContext,
   type CDPSession,
   type Locator,
+  type ElementHandle,
   type Page,
 } from 'playwright-core';
+import { clock } from '@/components/diary/clock';
+import { NOT_AUDIO, sniffAudio } from '@/lib/diary/audio';
 import {
   dayBounds,
   dayIn,
@@ -43,12 +63,25 @@ import {
   wallToMs,
 } from '@/lib/diary/day';
 import { DIARY_DEV_HOST } from '@/lib/diary/headers.mjs';
+import type { DiaryAudioType } from '@/lib/diary/schema';
 import { freePort, launchBrowser, startServer, type Server } from '@/tests/e2e/server';
+import {
+  m4a,
+  mp3,
+  muxOggOpus,
+  oggOpus,
+  oggVorbis,
+  wav,
+} from '@/tests/helpers/audio-fixtures';
 import {
   redisMissing,
   startLocalUpstash,
   type LocalUpstash,
 } from '@/tests/helpers/upstash-bridge';
+import {
+  softAuthenticator,
+  type Authenticator,
+} from '@/tests/helpers/webauthn-authenticator';
 
 if (redisMissing)
   throw new Error('npm run e2e:diary needs redis-server (brew install redis)');
@@ -76,11 +109,20 @@ let local: LocalUpstash;
 let bucket: FakeR2;
 let server: Server;
 let browser: Browser;
+let webkitBrowser: Browser | undefined;
 let origin: string;
 let anyFailed = false;
 const analytics: string[] = [];
 
-type FakeR2 = { url: string; objects: Map<string, Buffer>; stop(): void };
+type FakeR2 = {
+  url: string;
+  objects: Map<string, Buffer>;
+  /** While true, every PUT answers 503, as R2 does when it is down. */
+  putsFail: boolean;
+  /** PUTs answered 503 so far. */
+  failedPuts: number;
+  stop(): void;
+};
 
 /**
  * The S3 calls the diary makes (PUT, GET, DELETE `/<bucket>/<key>`, path
@@ -95,7 +137,14 @@ async function startFakeR2(): Promise<FakeR2> {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk);
     const stored = objects.get(key);
-    if (req.method === 'PUT') {
+    if (req.method === 'PUT' && r2.putsFail) {
+      r2.failedPuts++;
+      res
+        .writeHead(503, { 'Content-Type': 'application/xml' })
+        .end(
+          '<?xml version="1.0" encoding="UTF-8"?><Error><Code>ServiceUnavailable</Code></Error>'
+        );
+    } else if (req.method === 'PUT') {
       objects.set(key, Buffer.concat(chunks));
       res.writeHead(200, { ETag: '"e2e"' }).end();
     } else if (req.method === 'DELETE') {
@@ -120,14 +169,17 @@ async function startFakeR2(): Promise<FakeR2> {
   const { promise, resolve } = Promise.withResolvers<void>();
   fake.listen(port, '127.0.0.1', resolve);
   await promise;
-  return {
+  const r2: FakeR2 = {
     url: `http://127.0.0.1:${port}`,
     objects,
+    putsFail: false,
+    failedPuts: 0,
     stop: () => {
       fake.closeAllConnections();
       fake.close();
     },
   };
+  return r2;
 }
 
 /** A photo as a phone would send it: a JPEG whose EXIF carries the marker. */
@@ -173,6 +225,7 @@ afterEach((t) => {
 
 after(async () => {
   try {
+    await webkitBrowser?.close();
     await browser?.close();
   } finally {
     server?.stop();
@@ -222,6 +275,21 @@ async function openDiary(hasPrf: boolean): Promise<Opened> {
     viewport: { width: 1280, height: 800 },
   });
   await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
+  const { page, errors } = await diaryPage(context);
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('WebAuthn.enable');
+  const authenticator = await addAuthenticator(cdp, hasPrf);
+  const code = await openWithSetupCode(page);
+  return { context, page, errors, cdp, authenticator, code };
+}
+
+/**
+ * The context's page on the diary, its errors collected: every non-local
+ * request answered with an empty 204, any analytics request noted.
+ */
+async function diaryPage(
+  context: BrowserContext
+): Promise<{ page: Page; errors: string[] }> {
   // The page's clock starts at the real time, because entries carry the
   // server's real time; it still flows, and the idle test jumps it forward.
   await context.clock.install({ time: new Date() });
@@ -242,11 +310,11 @@ async function openDiary(hasPrf: boolean): Promise<Opened> {
     if (res.status() >= 400)
       errors.push(`${res.status()} ${res.request().method()} ${pathname}`);
   });
+  return { page, errors };
+}
 
-  const cdp = await context.newCDPSession(page);
-  await cdp.send('WebAuthn.enable');
-  const authenticator = await addAuthenticator(cdp, hasPrf);
-
+/** Opens the page with a fresh one-time setup code in its fragment; returns the code. */
+async function openWithSetupCode(page: Page): Promise<string> {
   const code = randomBytes(32).toString('base64url');
   const hash = createHash('sha256').update(code).digest('base64url');
   await local.raw.send([
@@ -257,7 +325,7 @@ async function openDiary(hasPrf: boolean): Promise<Opened> {
     '600',
   ]);
   await page.goto(`${origin}/#setup=${code}`);
-  return { context, page, errors, cdp, authenticator, code };
+  return code;
 }
 
 /** The screen as it is, light and dark. */
@@ -288,18 +356,30 @@ async function drawn(
 }
 
 /**
- * Whether a blob: URL still loads in the page, as an image: the CSP allows
- * blob: for img-src only, so fetch() would fail either way.
+ * Whether a blob: URL still loads in the page, as an image or as audio: the
+ * CSP allows blob: for img-src and media-src only (connect-src is 'self'), so
+ * fetch() would fail either way.
  */
-function stillOpens(page: Page, src: string): Promise<boolean> {
-  return page.evaluate((url) => {
-    const { promise, resolve } = Promise.withResolvers<boolean>();
-    const img = new Image();
-    img.onload = () => resolve(true);
-    img.onerror = () => resolve(false);
-    img.src = url;
-    return promise;
-  }, src);
+function stillOpens(
+  page: Page,
+  src: string,
+  as: 'image' | 'audio' = 'image'
+): Promise<boolean> {
+  return page.evaluate(
+    ([url, kind]) => {
+      const { promise, resolve } = Promise.withResolvers<boolean>();
+      const el = kind === 'audio' ? new Audio() : new Image();
+      if (el instanceof HTMLAudioElement) {
+        el.muted = true;
+        el.preload = 'metadata';
+        el.onloadedmetadata = () => resolve(true);
+      } else el.onload = () => resolve(true);
+      el.onerror = () => resolve(false);
+      el.src = url;
+      return promise;
+    },
+    [src, as] as const
+  );
 }
 
 async function sessionCookie(context: BrowserContext): Promise<string | undefined> {
@@ -327,7 +407,7 @@ type TimelineLayout = {
 
 /**
  * Runs in the page (Chrome live, or WebKit on the static copy): where each
- * entry's time and its content (text from `texts`, photos) sit, and the font
+ * entry's time and its content (text from `texts`, audio, photos) sit, and the font
  * sizes of the day heading and the entry text.
  */
 function measureTimeline(texts: string[]): TimelineLayout {
@@ -347,7 +427,9 @@ function measureTimeline(texts: string[]): TimelineLayout {
     entries: rows.map((li, i) => {
       const time = li.querySelector('time');
       const content = [
-        ...li.querySelectorAll('p, [role="group"][aria-label^="photos"]'),
+        ...li.querySelectorAll(
+          'p, [role="group"][aria-label^="photos"], [role="group"][aria-label^="audio"]'
+        ),
       ].filter((el) => el.getAttribute('role') === 'group' || isText(el));
       if (!time || content.length === 0)
         throw new Error(`entry ${i + 1} has no time or no content`);
@@ -506,7 +588,9 @@ async function unlock(
     });
   }
   if (!(await opened.isVisible()))
-    assert.fail(`unlock failed: ${await notice.innerText()}`);
+    assert.fail(
+      `unlock failed: ${await notice.innerText()}; page errors: ${JSON.stringify(errors)}`
+    );
 }
 
 /** Every value under diary:*, as the server stores it. */
@@ -1021,5 +1105,1174 @@ test('a passkey without PRF is refused before it is saved, and says what to do',
   );
   assert.deepEqual(unexpected, []);
   assert.ok(errors.includes('400 POST /api/diary/enroll/verify'));
+  await context.close();
+});
+
+// --- Audio ---------------------------------------------------------------------
+
+type Engine = 'chrome' | 'webkit';
+
+/** A file an agent sends: its bytes, the Content-Type it gives, and what the diary keeps it as. */
+type AudioFile = {
+  name: string;
+  bytes: Uint8Array<ArrayBuffer>;
+  type: string;
+  t: DiaryAudioType;
+};
+
+type AudioFixtures = {
+  ogg: AudioFile;
+  long: AudioFile;
+  wavMono: AudioFile;
+  wavStereo: AudioFile;
+  mp3: AudioFile;
+  mp3v2: AudioFile;
+  fmp4: AudioFile;
+  mp4Video: AudioFile;
+  webm: AudioFile;
+  webmVideo: AudioFile;
+  /** null without afconvert. */
+  m4a: AudioFile | null;
+  flac: AudioFile | null;
+};
+
+const AFCONVERT = '/usr/bin/afconvert';
+const AFCONVERT_MISSING =
+  !existsSync(AFCONVERT) &&
+  'afconvert is not installed: the plain M4A and FLAC files were not tried';
+const STORE_FAILED =
+  'could not store the file; nothing was saved, try again in a few minutes';
+/** 33 020 Opus packets of 20 ms: 660.4 s, "11:00" with or without the pre-skip. */
+const LONG_PACKETS = 33_020;
+
+/** A file as the agent sends it; its bytes must sniff as `t`, or the fixture is wrong. */
+function audioFile(
+  name: string,
+  bytes: Uint8Array<ArrayBuffer>,
+  type: string,
+  t: DiaryAudioType
+): AudioFile {
+  assert.equal(sniffAudio(bytes), t, `${name} does not sniff as ${t}`);
+  return { name, bytes, type, t };
+}
+
+/**
+ * Runs in Chrome: one second of a 440 Hz tone at amplitude 0.01 as 20 ms Opus
+ * packets from WebCodecs' AudioEncoder (48 kHz, mono), and 1.5 s recordings
+ * of the same tone from MediaRecorder (fragmented MP4 with AAC, MP4 with
+ * H.264 and AAC, WebM with Opus, WebM with VP8 and Opus), all base64.
+ */
+async function browserAudio(): Promise<{
+  packets: string[];
+  recorded: Record<string, string>;
+}> {
+  const b64 = (bytes: Uint8Array) => {
+    let s = '';
+    for (let i = 0; i < bytes.length; i += 0x8000)
+      s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return btoa(s);
+  };
+  const RATE = 48_000;
+  const packets: string[] = [];
+  let failed: unknown = null;
+  const encoder = new AudioEncoder({
+    output: (chunk) => {
+      const bytes = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(bytes);
+      packets.push(b64(bytes));
+    },
+    error: (err) => {
+      failed = err;
+    },
+  });
+  encoder.configure({
+    codec: 'opus',
+    sampleRate: RATE,
+    numberOfChannels: 1,
+    bitrate: 24_000,
+    opus: { frameDuration: 20_000 },
+  });
+  const tone = new Float32Array(RATE);
+  for (let i = 0; i < RATE; i++)
+    tone[i] = 0.01 * Math.sin((2 * Math.PI * 440 * i) / RATE);
+  const data = new AudioData({
+    format: 'f32',
+    sampleRate: RATE,
+    numberOfFrames: RATE,
+    numberOfChannels: 1,
+    timestamp: 0,
+    data: tone,
+  });
+  encoder.encode(data);
+  data.close();
+  await encoder.flush();
+  encoder.close();
+  if (failed) throw failed;
+
+  async function record(mimeType: string, video: boolean): Promise<string> {
+    const audio = new AudioContext();
+    const osc = audio.createOscillator();
+    const gain = audio.createGain();
+    gain.gain.value = 0.01;
+    const out = audio.createMediaStreamDestination();
+    osc.connect(gain).connect(out);
+    osc.start();
+    const tracks: MediaStreamTrack[] = out.stream.getAudioTracks();
+    let paint: ReturnType<typeof setInterval> | undefined;
+    if (video) {
+      const canvas = document.createElement('canvas');
+      canvas.width = 64;
+      canvas.height = 48;
+      const g = canvas.getContext('2d');
+      if (!g) throw new Error('no 2d canvas');
+      let hue = 0;
+      const draw = () => {
+        hue = (hue + 7) % 360;
+        g.fillStyle = `hsl(${hue} 60% 50%)`;
+        g.fillRect(0, 0, 64, 48);
+      };
+      draw();
+      paint = setInterval(draw, 40);
+      tracks.push(...canvas.captureStream(25).getVideoTracks());
+    }
+    const recorder = new MediaRecorder(new MediaStream(tracks), { mimeType });
+    const parts: Blob[] = [];
+    recorder.ondataavailable = (e) => parts.push(e.data);
+    const stopped = Promise.withResolvers<void>();
+    recorder.onstop = () => stopped.resolve();
+    // MediaRecorder records in real time: 1.5 s of tone takes 1.5 s.
+    const recorded = Promise.withResolvers<void>();
+    setTimeout(recorded.resolve, 1500);
+    recorder.start();
+    await recorded.promise;
+    recorder.stop();
+    await stopped.promise;
+    clearInterval(paint);
+    osc.stop();
+    await audio.close();
+    return b64(new Uint8Array(await new Blob(parts).arrayBuffer()));
+  }
+  const kinds: [string, string, boolean][] = [
+    ['fmp4', 'audio/mp4;codecs=mp4a.40.2', false],
+    ['mp4Video', 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', true],
+    ['webm', 'audio/webm;codecs=opus', false],
+    ['webmVideo', 'video/webm;codecs=vp8,opus', true],
+  ];
+  const recorded = Object.fromEntries(
+    await Promise.all(
+      kinds.map(async ([name, mime, video]) => [name, await record(mime, video)])
+    )
+  );
+  return { packets, recorded };
+}
+
+/** `input` (a WAV) through macOS's afconvert with `args`; null without it. */
+function afconvert(
+  input: Uint8Array,
+  args: string[],
+  ext: string
+): Uint8Array<ArrayBuffer> | null {
+  if (AFCONVERT_MISSING) return null;
+  const dir = mkdtempSync(join(tmpdir(), 'diary-audio-'));
+  try {
+    const from = join(dir, 'tone.wav');
+    const to = join(dir, `tone.${ext}`);
+    writeFileSync(from, input);
+    execFileSync(AFCONVERT, [...args, from, to]);
+    return new Uint8Array(readFileSync(to));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Every accepted kind of file, synthetic tones only: Opus packets from Chrome
+ * muxed into Ogg in Node (one second, and 11 minutes of the same packets
+ * repeated), MediaRecorder's MP4 and WebM, WAV and silent MP3 frames built in
+ * Node, plain M4A and FLAC from afconvert.
+ */
+async function makeAudioFixtures(): Promise<AudioFixtures> {
+  const context = await browser.newContext();
+  let made: { packets: string[]; recorded: Record<string, string> };
+  try {
+    // WebCodecs needs a secure context: a blank page on the diary's origin.
+    const url = `${origin}/e2e-audio-fixtures`;
+    await context.route('**/*', (route) =>
+      route.request().url() === url
+        ? route.fulfill({
+            contentType: 'text/html; charset=utf-8',
+            body: '<!doctype html><title>fixtures</title>',
+          })
+        : route.fulfill({ status: 204 })
+    );
+    const page = await context.newPage();
+    await page.goto(url);
+    made = await page.evaluate(browserAudio);
+  } finally {
+    await context.close();
+  }
+  const packets = made.packets.map((p) => new Uint8Array(Buffer.from(p, 'base64')));
+  assert.ok(packets.length >= 50, `${packets.length} Opus packets for a second`);
+  const recorded = (name: string) =>
+    new Uint8Array(Buffer.from(made.recorded[name], 'base64'));
+  const tone = wav();
+  const m4aBytes = afconvert(tone, ['-f', 'm4af', '-d', 'aac'], 'm4a');
+  const flacBytes = afconvert(tone, ['-f', 'flac', '-d', 'flac'], 'flac');
+  return {
+    ogg: audioFile('Ogg Opus', muxOggOpus(packets), 'audio/ogg', 'audio/ogg'),
+    long: audioFile(
+      'Ogg Opus, 11 minutes',
+      muxOggOpus(
+        Array.from({ length: LONG_PACKETS }, (_, i) => packets[i % packets.length])
+      ),
+      'audio/ogg',
+      'audio/ogg'
+    ),
+    wavMono: audioFile('WAV mono', tone, 'audio/wav', 'audio/wav'),
+    wavStereo: audioFile('WAV stereo', wav({ channels: 2 }), 'audio/wav', 'audio/wav'),
+    mp3: audioFile('MP3 (MPEG-1)', mp3({ id3: true }), 'audio/mpeg', 'audio/mpeg'),
+    mp3v2: audioFile('MP3 (MPEG-2)', mp3({ mpeg2: true }), 'audio/mpeg', 'audio/mpeg'),
+    fmp4: audioFile('M4A, fragmented', recorded('fmp4'), 'audio/mp4', 'audio/mp4'),
+    mp4Video: audioFile('MP4 with video', recorded('mp4Video'), 'video/mp4', 'video/mp4'),
+    webm: audioFile('WebM Opus', recorded('webm'), 'audio/webm', 'audio/webm'),
+    webmVideo: audioFile(
+      'WebM with video',
+      recorded('webmVideo'),
+      'video/webm',
+      'video/webm'
+    ),
+    m4a: m4aBytes && audioFile('M4A', m4aBytes, 'audio/mp4', 'audio/mp4'),
+    flac: flacBytes && audioFile('FLAC', flacBytes, 'audio/flac', 'audio/flac'),
+  };
+}
+
+let fixturesMade: Promise<AudioFixtures> | undefined;
+const audioFixtures = () => (fixturesMade ??= makeAudioFixtures());
+
+/** Runs in the page before its scripts: every media element plays muted, so a night run makes no sound. */
+function muteMedia(): void {
+  const play = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function (this: HTMLMediaElement) {
+    this.muted = true;
+    return play.call(this);
+  };
+}
+
+type PasskeyJson = {
+  id: string;
+  rawId: string;
+  response: Record<string, unknown>;
+};
+
+/**
+ * Runs in a WebKit page before its scripts, which has no virtual
+ * authenticator: navigator.credentials.create and .get ask the Node side
+ * (`__diaryPasskey`, the software authenticator) for the ceremony's answer and
+ * hand it back as the browser would, with PRF enabled on create and a fixed
+ * 32-byte PRF output on get.
+ */
+function passkeyShim(): void {
+  const toBytes = (s: unknown): ArrayBuffer =>
+    Uint8Array.from(atob(String(s).replace(/-/g, '+').replace(/_/g, '/')), (c) =>
+      c.charCodeAt(0)
+    ).buffer;
+  const toText = (source: BufferSource): string => {
+    const bytes =
+      source instanceof ArrayBuffer
+        ? new Uint8Array(source)
+        : new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+    let s = '';
+    for (const b of bytes) s += String.fromCharCode(b);
+    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  };
+  const ask = (kind: 'create' | 'get', challenge: BufferSource | undefined) => {
+    if (!challenge) throw new TypeError('no challenge');
+    const node = window as unknown as {
+      __diaryPasskey(kind: string, challenge: string): Promise<PasskeyJson>;
+    };
+    return node.__diaryPasskey(kind, toText(challenge));
+  };
+  const credential = (json: PasskeyJson, extensions: object) => {
+    const r = json.response;
+    const response =
+      'attestationObject' in r
+        ? {
+            clientDataJSON: toBytes(r.clientDataJSON),
+            attestationObject: toBytes(r.attestationObject),
+            getTransports: () => ['internal'],
+          }
+        : {
+            clientDataJSON: toBytes(r.clientDataJSON),
+            authenticatorData: toBytes(r.authenticatorData),
+            signature: toBytes(r.signature),
+            userHandle: null,
+          };
+    return {
+      id: json.id,
+      rawId: toBytes(json.rawId),
+      type: 'public-key',
+      authenticatorAttachment: 'platform',
+      response,
+      getClientExtensionResults: () => extensions,
+    };
+  };
+  // On the prototype: WebKit does not see an own property set on
+  // navigator.credentials from an init script when the page calls it.
+  Object.defineProperty(CredentialsContainer.prototype, 'create', {
+    configurable: true,
+    value: async (o?: CredentialCreationOptions) =>
+      credential(await ask('create', o?.publicKey?.challenge), {
+        prf: { enabled: true },
+      }),
+  });
+  Object.defineProperty(CredentialsContainer.prototype, 'get', {
+    configurable: true,
+    // A fresh buffer each time: the page zeroes the one it used.
+    value: async (o?: CredentialRequestOptions) =>
+      credential(await ask('get', o?.publicKey?.challenge), {
+        prf: { results: { first: new Uint8Array(32).fill(0x5a).buffer } },
+      }),
+  });
+}
+
+/** WebKit's passkey: one software authenticator for this context, its counter rising. */
+async function passkeyStandIn(context: BrowserContext): Promise<void> {
+  const soft = softAuthenticator({ rpId: DIARY_DEV_HOST, origin });
+  let device: Authenticator | undefined;
+  let counter = 0;
+  await context.exposeFunction('__diaryPasskey', (kind: string, challenge: string) => {
+    if (kind === 'create') {
+      device = soft.newAuthenticator(0);
+      return soft.attest(device, challenge);
+    }
+    if (!device) throw new Error('no passkey made yet');
+    return soft.assertion(device, challenge, ++counter);
+  });
+  await context.addInitScript(passkeyShim);
+}
+
+/**
+ * An empty diary opened with a setup code at phone size in `engine`, with a
+ * passkey (Chrome's virtual authenticator, or the WebKit stand-in), media muted.
+ */
+async function openAudioDiary(
+  engine: Engine
+): Promise<{ context: BrowserContext; page: Page; errors: string[] }> {
+  await local.raw.send(['FLUSHALL']);
+  const base = { timezoneId: ZONE, viewport: PHONE };
+  let context: BrowserContext;
+  if (engine === 'chrome') context = await browser.newContext(base);
+  else {
+    webkitBrowser ??= await webkit.launch();
+    context = await webkitBrowser.newContext({
+      ...base,
+      deviceScaleFactor: 2,
+      isMobile: true,
+      hasTouch: true,
+    });
+    await passkeyStandIn(context);
+  }
+  await context.addInitScript(muteMedia);
+  const { page, errors } = await diaryPage(context);
+  if (engine === 'chrome') {
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('WebAuthn.enable');
+    await addAuthenticator(cdp, true);
+  }
+  await openWithSetupCode(page);
+  return { context, page, errors };
+}
+
+function sendAudio(link: string, bytes: Uint8Array<ArrayBuffer>, type: string) {
+  return fetch(`${link}/audio`, {
+    method: 'POST',
+    headers: { 'Content-Type': type },
+    body: bytes,
+  });
+}
+
+/** Uploads `file` through the agent link's audio endpoint; its upload id. */
+async function uploadAudio(
+  link: string,
+  file: AudioFile,
+  type = file.type
+): Promise<string> {
+  const res = await sendAudio(link, file.bytes, type);
+  const text = await res.text();
+  assert.equal(res.status, 201, `${file.name} as ${type}: ${text}`);
+  const body = JSON.parse(text) as { audio: string; expires_in: number };
+  assert.match(body.audio, /^[A-Za-z0-9_-]{16}$/);
+  assert.equal(body.expires_in, 3600);
+  return body.audio;
+}
+
+type AgentTools = {
+  tool(name: string, args: Record<string, unknown>): Promise<string>;
+};
+
+/** add_entry through the agent's MCP client; the new entry's id. */
+async function saveEntry(
+  agent: AgentTools,
+  args: Record<string, unknown>
+): Promise<string> {
+  const text = await agent.tool('add_entry', args);
+  const result: { structuredContent?: { id?: string } } = JSON.parse(text);
+  const id = result.structuredContent?.id;
+  assert.ok(id, text);
+  return id;
+}
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+type Player = {
+  name: string;
+  button: Locator;
+  row: Locator;
+  slider: Locator;
+  time: Locator;
+  media: Locator;
+};
+
+/** One opened file's row in `group`, found by its accessible names. */
+function player(group: Locator, name: string): Player {
+  const button = group.getByRole('button', {
+    name: new RegExp(`^(?:play|pause) ${escapeRe(name)}$`),
+  });
+  const row = button.locator('xpath=..');
+  return {
+    name,
+    button,
+    row,
+    slider: row.getByRole('slider', { name: `position, ${name}`, exact: true }),
+    time: row.locator(':scope > span').last(),
+    media: row.locator('audio'),
+  };
+}
+
+/** Polls `check` (real time, not the page's clock) until it holds. */
+async function until(
+  check: () => Promise<boolean>,
+  what: string | (() => string),
+  ms = 10_000
+): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!(await check())) {
+    if (Date.now() > deadline)
+      assert.fail(`timed out: ${typeof what === 'string' ? what : what()}`);
+    await sleep(100);
+  }
+}
+
+type Seen = { rose: boolean; ended: boolean; error: string };
+/** A player's media element, with what `watch` saw of it. */
+type Watched = HTMLMediaElement & { e2eSeen?: Seen };
+
+/** Starts watching `p`'s media element: its time rising, its end, a decode error. */
+function watch(p: Player): Promise<void> {
+  return p.media.evaluate((el: Watched) => {
+    const seen: Seen = { rose: false, ended: false, error: '' };
+    el.e2eSeen = seen;
+    el.addEventListener('timeupdate', () => {
+      if (el.currentTime > 0) seen.rose = true;
+    });
+    el.addEventListener('ended', () => (seen.ended = true), { once: true });
+    el.addEventListener('error', () => (seen.error = `media error ${el.error?.code}`), {
+      once: true,
+    });
+  });
+}
+
+const seenBy = (p: Player) =>
+  p.media.evaluate(
+    (el: Watched) => el.e2eSeen ?? { rose: false, ended: false, error: 'not watched' }
+  );
+
+/**
+ * Waits for the end `watch` saw; then the row is back at the start: the
+ * button says play and the time is the total again. `lengthBefore` is the
+ * duration the element gave before it played.
+ */
+async function endsAndResets(
+  page: Page,
+  p: Player,
+  lengthBefore: number,
+  ms: number
+): Promise<void> {
+  await until(
+    async () => {
+      const seen = await seenBy(p);
+      return seen.ended || seen.error !== '';
+    },
+    `${p.name} did not end`,
+    ms
+  );
+  const seen = await seenBy(p);
+  assert.deepEqual(seen, { rose: true, ended: true, error: '' }, p.name);
+  const duration = await p.media.evaluate((el: HTMLMediaElement) => el.duration);
+  // A live-recorded WebM may learn its length only by playing to the end, and
+  // WebKit may refine an Ogg file's estimate by a second; no more than that.
+  const total = Number.isFinite(duration) && duration > 0 ? clock(duration) : '0:00';
+  if (Number.isFinite(lengthBefore) && lengthBefore > 0)
+    assert.ok(
+      Math.abs(duration - lengthBefore) < 2,
+      `${p.name}: its length went from ${lengthBefore} to ${duration}`
+    );
+  await page.getByRole('button', { name: `play ${p.name}`, exact: true }).waitFor();
+  let shown = '';
+  await until(
+    async () => (shown = await p.time.innerText()) === total,
+    () => `${p.name} back to ${total}, not ${shown}`
+  );
+}
+
+/** Plays `p` from the start to its end. */
+async function playToEnd(page: Page, p: Player): Promise<string> {
+  const before = await p.time.innerText();
+  assert.match(before, /^\d+:\d\d$/, `${p.name} shows ${before}`);
+  const lengthBefore = await p.media.evaluate((el: HTMLMediaElement) => el.duration);
+  await watch(p);
+  const started = Date.now();
+  await p.button.click();
+  await endsAndResets(page, p, lengthBefore, 20_000);
+  return `${((Date.now() - started) / 1000).toFixed(1)} s`;
+}
+
+/** Starts `p` and waits until it is playing. */
+async function startPlaying(p: Player): Promise<void> {
+  await p.button.click();
+  await until(
+    () => p.media.evaluate((el: HTMLMediaElement) => !el.paused && el.currentTime > 0),
+    `${p.name} did not start`
+  );
+}
+
+/**
+ * After a lock: the element that was playing is paused, out of the page, with
+ * no source, and its blob: URL no longer loads.
+ */
+async function stoppedAndGone(
+  page: Page,
+  el: ElementHandle<HTMLAudioElement>,
+  url: string,
+  errors: string[]
+): Promise<void> {
+  // HAVE_NOTHING, and no resource (NETWORK_EMPTY, or Chrome's NETWORK_NO_SOURCE):
+  // load() with no source let go of the file.
+  const state = await el.evaluate((media) => ({
+    paused: media.paused,
+    src: media.getAttribute('src'),
+    released: media.networkState === 0 || media.networkState === 3,
+    readyState: media.readyState,
+    connected: media.isConnected,
+  }));
+  assert.deepEqual(state, {
+    paused: true,
+    src: null,
+    released: true,
+    readyState: 0,
+    connected: false,
+  });
+  const seen = errors.length;
+  assert.equal(
+    await stillOpens(page, url, 'audio'),
+    false,
+    'the audio URL outlived the lock'
+  );
+  // The refused load's own console line.
+  const refused = errors.splice(seen);
+  assert.ok(
+    refused.every((e) => /ERR_FILE_NOT_FOUND|blob/i.test(e)),
+    JSON.stringify(refused)
+  );
+}
+
+/** Runs in the page: `el`'s text colour, the first opaque background behind it, and their WCAG contrast. */
+function contrastOf(el: Element): { color: string; background: string; ratio: number } {
+  const canvas = document.createElement('canvas');
+  canvas.width = 1;
+  canvas.height = 1;
+  const g = canvas.getContext('2d', { willReadFrequently: true });
+  if (!g) throw new Error('no 2d canvas');
+  // Tailwind 4 writes oklch(); the canvas turns any CSS colour into sRGB bytes.
+  const paint = (color: string) => {
+    g.clearRect(0, 0, 1, 1);
+    g.fillStyle = '#000';
+    g.fillStyle = color;
+    g.fillRect(0, 0, 1, 1);
+    return [...g.getImageData(0, 0, 1, 1).data];
+  };
+  const color = getComputedStyle(el).color;
+  const fg = paint(color);
+  if (fg[3] !== 255) throw new Error(`translucent text: ${color}`);
+  let background = '';
+  let bg: number[] | null = null;
+  for (let at: Element | null = el; at && !bg; at = at.parentElement) {
+    const c = getComputedStyle(at).backgroundColor;
+    const painted = paint(c);
+    if (painted[3] === 255) [bg, background] = [painted, c];
+  }
+  if (!bg) [bg, background] = [[255, 255, 255, 255], 'the canvas (white)'];
+  const lum = ([r, gr, b]: number[]) => {
+    const lin = (v: number) => {
+      const s = v / 255;
+      return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * lin(r) + 0.7152 * lin(gr) + 0.0722 * lin(b);
+  };
+  const [hi, lo] = [lum(fg), lum(bg)].sort((a, b) => b - a);
+  return { color, background, ratio: (hi + 0.05) / (lo + 0.05) };
+}
+
+/** An entry, light and dark, with a margin so a focus ring shows whole. */
+async function entryShot(page: Page, el: Locator, name: string): Promise<void> {
+  if (!SHOTS) return;
+  await el.scrollIntoViewIfNeeded();
+  const box = await el.boundingBox();
+  assert.ok(box, `${name}: not on screen`);
+  const view = page.viewportSize();
+  assert.ok(view);
+  const m = 12;
+  const x = Math.max(0, box.x - m);
+  const y = Math.max(0, box.y - m);
+  const clip = {
+    x,
+    y,
+    width: Math.min(view.width, box.x + box.width + m) - x,
+    height: Math.min(view.height, box.y + box.height + m) - y,
+  };
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme });
+    await page.screenshot({
+      path: join(SHOTS, `${name}-${colorScheme}.png`),
+      clip,
+      animations: 'disabled',
+    });
+  }
+  await page.emulateMedia({ colorScheme: 'light' });
+}
+
+type Spec = {
+  shot: string;
+  at: string;
+  text?: string;
+  /** Each file, with the Content-Type it is sent as when that is not its own. */
+  audio: [AudioFile, string?][];
+  photos?: number;
+};
+
+async function audioRun(engine: Engine, t: TestContext): Promise<void> {
+  const f = await audioFixtures();
+  if (AFCONVERT_MISSING) t.diagnostic(AFCONVERT_MISSING);
+  const { context, page, errors } = await openAudioDiary(engine);
+  await unlock(page, errors, createButton(page));
+  const link = await connectAgent(page);
+  const agent = mcpClient(link);
+  await agent.initialize();
+
+  // What the diary cannot play is refused at the door, with what it takes.
+  for (const [bytes, type] of [
+    [m4a({ codec: 'alac' }), 'audio/mp4'],
+    [oggVorbis(), 'audio/ogg'],
+  ] as const) {
+    const res = await sendAudio(link, bytes, type);
+    assert.equal(res.status, 415, type);
+    assert.deepEqual(await res.json(), { error: NOT_AUDIO });
+  }
+
+  const today = dayIn(Date.now(), ZONE);
+  // Yesterday: entries that can't straddle midnight however late it runs.
+  const yesterday = dayIn(dayBounds(today, ZONE)[0] - 1, ZONE);
+  const jpeg = await makePhoto();
+  const photo = async () => {
+    const res = await fetch(`${link}/photos`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'image/jpeg' },
+      body: new Uint8Array(jpeg),
+    });
+    assert.equal(res.status, 201);
+    return { upload: ((await res.json()) as { photo: string }).photo };
+  };
+  const texts = [
+    'a short tone, with a few words beside it',
+    'a tone, then two pictures of the same sky',
+    'two recorded tones, one of them with moving colours',
+    'a line of text and nothing else',
+  ];
+  const four = [f.flac, f.m4a, f.fmp4, f.mp4Video].filter((x) => x !== null);
+  // Sniffs as M4A but holds no samples: no engine can play it, so the page
+  // offers the decrypted file as a download.
+  const unplayable = audioFile('empty.m4a', m4a(), 'audio/mp4', 'audio/mp4');
+  const specs: Spec[] = [
+    // A WhatsApp voice note as `voice.ogg`, then as `voice.opus`: curl sends
+    // each with its own Content-Type, the bytes are the same.
+    { shot: 'audio-only', at: '08:00', audio: [[f.ogg]] },
+    { shot: 'audio-text', at: '08:30', text: texts[0], audio: [[f.ogg, 'audio/opus']] },
+    {
+      shot: 'audio-photos-text',
+      at: '09:00',
+      text: texts[1],
+      audio: [[f.wavMono]],
+      photos: 2,
+    },
+    { shot: 'three-audio', at: '09:30', audio: [[f.wavStereo], [f.mp3], [f.mp3v2]] },
+    { shot: 'eleven-minutes', at: '10:00', audio: [[f.long]] },
+    { shot: 'four-audio', at: '10:30', audio: four.map((x): [AudioFile] => [x]) },
+    { shot: 'webm', at: '11:00', text: texts[2], audio: [[f.webm], [f.webmVideo]] },
+    { shot: 'loading', at: '11:30', audio: [[f.ogg]] },
+    { shot: 'failed', at: '12:00', audio: [[f.ogg]] },
+    { shot: 'unplayable', at: '12:15', audio: [[unplayable]] },
+    { shot: 'text-only', at: '12:30', text: texts[3], audio: [] },
+  ];
+  const saved: { entry: string; audio: string[] }[] = [];
+  for (const spec of specs) {
+    const audio: string[] = [];
+    for (const [file, type] of spec.audio)
+      audio.push(await uploadAudio(link, file, type));
+    const photos = [];
+    for (let i = 0; i < (spec.photos ?? 0); i++) photos.push(await photo());
+    const entry = await saveEntry(agent, {
+      at: `${yesterday}T${spec.at}`,
+      ...(spec.text ? { text: spec.text } : {}),
+      ...(audio.length ? { audio: audio.map((id) => ({ upload: id })) } : {}),
+      ...(photos.length ? { photos } : {}),
+    });
+    saved.push({ entry, audio });
+  }
+  const at = (shot: string) => {
+    const i = specs.findIndex((s) => s.shot === shot);
+    assert.ok(i >= 0, shot);
+    return i;
+  };
+  // The agent hears of audio, never what is in it.
+  const read = await agent.tool('read_entries', { from: yesterday, to: yesterday });
+  assert.match(read, /\(1 audio file\)/);
+  assert.match(read, /\(2 photos, 1 audio file\)/);
+  assert.match(read, /\(3 audio files\)/);
+  assert.ok(!read.includes('"type":"audio"'), read);
+
+  // One file whose bytes never arrive (it stays opening), one the server fails.
+  const held: unknown[] = [];
+  await context.route(`**/api/diary/audio/${saved[at('loading')].audio[0]}`, (route) => {
+    held.push(route);
+  });
+  const failId = saved[at('failed')].audio[0];
+  await context.route(`**/api/diary/audio/${failId}`, (route) =>
+    route.fulfill({
+      status: 500,
+      contentType: 'application/json',
+      body: '{"error":"e2e"}',
+    })
+  );
+
+  await page.getByRole('button', { name: 'diary', exact: true }).click();
+  const day = page.getByRole('region', {
+    name: headingDay(yesterday, today),
+    exact: true,
+  });
+  await day.waitFor();
+  const rows = day.getByRole('listitem');
+  await rows.nth(specs.length - 1).waitFor();
+  assert.equal(await rows.count(), specs.length);
+  const labels: string[] = [];
+  const groups: Locator[] = [];
+  const players: Player[][] = [];
+  for (const [i, spec] of specs.entries()) {
+    const row = rows.nth(i);
+    // Files load as their entry nears the screen.
+    await row.scrollIntoViewIfNeeded();
+    const label = await row.locator('time').innerText();
+    labels.push(label);
+    const n = spec.audio.length;
+    const group = row.getByRole('group', { name: `audio, ${label} entry`, exact: true });
+    groups.push(group);
+    const name = (k: number) => `audio ${k + 1} of ${n}, ${label} entry`;
+    players.push(spec.audio.map((_, k) => player(group, name(k))));
+    if (n === 0) {
+      assert.equal(await group.count(), 0);
+      continue;
+    }
+    try {
+      if (spec.shot === 'loading')
+        await group
+          .getByRole('status', { name: `opening ${name(0)}`, exact: true })
+          .waitFor();
+      else if (spec.shot === 'failed')
+        await group.getByText("(couldn't open this audio)", { exact: true }).waitFor();
+      else if (spec.shot === 'unplayable')
+        await group.getByText(/^can't play this audio here · download$/).waitFor();
+      else for (const p of players[i]) await p.button.waitFor({ timeout: 15_000 });
+    } catch (err) {
+      throw new Error(`${spec.shot}: ${JSON.stringify(await row.innerText())}`, {
+        cause: err,
+      });
+    }
+  }
+  assert.ok(held.length > 0, 'the held file was never asked for');
+  for (const img of await day.locator('img').all()) await drawn(img);
+
+  // The file no engine can play: a download of the decrypted original, named
+  // by its id and stored type, whose blob: URL dies with the lock.
+  const [unplayableId] = saved[at('unplayable')].audio;
+  const download = groups[at('unplayable')].getByRole('link', {
+    name: 'download',
+    exact: true,
+  });
+  assert.equal(await download.getAttribute('download'), `audio-${unplayableId}.m4a`);
+  const downloadUrl = (await download.getAttribute('href')) ?? '';
+  assert.match(downloadUrl, /^blob:/);
+  const [saving] = await Promise.all([page.waitForEvent('download'), download.click()]);
+  // Off the link again, so the screens below show it at rest.
+  await page.mouse.move(0, 0);
+  assert.equal(saving.suggestedFilename(), `audio-${unplayableId}.m4a`);
+  assert.deepEqual(
+    new Uint8Array(readFileSync(await saving.path())),
+    unplayable.bytes,
+    'the download is not the file the agent sent'
+  );
+  // The diary page's own connect-src keeps fetch() off blob: URLs, so a plain
+  // page of the same origin (blob: URLs are per origin) tries the URL, in a
+  // tab of its own that closes again.
+  await context.route(`${origin}/e2e-blob-probe`, (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      body: '<!doctype html><title>probe</title>',
+    })
+  );
+  const downloadBytes = async (): Promise<number[] | null> => {
+    const probe = await context.newPage();
+    try {
+      await probe.goto(`${origin}/e2e-blob-probe`);
+      return await probe.evaluate(async (url) => {
+        try {
+          return [...new Uint8Array(await (await fetch(url)).arrayBuffer())];
+        } catch {
+          return null;
+        }
+      }, downloadUrl);
+    } finally {
+      await probe.close();
+      await page.bringToFront();
+    }
+  };
+  assert.deepEqual(await downloadBytes(), [...unplayable.bytes]);
+
+  const long = players[at('eleven-minutes')][0];
+  await long.slider.waitFor();
+  // Its length as this engine reads it (WebKit may estimate an Ogg file's).
+  const longTotal = await long.time.innerText();
+  const longLength = await long.media.evaluate((el: HTMLMediaElement) => el.duration);
+  // The slider's width at rest, beside the total alone.
+  const restWidth = (await long.slider.boundingBox())?.width;
+  t.diagnostic(`${engine}: the 11-minute file shows ${longTotal} before it plays`);
+  assert.match(longTotal, /^1[01]:\d\d$/);
+  assert.doesNotMatch(await day.innerText(), /Infinity|NaN/);
+
+  // Text, then audio, then photos.
+  const mixed = rows.nth(at('audio-photos-text'));
+  const [said, heard, seen] = await Promise.all(
+    [
+      mixed.getByText(texts[1], { exact: true }),
+      groups[at('audio-photos-text')],
+      mixed.locator('[role="group"][aria-label^="photos"]'),
+    ].map((l) => l.boundingBox())
+  );
+  assert.ok(said && heard && seen);
+  assert.ok(
+    said.y + said.height <= heard.y && heard.y + heard.height <= seen.y,
+    JSON.stringify({ said, heard, seen })
+  );
+
+  // Even spacing, nothing sideways.
+  assert.deepEqual(layoutProblems(await page.evaluate(measureTimeline, texts)), []);
+
+  // Tap targets.
+  for (const [what, el] of [
+    ['play button', long.button],
+    ['slider', long.slider],
+  ] as const) {
+    const box = await el.boundingBox();
+    assert.ok(box, what);
+    t.diagnostic(
+      `${engine}: ${what} ${box.width.toFixed(1)} × ${box.height.toFixed(1)} px`
+    );
+    assert.ok(box.height >= 44, `${what} is ${box.height} px tall`);
+    if (what === 'play button')
+      assert.ok(box.width >= 44, `${what} is ${box.width} px wide`);
+  }
+
+  // Contrast, light and dark.
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme });
+    // transition-colors would otherwise be caught halfway from the last scheme.
+    await page.evaluate(() => {
+      // Transitions only: the loading pulse runs forever and cannot finish.
+      for (const a of document.getAnimations())
+        if (a instanceof CSSTransition) a.finish();
+    });
+    for (const [what, el] of [
+      ['time', long.time],
+      ['play icon', long.button],
+      ['failure text', groups[at('failed')].getByText("(couldn't open this audio)")],
+    ] as const) {
+      const c = await el.evaluate(contrastOf);
+      t.diagnostic(
+        `${engine} ${colorScheme}: ${what} ${c.color} on ${c.background} = ${c.ratio.toFixed(2)}:1`
+      );
+      assert.ok(c.ratio >= 4.5, `${what} ${colorScheme}: ${c.ratio.toFixed(2)}:1`);
+    }
+  }
+  await page.emulateMedia({ colorScheme: 'light' });
+
+  // Screens of every state, before anything plays.
+  const prefix = `audio-${engine}`;
+  const screens = async (width: number) => {
+    for (const [i, spec] of specs.entries())
+      await entryShot(page, rows.nth(i), `${prefix}-${width}-${spec.shot}`);
+    await shot(page, `${prefix}-${width}-timeline`);
+  };
+  await screens(PHONE.width);
+  if (engine === 'chrome') {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await screens(1280);
+    await page.setViewportSize(PHONE);
+  }
+
+  // The keyboard: Tab from the entry's time reaches the button, then the
+  // slider, each with a visible ring; Space and Enter toggle. Safari's Tab
+  // skips buttons unless its setting says otherwise; Option-Tab reaches them.
+  const tab = engine === 'webkit' ? 'Alt+Tab' : 'Tab';
+  const ring = (el: Locator) =>
+    el.evaluate((node) => ({
+      focused: node === document.activeElement && node.matches(':focus-visible'),
+      shadow: getComputedStyle(node).boxShadow,
+    }));
+  const restButton = (await ring(long.button)).shadow;
+  const restSlider = (await ring(long.slider)).shadow;
+  await options(rows.nth(at('eleven-minutes'))).focus();
+  await page.keyboard.press(tab);
+  const onButton = await ring(long.button);
+  assert.ok(onButton.focused, 'Tab did not reach the play button');
+  assert.notEqual(onButton.shadow, restButton, 'no focus ring on the button');
+  await page.keyboard.press(tab);
+  const onSlider = await ring(long.slider);
+  assert.ok(onSlider.focused, 'Tab did not reach the slider');
+  assert.notEqual(onSlider.shadow, restSlider, 'no focus ring on the slider');
+  await page.keyboard.press(`Shift+${tab}`);
+  assert.ok((await ring(long.button)).focused);
+  await entryShot(
+    page,
+    rows.nth(at('eleven-minutes')),
+    `${prefix}-${PHONE.width}-focused-button`
+  );
+  await page.keyboard.press('Space');
+  await page.getByRole('button', { name: `pause ${long.name}`, exact: true }).waitFor();
+  await page.keyboard.press('Enter');
+  await page.getByRole('button', { name: `play ${long.name}`, exact: true }).waitFor();
+  assert.ok(await long.media.evaluate((el: HTMLMediaElement) => el.paused));
+
+  // Every file plays to its end, the time rising and then back at the total.
+  for (const [i, spec] of specs.entries()) {
+    if (['eleven-minutes', 'loading', 'failed', 'unplayable'].includes(spec.shot))
+      continue;
+    for (const [k, p] of players[i].entries()) {
+      await p.row.scrollIntoViewIfNeeded();
+      const took = await playToEnd(page, p);
+      const [file, type] = spec.audio[k];
+      t.diagnostic(
+        `${engine}: ${file.name} (stored ${file.t}, sent as ${type ?? file.type}) played to its end in ${took}`
+      );
+    }
+  }
+
+  // The 11-minute file: moved near its end on the slider, played out.
+  await long.row.scrollIntoViewIfNeeded();
+  const track = await long.slider.boundingBox();
+  assert.ok(track);
+  // 95% across the box: the thumb's travel stops short of its edges.
+  await page.mouse.click(track.x + track.width * 0.95, track.y + track.height / 2);
+  const nearEnd = () =>
+    long.media.evaluate((el: HTMLMediaElement) => !el.seeking && el.currentTime > 600);
+  await until(nearEnd, 'the slider did not move the 11-minute file near its end');
+  // Not at its very end either: play() there would start it over.
+  assert.ok(
+    await long.media.evaluate((el: HTMLMediaElement) => el.currentTime < el.duration - 2),
+    'the slider moved the 11-minute file to its very end'
+  );
+  await watch(long);
+  await long.button.click();
+  await page.getByRole('button', { name: `pause ${long.name}`, exact: true }).waitFor();
+  // The slider stays put under the finger as the time grows to "elapsed / total".
+  assert.equal((await long.slider.boundingBox())?.width, restWidth, 'the slider jumped');
+  await until(
+    async () => (await seenBy(long)).rose,
+    'the 11-minute file did not play on from the slider'
+  );
+  assert.ok(await nearEnd(), 'playing went back to the start');
+  assert.match(await long.time.innerText(), new RegExp(`^1[01]:\\d\\d / ${longTotal}$`));
+  // Its time fits beside the slider at phone width.
+  const fit = await long.row.evaluate((row) => {
+    const r = row.getBoundingClientRect();
+    const time = row.lastElementChild?.getBoundingClientRect();
+    const slider = row.querySelector('input')?.getBoundingClientRect();
+    return {
+      rowRight: r.right,
+      timeRight: time?.right ?? Infinity,
+      sliderWidth: slider?.width ?? 0,
+      width: window.innerWidth,
+      scrollWidth: document.documentElement.scrollWidth,
+    };
+  });
+  assert.ok(
+    fit.timeRight <= fit.rowRight + 0.5 && fit.rowRight <= fit.width,
+    JSON.stringify(fit)
+  );
+  assert.ok(fit.sliderWidth >= 80 && fit.scrollWidth <= fit.width, JSON.stringify(fit));
+  await entryShot(
+    page,
+    rows.nth(at('eleven-minutes')),
+    `${prefix}-${PHONE.width}-eleven-minutes-playing`
+  );
+  await endsAndResets(page, long, longLength, 40_000);
+  t.diagnostic(
+    `${engine}: ${f.long.name} (stored ${f.long.t}) played out from the slider`
+  );
+
+  // The lock, while it plays: stopped, its source gone, its URL dead; it plays after unlocking.
+  const lockedOut = async (lock: () => Promise<void>) => {
+    await long.row.scrollIntoViewIfNeeded();
+    const src = await long.media.evaluate((el: HTMLMediaElement) => el.src);
+    assert.match(src, /^blob:/);
+    assert.equal(await stillOpens(page, src, 'audio'), true);
+    await startPlaying(long);
+    const el = (await long.media.elementHandle()) as ElementHandle<HTMLAudioElement>;
+    await lock();
+    await stoppedAndGone(page, el, src, errors);
+    await unlock(page, errors);
+    await rows.nth(at('eleven-minutes')).scrollIntoViewIfNeeded();
+    await startPlaying(long);
+    await long.button.click();
+    await until(() => long.media.evaluate((m: HTMLMediaElement) => m.paused), 'pause');
+  };
+  await lockedOut(async () => {
+    await page.getByRole('button', { name: 'lock', exact: true }).click();
+    await unlockButton(page).waitFor();
+    // Locked: the download row is gone and its file no longer loads.
+    assert.equal(await page.getByText(/^can't play this audio here/).count(), 0);
+    assert.equal(await downloadBytes(), null, 'the download URL outlived the lock');
+  });
+  // The idle lock: playing is not activity.
+  await lockedOut(async () => {
+    await page.clock.fastForward('15:30');
+    await page.getByText('locked after 15 minutes without activity.').waitFor();
+  });
+
+  // Deleting the audio-only entry trashes its file: the read route forgets it.
+  const gone = saved[at('audio-only')];
+  const [goneId] = gone.audio;
+  const record = JSON.parse(
+    String(await local.raw.send(['HGET', 'diary:photos', goneId]))
+  ) as {
+    b: number;
+  };
+  const bytesBefore = Number(await local.raw.send(['GET', 'diary:photo-bytes']));
+  assert.equal(await local.raw.send(['HGET', 'diary:entry-photos', gone.entry]), goneId);
+  const first = rows.nth(at('audio-only'));
+  await first.scrollIntoViewIfNeeded();
+  await options(first).click();
+  await first.getByRole('button', { name: /^delete the / }).click();
+  await first.getByRole('button', { name: 'yes, delete' }).click();
+  await rows.nth(specs.length - 1).waitFor({ state: 'detached' });
+  assert.equal(await local.raw.send(['HGET', 'diary:entry-photos', gone.entry]), null);
+  assert.notEqual(await local.raw.send(['ZSCORE', 'diary:photo-trash', goneId]), null);
+  assert.equal(
+    Number(await local.raw.send(['GET', 'diary:photo-bytes'])),
+    bytesBefore - record.b
+  );
+  const after = await context.request.get(`${origin}/api/diary/audio/${goneId}`);
+  assert.equal(after.status(), 404);
+
+  // The bucket holds ciphertext only.
+  const objects = [...bucket.objects].filter(([key]) =>
+    key.startsWith(`${BUCKET}/diary/photos/`)
+  );
+  assert.ok(objects.length >= saved.flatMap((s) => s.audio).length);
+  for (const [key, body] of objects) {
+    assert.ok(!body.includes('OggS'), `${key} holds an Ogg page`);
+    assert.ok(!body.includes('OpusHead'), `${key} holds an Opus header`);
+  }
+
+  // The page may play blob: media; the public site may not play any.
+  const pageCsp =
+    (await fetch(`${origin}/`)).headers.get('content-security-policy') ?? '';
+  assert.match(pageCsp, /(?:^|; )media-src blob:(?:;|$)/);
+  const siteCsp =
+    (await fetch(`${server.base}/`)).headers.get('content-security-policy') ?? '';
+  assert.ok(siteCsp, 'the site sent no CSP');
+  assert.doesNotMatch(siteCsp, /media-src/);
+
+  const unexpected = errors.filter(
+    (e) =>
+      e !== `500 GET /api/diary/audio/${failId}` &&
+      !/Failed to load resource: the server responded with a status of 500/.test(e)
+  );
+  assert.deepEqual(unexpected, []);
+  await context.close();
+}
+
+for (const engine of ['chrome', 'webkit'] as const)
+  test(
+    `audio an agent sends plays on the page, in ${engine === 'chrome' ? 'Chrome' : 'WebKit'} at phone width`,
+    { skip: engine === 'webkit' && WEBKIT_MISSING, timeout: 300_000 },
+    (t) => audioRun(engine, t)
+  );
+
+test('a file the bucket cannot store is refused, and nothing of it is left', async () => {
+  const { context, page, errors } = await openDiary(true);
+  await unlock(page, errors, createButton(page));
+  const link = await connectAgent(page);
+  // The bucket outlives FLUSHALL: start it empty too.
+  bucket.objects.clear();
+  const ogg = audioFile('Ogg Opus stub', oggOpus(), 'audio/ogg', 'audio/ogg');
+  // One file stored first, so the counters a failure must leave alone are not empty.
+  await uploadAudio(link, ogg);
+  const state = async () => {
+    const budgets = (
+      (await local.raw.send(['KEYS', 'diary:photo-budget:*'])) as string[]
+    ).sort();
+    return {
+      photos: await local.raw.send(['HGETALL', 'diary:photos']),
+      pending: await local.raw.send([
+        'ZRANGE',
+        'diary:photo-pending',
+        '0',
+        '-1',
+        'WITHSCORES',
+      ]),
+      bytes: await local.raw.send(['GET', 'diary:photo-bytes']),
+      budgets: await Promise.all(
+        budgets.map(async (key) => [
+          key,
+          await local.raw.send(['ZRANGE', key, '0', '-1', 'WITHSCORES']),
+        ])
+      ),
+      objects: [...bucket.objects.keys()].sort(),
+    };
+  };
+  const before = await state();
+  assert.equal(before.budgets.length, 1, 'no budget for the connection');
+  assert.equal(before.objects.length, 1);
+  const asked = bucket.failedPuts;
+  bucket.putsFail = true;
+  let res: Response;
+  try {
+    res = await sendAudio(link, ogg.bytes, ogg.type);
+  } finally {
+    bucket.putsFail = false;
+  }
+  assert.equal(res.status, 503);
+  assert.deepEqual(await res.json(), { error: STORE_FAILED });
+  assert.ok(bucket.failedPuts > asked, 'the bucket was never asked');
+  assert.deepEqual(await state(), before);
+  assert.deepEqual(errors, []);
   await context.close();
 });

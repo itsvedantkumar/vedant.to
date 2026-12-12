@@ -25,6 +25,7 @@ import { DIARY_HOST, DIARY_URL, SITE_HOST, SITE_URL } from '@/lib/constants';
 import {
   agentSecretHash,
   agentWrapId,
+  audioAad,
   entryAad,
   generateRecoveryKeyPair,
   importDataKey,
@@ -39,6 +40,7 @@ import {
   openBytes,
   photoAad,
   seal,
+  sealBytes,
   unwrapForPasskey,
   wrapForPasskey,
   wrapForRecovery,
@@ -64,6 +66,7 @@ const keysRoute = await import('@/app/api/diary/keys/route');
 const entriesRoute = await import('@/app/api/diary/entries/route');
 const entryRoute = await import('@/app/api/diary/entries/[id]/route');
 const photoRoute = await import('@/app/api/diary/photos/[id]/route');
+const audioRoute = await import('@/app/api/diary/audio/[id]/route');
 const agentsRoute = await import('@/app/api/diary/agents/route');
 const agentRoute = await import('@/app/api/diary/agents/[id]/route');
 const lockRoute = await import('@/app/api/diary/lock/route');
@@ -353,6 +356,55 @@ function getPhoto(id: string, session: string, c: Call = {}) {
   );
 }
 
+/** Synthetic stand-in bytes for an audio file: the read route never sniffs. */
+const AUDIO_BYTES = Uint8Array.from({ length: 3000 }, (_, i) => (i * 31 + 7) & 0xff);
+
+/**
+ * An audio file uploaded the way the agent link stores one: a pending record
+ * of an audio type, then its bytes sealed under the audio label in R2.
+ */
+async function storeAudio(key: CryptoKey) {
+  process.env.R2_BACKUP_BUCKET_NAME = PHOTO_BUCKET;
+  const id = newEntryId();
+  const body = await sealBytes(key, AUDIO_BYTES, audioAad(id));
+  const t = 'audio/ogg' as const;
+  assert.equal(
+    await diaryStore.addPendingPhoto(
+      id,
+      { b: body.length, t, w: 0, h: 0, at: Date.now() },
+      'A'.repeat(16)
+    ),
+    'added'
+  );
+  r2.objects.set(`${PHOTO_BUCKET}/diary/photos/${id}`, body);
+  return { id, t };
+}
+
+/** An entry with one audio file and no text, as add_entry stores it. */
+async function storeAudioEntry(key: CryptoKey, a: number) {
+  const ref = await storeAudio(key);
+  const id = newEntryId();
+  const plain = JSON.stringify({
+    v: 1,
+    text: '',
+    at: new Date(a).toISOString(),
+    via: 'test',
+    audio: [ref],
+  });
+  assert.equal(
+    await diaryStore.addEntry(id, a, await seal(key, plain, entryAad(id)), [ref.id]),
+    'added'
+  );
+  return { id, audio: ref.id };
+}
+
+function getAudio(id: string, session: string, c: Call = {}) {
+  return audioRoute.GET(
+    call(`/api/diary/audio/${id}`, { cookies: { diary_session: session }, ...c }),
+    idParams(id)
+  );
+}
+
 /** What the browser posts to connect an agent, and the link's secret. */
 async function agentBody(raw: Uint8Array<ArrayBuffer>, label = 'instinct') {
   const { id, secret, token } = newAgentToken();
@@ -441,6 +493,10 @@ function everyDataRoute(c: Call) {
     [
       'GET photo',
       () => photoRoute.GET(call(`/api/diary/photos/${SOME_ID}`, c), idParams(SOME_ID)),
+    ],
+    [
+      'GET audio',
+      () => audioRoute.GET(call(`/api/diary/audio/${SOME_ID}`, c), idParams(SOME_ID)),
     ],
     [
       'DELETE entry',
@@ -1483,6 +1539,127 @@ test('an unknown, pending or deleted entry’s photo is 404; a bad id is 400', a
   assert.ok(fake.zsets.get('diary:photo-trash')?.has(photo));
   assert.ok(r2.objects.has(`${PHOTO_BUCKET}/diary/photos/${photo}`));
   assert.equal((await getPhoto('not-an-id', session)).status, 400);
+});
+
+// --- audio -----------------------------------------------------------------------------
+
+test('an audio file is served to the session as ciphertext that opens to its bytes', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key } = await setUp(device);
+  const { audio } = await storeAudioEntry(key, 1_000);
+  const res = await getAudio(audio, session, { origin: null });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-type'), 'application/octet-stream');
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+  const body = new Uint8Array(await res.arrayBuffer());
+  assert.equal(res.headers.get('content-length'), String(body.length));
+  assert.deepEqual(body, r2.objects.get(`${PHOTO_BUCKET}/diary/photos/${audio}`));
+  assert.deepEqual(await openBytes(key, body, audioAad(audio)), AUDIO_BYTES);
+  // Bound to the audio label: the photo label does not open it.
+  await assert.rejects(openBytes(key, body, photoAad(audio)));
+
+  const foreign = await getAudio(audio, session, { origin: 'https://evil.example' });
+  assert.equal(foreign.status, 403);
+});
+
+test('an unknown, pending or deleted entry’s audio is 404; a bad id is 400', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key } = await setUp(device);
+  const pending = await storeAudio(key);
+  const { id, audio } = await storeAudioEntry(key, 1_000);
+  assert.equal((await getAudio(audio, session)).status, 200);
+  assert.equal((await deleteEntry(id, session)).status, 200);
+  for (const missing of [audio, pending.id, SOME_ID]) {
+    const res = await getAudio(missing, session);
+    assert.equal(res.status, 404, missing);
+    assert.deepEqual(await res.json(), { error: 'no audio' });
+  }
+  assert.ok(fake.zsets.get('diary:photo-trash')?.has(audio));
+  assert.ok(r2.objects.has(`${PHOTO_BUCKET}/diary/photos/${audio}`));
+  assert.equal((await getAudio('not-an-id', session)).status, 400);
+});
+
+test('a photo id on the audio route and an audio id on the photo route are 404', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key } = await setUp(device);
+  const { photo } = await storePhotoEntry(key, 1_000, 'a photo');
+  const { audio } = await storeAudioEntry(key, 2_000);
+  assert.equal((await getPhoto(photo, session)).status, 200);
+  assert.equal((await getAudio(audio, session)).status, 200);
+
+  const photoAsAudio = await getAudio(photo, session);
+  assert.equal(photoAsAudio.status, 404);
+  assert.deepEqual(await photoAsAudio.json(), { error: 'no audio' });
+  const audioAsPhoto = await getPhoto(audio, session);
+  assert.equal(audioAsPhoto.status, 404);
+  assert.deepEqual(await audioAsPhoto.json(), { error: 'no photo' });
+});
+
+test('an agent link’s token opens neither a photo nor an audio file', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key, raw } = await setUp(device);
+  const agent = await agentBody(raw);
+  assert.equal((await connect(agent.body, session)).status, 201);
+  const { photo } = await storePhotoEntry(key, 1_000, 'a photo');
+  const { audio } = await storeAudioEntry(key, 2_000);
+  const bearer = { headers: { authorization: `Bearer ${agent.token}` }, origin: null };
+  for (const res of [
+    await photoRoute.GET(call(`/api/diary/photos/${photo}`, bearer), idParams(photo)),
+    await audioRoute.GET(call(`/api/diary/audio/${audio}`, bearer), idParams(audio)),
+  ]) {
+    assert.equal(res.status, 401);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+  }
+});
+
+test('the backup lists audio records and purges audio trashed 31 days ago', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key } = await setUp(device);
+  process.env.DIARY_BACKUP_TOKEN = BACKUP_TOKEN;
+  const kept = await storeAudioEntry(key, 1_000);
+  const longDeleted = await storeAudioEntry(key, 2_000);
+  assert.equal((await deleteEntry(longDeleted.id, session)).status, 200);
+  fake.zsets
+    .get('diary:photo-trash')!
+    .set(longDeleted.audio, Date.now() - 31 * 24 * 3_600_000);
+  const trashed = () => Number(fake.strings.get('diary:photo-trash-bytes'));
+  const trashedBefore = trashed();
+  const audioBytes = JSON.parse(
+    fake.hashes.get('diary:photos')!.get(longDeleted.audio)!
+  ).b;
+
+  const res = await backupRoute.POST(
+    call('/api/diary/backup', {
+      method: 'POST',
+      origin: null,
+      headers: { authorization: `Bearer ${BACKUP_TOKEN}` },
+    })
+  );
+  assert.equal(res.status, 200);
+  const out = (await res.json()) as Record<string, unknown>;
+  assert.equal(out.purged, 1);
+  assert.equal(out.photos, 2);
+  const object = (id: string) => `${PHOTO_BUCKET}/diary/photos/${id}`;
+  assert.deepEqual(r2.deletes, [object(longDeleted.audio)]);
+  assert.ok(r2.objects.has(object(kept.audio)));
+  assert.equal(fake.hashes.get('diary:photos')?.has(longDeleted.audio), false);
+  assert.equal(trashed(), trashedBefore - audioBytes);
+
+  const backup = JSON.parse(r2.text(String(out.key)));
+  const records = new Map(
+    backup.photos.map((p: { id: string; e: string | null; t: string; w: number }) => [
+      p.id,
+      { e: p.e, t: p.t, w: p.w },
+    ])
+  );
+  assert.deepEqual(
+    records,
+    new Map([
+      [kept.audio, { e: kept.id, t: 'audio/ogg', w: 0 }],
+      [longDeleted.audio, { e: longDeleted.id, t: 'audio/ogg', w: 0 }],
+    ])
+  );
 });
 
 test('the timeline pages newest first by `before`, and says where the next page starts', async () => {

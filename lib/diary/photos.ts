@@ -27,22 +27,41 @@
  * more are refused as busy. A job is given up after PHOTO_JOB_TIMEOUT_MS so
  * one that never finishes cannot hold the queue.
  *
- * Storage: the processed image, AES-GCM under the data key and bound to its
- * id (lib/diary/crypto.mjs sealBytes, photoAad), is the R2 object
- * `diary/photos/<id>` in the private backup bucket; its record is in Redis
- * (lib/diary/store.ts), pending until an entry claims it.
+ * Storage, shared by photos and audio files: the processed image, or an
+ * audio file byte for byte, AES-GCM under the data key and bound to its id
+ * (lib/diary/crypto.mjs sealBytes with photoAad or audioAad), is the R2
+ * object `diary/photos/<id>` in the private backup bucket; its record is in
+ * Redis (lib/diary/store.ts), pending until an entry claims it. A save whose
+ * R2 write fails, and a file an entry was refused with (discardPending), are
+ * undone: object first, then record, pending entry, byte count and budget.
+ * When the object cannot be deleted (R2 down), only the connection's budget
+ * is given back at once; the record stays pending, its bytes counting toward
+ * the diary's cap, until the purge (at least 65 minutes later, once R2
+ * answers) deletes the object and then forgets the record.
  */
 
 import {
+  DeleteObjectCommand,
   DeleteObjectsCommand,
   GetObjectCommand,
   PutObjectCommand,
   type S3Client,
 } from '@aws-sdk/client-s3';
 import sharp from 'sharp';
-import { newEntryId, photoAad, sealBytes } from '@/lib/diary/crypto.mjs';
-import type { DiaryPhotoRef, DiaryPhotoType } from '@/lib/diary/schema';
-import { addPendingPhoto, purgePhotos, stalePhotos } from '@/lib/diary/store';
+import { audioAad, newEntryId, photoAad, sealBytes } from '@/lib/diary/crypto.mjs';
+import {
+  type DiaryAudioType,
+  type DiaryPhotoType,
+  isAudioType,
+} from '@/lib/diary/schema';
+import {
+  addPendingPhoto,
+  dropPendingPhoto,
+  pendingPhoto,
+  purgePhotos,
+  releasePhotoBudget,
+  stalePhotos,
+} from '@/lib/diary/store';
 import { r2Env } from '@/lib/env';
 import { r2 } from '@/lib/r2';
 
@@ -262,36 +281,49 @@ export async function readCapped(
 
 export type PhotoStorage = { client: S3Client; bucket: string };
 
-/** Where photo bytes go, or null when R2 or its backup bucket is not configured. */
+/**
+ * Where the bytes of photos and audio files go, or null when R2 or its backup
+ * bucket is not configured.
+ */
 export function photoStorage(): PhotoStorage | null {
   const bucket = r2Env().backupBucketName;
   return r2 && bucket ? { client: r2, bucket } : null;
 }
 
-/** The R2 object key of a photo's encrypted bytes. */
+/** The R2 object key of a photo or audio file's encrypted bytes. */
 export const photoObjectKey = (id: string) => `diary/photos/${id}`;
 
 /** Expired uploads purged on each save, so they stop counting toward the cap. */
 const PURGE_ON_SAVE = 20;
 
 /**
- * Encrypts a processed photo under the data key and stores it as pending
- * for connection `agent`: first a bounded batch of expired uploads is purged
- * (so they stop counting toward the cap; a cleanup that fails is logged and
- * left for the next save or the nightly backup, never in the way of this
- * one), then its record (which enforces the diary's cap and the
- * connection's daily budget), then its bytes. A photo no entry claims within
- * the hour is purged later, bytes and all. Throws when Redis or R2 fails to
- * store it.
+ * Encrypts a photo or audio file under the data key, bound to its id, and
+ * stores it as pending for connection `agent`: first a bounded batch of
+ * expired uploads is purged (so they stop
+ * counting toward the cap; a cleanup that fails is logged and left for the
+ * next save or the nightly backup, never in the way of this one), then its
+ * record (which enforces the diary's cap and the connection's daily budget),
+ * then its bytes. A file no entry claims within the hour is purged later,
+ * bytes and all. `w` and `h` are 0 for audio. The type picks the sealing
+ * label (audioAad or photoAad), so the two can never disagree.
+ *
+ * When the R2 write fails the answer is `storage`: the object is deleted in
+ * case the write landed after all, then the record dropped
+ * (dropPendingPhoto: pending entry, byte count and budget go with it). When
+ * either step fails (swallowed), the record stays pending so the purge,
+ * after PHOTO_PENDING_MS plus 5 minutes, deletes the object before it
+ * forgets the record; its bytes count toward the diary's cap until then,
+ * but the connection's budget is given back at once (releasePhotoBudget).
+ * Throws when Redis fails before the write.
  */
-export async function savePhoto(
+export async function savePhoto<T extends DiaryPhotoType | DiaryAudioType>(
   storage: PhotoStorage,
   key: CryptoKey,
-  photo: ProcessedPhoto,
+  file: { bytes: Uint8Array<ArrayBuffer>; t: T; w: number; h: number },
   agent: string
 ): Promise<
-  | { ok: true; ref: DiaryPhotoRef }
-  | { ok: false; why: 'full' | 'budget' | 'uninitialized' }
+  | { ok: true; ref: { id: string; t: T; w: number; h: number } }
+  | { ok: false; why: 'full' | 'budget' | 'uninitialized' | 'storage' }
 > {
   const now = Date.now();
   const cleanup = await purgeStalePhotos(storage, now, PURGE_ON_SAVE, {
@@ -299,23 +331,97 @@ export async function savePhoto(
   }).catch(() => null);
   if (!cleanup || cleanup.failed > 0) console.error('[diary] photo cleanup failed');
   const id = newEntryId();
-  const body = await sealBytes(key, photo.bytes, photoAad(id));
-  const { t, w, h } = photo;
+  const aad = isAudioType(file.t) ? audioAad(id) : photoAad(id);
+  const body = await sealBytes(key, file.bytes, aad);
+  const { t, w, h } = file;
   const added = await addPendingPhoto(id, { b: body.length, t, w, h, at: now }, agent);
   if (added === 'exists') throw new Error('photo id taken');
   if (added !== 'added') return { ok: false, why: added };
-  await storage.client.send(
-    new PutObjectCommand({
-      Bucket: storage.bucket,
-      Key: photoObjectKey(id),
-      Body: body,
-      ContentType: 'application/octet-stream',
-    })
-  );
+  const object = { Bucket: storage.bucket, Key: photoObjectKey(id) };
+  try {
+    await storage.client.send(
+      new PutObjectCommand({
+        ...object,
+        Body: body,
+        ContentType: 'application/octet-stream',
+      })
+    );
+  } catch (err) {
+    // The object goes first, in case the write landed after all; only then
+    // the record, so no object is ever left without one. When the delete
+    // fails, the record stays pending and the purge deletes the object
+    // before it forgets the record.
+    const deleted = await storage.client
+      .send(new DeleteObjectCommand(object))
+      .then(() => true)
+      .catch(() => false);
+    const dropped = deleted && (await dropPendingPhoto(id, agent).catch(() => false));
+    if (!dropped) await releasePhotoBudget(id, body.length, agent).catch(() => false);
+    console.error(
+      `[diary] file store failed (${err instanceof Error ? err.name : typeof err})`
+    );
+    return { ok: false, why: 'storage' };
+  }
   return { ok: true, ref: { id, t, w, h } };
 }
 
-/** A photo's encrypted bytes as a stream, or null when the object is missing. */
+/**
+ * Undoes the pending photos and audio files `ids` of connection `agent`, as
+ * when the entry they were stored for is refused. The objects of those still
+ * pending go first, in one quiet DeleteObjects call; then the records of
+ * those deleted are dropped (dropPendingPhoto), so no object is ever left
+ * without a record. A file an entry claimed is left alone: these ids were
+ * never shown to anyone, so only the refused call's own entry could have
+ * claimed them, and it has answered by now. Never throws: a failure is
+ * logged, and a record left behind keeps counting toward the diary's cap
+ * until it is purged with the other expired uploads, its object deleted
+ * first; the connection's budget is given back at once (releasePhotoBudget).
+ */
+export async function discardPending(
+  storage: PhotoStorage,
+  ids: string[],
+  agent: string
+): Promise<void> {
+  if (ids.length === 0) return;
+  let failed = false;
+  const records = await Promise.all(
+    ids.map((id) =>
+      pendingPhoto(id).catch(() => {
+        failed = true;
+        return null;
+      })
+    )
+  );
+  const pending = ids.flatMap((id, i) => {
+    const record = records[i];
+    return record ? [{ id, b: record.b }] : [];
+  });
+  if (pending.length > 0) {
+    const sent = await storage.client
+      .send(
+        new DeleteObjectsCommand({
+          Bucket: storage.bucket,
+          Delete: {
+            Objects: pending.map(({ id }) => ({ Key: photoObjectKey(id) })),
+            Quiet: true,
+          },
+        })
+      )
+      .catch(() => null);
+    const refused = new Set(sent?.Errors?.map((error) => error.Key));
+    await Promise.all(
+      pending.map(async ({ id, b }) => {
+        const deleted = sent !== null && !refused.has(photoObjectKey(id));
+        if (deleted && (await dropPendingPhoto(id, agent).catch(() => false))) return;
+        failed = true;
+        await releasePhotoBudget(id, b, agent).catch(() => false);
+      })
+    );
+  }
+  if (failed) console.error('[diary] discarding files failed');
+}
+
+/** A photo or audio file's encrypted bytes as a stream, or null when the object is missing. */
 export async function readPhotoObject(
   storage: PhotoStorage,
   id: string
@@ -336,7 +442,7 @@ export async function readPhotoObject(
 const DELETE_BATCH = 1000;
 
 /**
- * Purges up to `limit` stale photos at `now` (and as many trashed ones, with
+ * Purges up to `limit` stale photos and audio files at `now` (and as many trashed ones, with
  * `trash`): their R2 objects first, in DeleteObjects batches, then the
  * records of those whose object is gone, by a script that re-checks each is
  * still stale. A photo whose delete failed keeps its record and is tried

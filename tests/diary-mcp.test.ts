@@ -1,8 +1,9 @@
 // The agent link (app/api/diary/mcp/**, lib/diary/agent.ts): an MCP server
 // over streamable HTTP that adds, reads, searches and deletes diary entries,
-// with photos, driven against the in-memory Upstash and R2 fakes with a real
-// diary built from the real crypto. Photo links never reach the network: the
-// download's DNS and HTTP are mocked (lib/diary/fetch-photo.ts photoTransport).
+// with photos and audio, driven against the in-memory Upstash and R2 fakes
+// with a real diary built from the real crypto. Photo and audio links never
+// reach the network: the download's DNS and HTTP are mocked
+// (lib/diary/fetch-photo.ts photoTransport). Audio is synthetic bytes only.
 // Outside production the diary is http://diary.localhost.
 import { afterEach, beforeEach, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -13,9 +14,11 @@ import { setR2 } from '@/tests/fakes/r2';
 import { setRedis } from '@/tests/fakes/redis';
 import { FakeR2 } from '@/tests/helpers/fake-r2';
 import { FakeRedis } from '@/tests/helpers/fake-upstash';
+import { oggOpus, oggVorbis } from '@/tests/helpers/audio-fixtures';
 import {
   agentSecretHash,
   agentWrapId,
+  audioAad,
   entryAad,
   generateRecoveryKeyPair,
   importDataKey,
@@ -31,8 +34,13 @@ import {
   wrapForPasskey,
   wrapForRecovery,
 } from '@/lib/diary/crypto.mjs';
-import { DIARY_AGENT_BODY_MAX, DIARY_PHOTO_UPLOAD_MAX } from '@/lib/validation';
+import {
+  DIARY_AGENT_BODY_MAX,
+  DIARY_AUDIO_UPLOAD_MAX,
+  DIARY_PHOTO_UPLOAD_MAX,
+} from '@/lib/validation';
 import { isoIn } from '@/lib/diary/day';
+import { NOT_AUDIO } from '@/lib/diary/audio';
 
 const fake = new FakeRedis();
 const r2 = new FakeR2();
@@ -48,6 +56,8 @@ const pathRoute = await import('@/app/api/diary/mcp/[token]/route');
 const headerRoute = await import('@/app/api/diary/mcp/route');
 const pathPhotosRoute = await import('@/app/api/diary/mcp/[token]/photos/route');
 const headerPhotosRoute = await import('@/app/api/diary/mcp/photos/route');
+const pathAudioRoute = await import('@/app/api/diary/mcp/[token]/audio/route');
+const headerAudioRoute = await import('@/app/api/diary/mcp/audio/route');
 const store = await import('@/lib/diary/store');
 const { oneAtATime, PHOTO_QUEUE_WAITING_MAX, processPhoto } =
   await import('@/lib/diary/photos');
@@ -188,6 +198,7 @@ type Entry = {
   text?: string;
   unreadable?: boolean;
   photos?: number;
+  audio?: number;
 };
 const entriesOf = (r: ToolResult) => r.structuredContent?.entries as Entry[];
 
@@ -864,23 +875,28 @@ async function jpeg(width = 64, height = 48): Promise<Buffer> {
 }
 
 type Upload = {
+  /** Which endpoint: `<link>/photos` (the default) or `<link>/audio`. */
+  kind?: 'photo' | 'audio';
   token?: string;
   bearer?: boolean;
   contentType?: string;
+  origin?: string;
   /** The content-length header; null streams the body with none. */
   length?: string | null;
 };
 
-/** POSTs raw bytes to the link's photo upload endpoint. */
+/** POSTs raw bytes to the link's photo or audio upload endpoint. */
 async function upload(bytes: Uint8Array, u: Upload = {}) {
   const token = u.token ?? diary.token;
+  const audio = u.kind === 'audio';
   const headers = new Headers({
     host: HOST,
     'x-vercel-forwarded-for': '203.0.113.9',
-    'content-type': u.contentType ?? 'image/jpeg',
+    'content-type': u.contentType ?? (audio ? 'audio/ogg' : 'image/jpeg'),
   });
   if (u.length !== null) headers.set('content-length', u.length ?? String(bytes.length));
   if (u.bearer) headers.set('authorization', `Bearer ${token}`);
+  if (u.origin) headers.set('origin', u.origin);
   const data = new Uint8Array(bytes);
   const body =
     u.length === null
@@ -893,16 +909,20 @@ async function upload(bytes: Uint8Array, u: Upload = {}) {
           },
         })
       : data;
-  const path = u.bearer ? '/api/diary/mcp/photos' : `/api/diary/mcp/${token}/photos`;
+  const leaf = audio ? 'audio' : 'photos';
+  const path = u.bearer ? `/api/diary/mcp/${leaf}` : `/api/diary/mcp/${token}/${leaf}`;
   const req = new NextRequest(`http://${HOST}${path}`, {
     method: 'POST',
     headers,
     body,
     duplex: 'half',
   });
+  const [headerRoute, pathRoute] = audio
+    ? [headerAudioRoute, pathAudioRoute]
+    : [headerPhotosRoute, pathPhotosRoute];
   const res = u.bearer
-    ? await headerPhotosRoute.POST(req)
-    : await pathPhotosRoute.POST(req, { params: Promise.resolve({ token }) });
+    ? await headerRoute.POST(req)
+    : await pathRoute.POST(req, { params: Promise.resolve({ token }) });
   return {
     status: res.status,
     retryAfter: res.headers.get('retry-after'),
@@ -1102,11 +1122,16 @@ test('upload refusals: not an image, too large, wrong type, bad token, rate', as
   limiter.answer = (prefix) => ({ success: prefix !== 'diary-agent-photo' });
   const limited = await upload(await jpeg());
   assert.equal(limited.status, 429);
+  // The hourly limit is shared with audio, and says so.
+  assert.deepEqual(limited.json, { error: 'too many files' });
   const linked = await tool('add_entry', {
     photos: [{ url: 'https://photos.example/a.jpg' }],
   });
   assert.equal(linked.isError, true);
-  assert.match(linked.content[0].text, /Too many photos/);
+  assert.equal(
+    linked.content[0].text,
+    'Too many files: at most 60 photos and audio files an hour. Try again later. Nothing was saved.'
+  );
   resetLimiter();
 
   // One stored photo: the octet-stream upload.
@@ -1207,13 +1232,13 @@ test('one connection stores at most 1 GiB of photos in 24 hours', async () => {
   );
   const up = await upload(await jpeg());
   assert.equal(up.status, 429);
-  assert.deepEqual(up.json, { error: 'daily photo budget used up' });
+  assert.deepEqual(up.json, { error: 'daily storage budget used up' });
   serveLinks(await jpeg());
   const linked = await tool('add_entry', {
     photos: [{ url: 'https://photos.example/a.jpg' }],
   });
   assert.equal(linked.isError, true);
-  assert.match(linked.content[0].text, /1 GiB of photos in the last 24 hours/);
+  assert.match(linked.content[0].text, /1 GiB of photos and audio in the last 24 hours/);
   assert.equal(r2.puts.length, 0);
 
   // A day after that upload, its bytes no longer count.
@@ -1321,4 +1346,428 @@ test('the instructions and add_entry explain photos', async () => {
   assert.match(add.description, /photos/);
   assert.ok(add.inputSchema.properties.photos);
   assert.deepEqual(add.inputSchema.required ?? [], []);
+});
+
+// --- audio ----------------------------------------------------------------------
+
+const STORE_FAILED = {
+  error: 'could not store the file; nothing was saved, try again in a few minutes',
+};
+
+/** The bytes R2 holds for a stored file id. */
+function storedObject(id: string): Uint8Array<ArrayBuffer> {
+  const body = r2.objects.get(`${BUCKET}/diary/photos/${id}`);
+  assert.ok(body, `no object for ${id}`);
+  return body;
+}
+
+/** Every link answers what `served` maps its URL to, from a public address. */
+function serveByUrl(served: Record<string, Uint8Array>) {
+  mock.method(photoTransport, 'resolve', async () => [
+    { address: '93.184.215.14', family: 4 },
+  ]);
+  mock.method(photoTransport, 'get', async (url: URL) => {
+    const bytes = served[url.href];
+    assert.ok(bytes, `nothing served at ${url.href}`);
+    return {
+      status: 200,
+      location: null,
+      length: null,
+      body: (async function* () {
+        yield bytes;
+      })(),
+      cancel: () => {},
+    };
+  });
+}
+
+/** What Redis holds for stored files: records, pending, bytes and this link's budget. */
+function fileState() {
+  return {
+    records: [...(fake.hashes.get('diary:photos')?.keys() ?? [])],
+    pending: [...(fake.zsets.get('diary:photo-pending')?.keys() ?? [])],
+    bytes: Number(fake.strings.get('diary:photo-bytes') ?? 0),
+    budget: [...(fake.zsets.get(`diary:photo-budget:${diary.id}`)?.keys() ?? [])],
+  };
+}
+
+const NOTHING_STORED = { records: [], pending: [], bytes: 0, budget: [] };
+
+test('a voice note uploaded under any audio type is stored byte for byte, sealed as audio', async () => {
+  const input = oggOpus();
+  for (const contentType of [
+    'audio/ogg',
+    'audio/opus',
+    'application/ogg',
+    'application/octet-stream',
+  ]) {
+    r2.reset();
+    const up = await upload(input, { kind: 'audio', contentType });
+    assert.equal(up.status, 201, contentType);
+    assert.deepEqual(Object.keys(up.json).sort(), ['audio', 'expires_in']);
+    assert.equal(up.json.expires_in, 3600);
+    const id = String(up.json.audio);
+    assert.match(id, /^[A-Za-z0-9_-]{16}$/);
+
+    // R2 holds ciphertext that opens, under the audio label only, to the input.
+    const [put] = r2.puts;
+    assert.equal(put.Key, `diary/photos/${id}`);
+    assert.equal(put.ContentType, 'application/octet-stream');
+    const body = Buffer.from(storedObject(id));
+    assert.ok(!body.includes('OggS') && !body.includes('OpusHead'), contentType);
+    assert.deepEqual(
+      Buffer.from(await openBytes(diary.key, body, audioAad(id))),
+      Buffer.from(input)
+    );
+    await assert.rejects(openBytes(diary.key, body, photoAad(id)));
+    assert.equal((await store.pendingPhoto(id))?.t, 'audio/ogg');
+
+    const added = await tool('add_entry', { audio: [{ upload: id }] });
+    assert.equal(added.isError, undefined, added.content[0].text);
+    assert.match(added.content[0].text, /^Saved for .* with 1 audio file \(id /);
+    assert.equal(added.structuredContent?.audio, 1);
+    assert.equal(added.structuredContent?.photos, 0);
+    assert.equal(await store.pendingPhoto(id), null);
+    assert.ok(await store.livePhoto(id));
+  }
+  const entries = await store.allEntries();
+  assert.equal(entries.length, 4);
+  const [first] = entries;
+  const plain = JSON.parse(await open(diary.key, first, entryAad(first.id)));
+  assert.equal(plain.text, '');
+  assert.equal(plain.photos, undefined);
+  assert.deepEqual(Object.keys(plain.audio[0]).sort(), ['id', 't']);
+  assert.equal(plain.audio[0].t, 'audio/ogg');
+});
+
+test('a voice note linked as .ogg or .opus is downloaded and stored byte for byte', async () => {
+  const input = oggOpus();
+  serveByUrl({
+    'https://files.example/voice.ogg': input,
+    'https://files.example/voice.opus': input,
+  });
+  const added = await tool('add_entry', {
+    text: 'listen',
+    audio: [
+      { url: 'https://files.example/voice.ogg' },
+      { url: 'https://files.example/voice.opus' },
+    ],
+  });
+  assert.equal(added.isError, undefined, added.content[0].text);
+  assert.match(added.content[0].text, / with 2 audio files \(id /);
+  const plain = await onlyEntryPlain();
+  assert.equal(plain.audio.length, 2);
+  for (const { id, t } of plain.audio) {
+    assert.equal(t, 'audio/ogg');
+    assert.deepEqual(
+      Buffer.from(await openBytes(diary.key, storedObject(id), audioAad(id))),
+      Buffer.from(input)
+    );
+    assert.equal((await store.livePhoto(id))?.t, 'audio/ogg');
+  }
+});
+
+test('reads count photos and audio files, never carry them', async () => {
+  const photo = String((await upload(await jpeg())).json.photo);
+  const audio: string[] = [];
+  for (let i = 0; i < 2; i++) {
+    audio.push(String((await upload(oggOpus(), { kind: 'audio' })).json.audio));
+  }
+  const added = await tool('add_entry', {
+    text: 'all of it',
+    photos: [{ upload: photo }],
+    audio: audio.map((upload) => ({ upload })),
+  });
+  assert.equal(added.isError, undefined, added.content[0].text);
+  assert.match(added.content[0].text, / with 1 photo and 2 audio files \(id /);
+  const onlyAudio = String((await upload(oggOpus(), { kind: 'audio' })).json.audio);
+  mock.timers.setTime(NOW + 60_000);
+  const alone = await tool('add_entry', { audio: [{ upload: onlyAudio }] });
+  assert.equal(alone.isError, undefined, alone.content[0].text);
+
+  for (const read of [
+    await tool('read_entries'),
+    await tool('search_entries', { query: 'all of it' }),
+  ]) {
+    assert.match(
+      read.content[0].text,
+      /via instinct \(1 photo, 2 audio files\)\n {2}all of it/
+    );
+    assert.equal(entriesOf(read)[0].audio, 2);
+    const all = JSON.stringify(read);
+    for (const id of [photo, ...audio, onlyAudio]) {
+      assert.ok(!all.includes(id), 'a read names no file');
+    }
+    assert.ok(!all.includes('OggS') && all.length < 2_000, 'a read carries no bytes');
+  }
+  assert.match(
+    (await tool('read_entries')).content[0].text,
+    /via instinct \(1 audio file\)$/m
+  );
+});
+
+test('five audio files, or one upload in both lists, are refused before any work', async () => {
+  const five = Array.from({ length: 5 }, () => ({ upload: newEntryId() }));
+  const one = newEntryId();
+  for (const args of [
+    { text: 'many', audio: five },
+    { audio: [] },
+    { photos: [{ upload: one }], audio: [{ upload: one }] },
+  ]) {
+    const r = await tool('add_entry', args);
+    assert.equal(r.isError, true, JSON.stringify(args));
+    assert.match(r.content[0].text, /^Invalid arguments/);
+  }
+  assert.deepEqual(await store.allEntries(), []);
+});
+
+test('a photo upload in "audio" and an audio upload in "photos" are refused', async () => {
+  const photo = String((await upload(await jpeg())).json.photo);
+  const audio = String((await upload(oggOpus(), { kind: 'audio' })).json.audio);
+  const swapped = await tool('add_entry', { audio: [{ upload: photo }] });
+  assert.equal(swapped.isError, true);
+  assert.equal(
+    swapped.content[0].text,
+    `Audio 1: upload ${photo} is a photo; pass it in "photos". Nothing was saved.`
+  );
+  const reverse = await tool('add_entry', { photos: [{ upload: audio }] });
+  assert.equal(reverse.isError, true);
+  assert.equal(
+    reverse.content[0].text,
+    `Photo 1: upload ${audio} is an audio file; pass it in "audio". Nothing was saved.`
+  );
+  assert.deepEqual(await store.allEntries(), []);
+  // Both still wait for an entry that lists them under the right kind.
+  assert.ok(await store.pendingPhoto(photo));
+  assert.ok(await store.pendingPhoto(audio));
+  const right = await tool('add_entry', {
+    photos: [{ upload: photo }],
+    audio: [{ upload: audio }],
+  });
+  assert.equal(right.isError, undefined, right.content[0].text);
+});
+
+test('audio upload refusals: kind, type, size, origin, token, expiry', async () => {
+  const jpg = await upload(await jpeg(), { kind: 'audio', contentType: 'audio/ogg' });
+  assert.equal(jpg.status, 415);
+  assert.deepEqual(jpg.json, { error: NOT_AUDIO });
+  const vorbis = await upload(oggVorbis(), { kind: 'audio' });
+  assert.equal(vorbis.status, 415);
+  const asImage = await upload(await jpeg(), {
+    kind: 'audio',
+    contentType: 'image/jpeg',
+  });
+  assert.equal(asImage.status, 415);
+  assert.deepEqual(asImage.json, { error: 'expected an audio file' });
+  const text = await upload(oggOpus(), { kind: 'audio', contentType: 'text/plain' });
+  assert.equal(text.status, 415);
+  const oggAsPhoto = await upload(oggOpus(), { contentType: 'application/octet-stream' });
+  assert.equal(oggAsPhoto.status, 415);
+
+  fake.calls.length = 0;
+  const declared = await upload(Buffer.from('x'), {
+    kind: 'audio',
+    length: String(DIARY_AUDIO_UPLOAD_MAX + 1),
+  });
+  assert.equal(declared.status, 413);
+  assert.deepEqual(fake.calls, [], 'refused before the token lookup');
+  const big = Buffer.concat([oggOpus(), Buffer.alloc(DIARY_AUDIO_UPLOAD_MAX)]);
+  const streamed = await upload(big, { kind: 'audio', length: null });
+  assert.equal(streamed.status, 413);
+
+  const browser = await upload(oggOpus(), {
+    kind: 'audio',
+    origin: 'https://evil.example',
+  });
+  assert.equal(browser.status, 403);
+  const wrong = await upload(oggOpus(), {
+    kind: 'audio',
+    token: `${diary.id}.${'A'.repeat(43)}`,
+  });
+  assert.equal(wrong.status, 404);
+  assert.equal(r2.puts.length, 0);
+  assert.deepEqual(fileState(), NOTHING_STORED);
+
+  const bearer = await upload(oggOpus(), { kind: 'audio', bearer: true });
+  assert.equal(bearer.status, 201);
+
+  mock.timers.setTime(NOW + 91 * DAY_MS);
+  const expired = await upload(oggOpus(), { kind: 'audio' });
+  assert.equal(expired.status, 410);
+  assert.match(String(expired.json.error), /expired after 90 days/);
+});
+
+test('the audio upload path answers POST alone, so a GET is 405', () => {
+  for (const route of [pathAudioRoute, headerAudioRoute]) {
+    assert.deepEqual(
+      Object.keys(route).filter((name) => /^[A-Z]+$/.test(name)),
+      ['POST']
+    );
+  }
+});
+
+test('photos and audio share the hourly limit and the daily budget', async () => {
+  limiter.answer = (prefix) => ({ success: prefix !== 'diary-agent-photo' });
+  const limited = await upload(oggOpus(), { kind: 'audio' });
+  assert.equal(limited.status, 429);
+  assert.deepEqual(limited.json, { error: 'too many files' });
+  serveLinks(oggOpus());
+  const linked = await tool('add_entry', {
+    audio: [{ url: 'https://files.example/voice.ogg' }],
+  });
+  assert.equal(linked.isError, true);
+  assert.equal(
+    linked.content[0].text,
+    'Too many files: at most 60 photos and audio files an hour. Try again later. Nothing was saved.'
+  );
+  resetLimiter();
+
+  // A connection that stored nearly 1 GiB of photos may store no more audio.
+  const GiB = 1024 ** 3;
+  fake.zsets.set(
+    `diary:photo-budget:${diary.id}`,
+    new Map([[`${newEntryId()}:${GiB - 100}`, NOW - 1_000]])
+  );
+  const up = await upload(oggOpus(), { kind: 'audio' });
+  assert.equal(up.status, 429);
+  assert.deepEqual(up.json, { error: 'daily storage budget used up' });
+  const byLink = await tool('add_entry', {
+    audio: [{ url: 'https://files.example/voice.ogg' }],
+  });
+  assert.equal(byLink.isError, true);
+  assert.equal(
+    byLink.content[0].text,
+    'This connection has stored 1 GiB of photos and audio in the last 24 hours. Try again tomorrow. Nothing was saved.'
+  );
+  assert.equal(r2.puts.length, 0);
+});
+
+test('the 5 GiB cap refuses audio, uploaded or linked', async () => {
+  fake.strings.set('diary:photo-bytes', String(store.DIARY_PHOTO_BYTES_MAX - 10));
+  const up = await upload(oggOpus(), { kind: 'audio' });
+  assert.equal(up.status, 409);
+  assert.deepEqual(up.json, { error: 'no room for more audio' });
+  serveLinks(oggOpus());
+  const linked = await tool('add_entry', {
+    audio: [{ url: 'https://files.example/voice.ogg' }],
+  });
+  assert.equal(linked.isError, true);
+  assert.match(linked.content[0].text, /^The diary has no room for more audio\./);
+  assert.equal(r2.puts.length, 0);
+});
+
+test('delete_entry moves the entry’s audio to the trash, bytes and all', async () => {
+  const audio = String((await upload(oggOpus(), { kind: 'audio' })).json.audio);
+  const { id } = (await tool('add_entry', { audio: [{ upload: audio }] }))
+    .structuredContent as Entry;
+  const stored = Number(fake.strings.get('diary:photo-bytes'));
+  assert.ok(stored > oggOpus().length);
+  assert.equal((await tool('delete_entry', { id })).isError, undefined);
+  assert.equal(await store.livePhoto(audio), null);
+  assert.equal(fake.zsets.get('diary:photo-trash')?.get(audio), NOW);
+  assert.equal(Number(fake.strings.get('diary:photo-bytes')), 0);
+  assert.equal(Number(fake.strings.get('diary:photo-trash-bytes')), stored);
+});
+
+test('a file store that fails leaves nothing behind, uploaded or linked', async () => {
+  mock.method(console, 'error', () => {});
+  serveByUrl({
+    'https://files.example/voice.ogg': oggOpus(),
+    'https://files.example/a.jpg': await jpeg(),
+  });
+  r2.putsFail = true;
+  try {
+    for (const [bytes, kind] of [
+      [oggOpus(), 'audio'],
+      [await jpeg(), 'photo'],
+    ] as const) {
+      const up = await upload(bytes, { kind });
+      assert.equal(up.status, 503, kind);
+      assert.deepEqual(up.json, STORE_FAILED);
+      assert.deepEqual(fileState(), NOTHING_STORED, kind);
+    }
+    for (const args of [
+      { audio: [{ url: 'https://files.example/voice.ogg' }] },
+      { photos: [{ url: 'https://files.example/a.jpg' }] },
+    ]) {
+      const r = await tool('add_entry', args);
+      assert.equal(r.isError, true);
+      assert.equal(
+        r.content[0].text,
+        'The diary could not store the file right now. Try again in a few minutes. Nothing was saved.'
+      );
+      assert.deepEqual(fileState(), NOTHING_STORED);
+    }
+  } finally {
+    r2.putsFail = false;
+  }
+  assert.deepEqual(await store.allEntries(), []);
+  assert.equal(r2.objects.size, 0);
+});
+
+test('a refused entry leaves nothing of the files its links stored', async () => {
+  serveByUrl({
+    'https://files.example/a.jpg': await jpeg(),
+    'https://files.example/one.ogg': oggOpus(),
+    'https://files.example/two.ogg': Buffer.from('<!doctype html><p>hello'),
+  });
+  const refused = await tool('add_entry', {
+    photos: [{ url: 'https://files.example/a.jpg' }],
+    audio: [
+      { url: 'https://files.example/one.ogg' },
+      { url: 'https://files.example/two.ogg' },
+    ],
+  });
+  assert.equal(refused.isError, true);
+  assert.equal(
+    refused.content[0].text,
+    `Audio 2: the link is ${NOT_AUDIO}. Nothing was saved.`
+  );
+  assert.deepEqual(fileState(), NOTHING_STORED);
+  assert.equal(r2.objects.size, 0);
+
+  // The entry itself refused: a full diary keeps none of the linked files.
+  fake.strings.set('diary:bytes', String(store.DIARY_BYTES_MAX));
+  const full = await tool('add_entry', {
+    audio: [{ url: 'https://files.example/one.ogg' }],
+  });
+  assert.equal(full.isError, true);
+  assert.equal(full.content[0].text, 'The diary is full; nothing was saved.');
+  assert.deepEqual(fileState(), NOTHING_STORED);
+  assert.equal(r2.objects.size, 0);
+  assert.deepEqual(await store.allEntries(), []);
+});
+
+test('without R2 an entry with audio is refused, and the audio upload is 503', async () => {
+  delete process.env.R2_BACKUP_BUCKET_NAME;
+  const up = await upload(oggOpus(), { kind: 'audio' });
+  assert.equal(up.status, 503);
+  assert.deepEqual(up.json, { error: 'audio unavailable' });
+  const r = await tool('add_entry', { audio: [{ upload: newEntryId() }] });
+  assert.equal(r.isError, true);
+  assert.match(r.content[0].text, /cannot store audio/);
+});
+
+test('the instructions and add_entry ask for the audio file itself, never a transcript', async () => {
+  const get = await send({ method: 'GET' });
+  assert.match(get.body, /Audio \(voice notes\)/);
+  assert.match(get.body, /never a transcript/);
+  assert.match(get.body, /WhatsApp voice notes are Ogg Opus/);
+  assert.match(
+    get.body,
+    /curl -s '<this link>\/audio' -H 'Content-Type: audio\/ogg' --data-binary @voice\.ogg/
+  );
+  assert.match(get.body, /\{"audio": "<id>"\}/);
+  const bearer = await send({ method: 'GET', bearer: true });
+  assert.match(bearer.body, /'<this endpoint>\/audio' -H 'Authorization: Bearer/);
+  const list = await rpc('tools/list');
+  const add = list.json.result.tools.find(
+    (t: { name: string }) => t.name === 'add_entry'
+  );
+  assert.match(add.description, /audio/);
+  assert.match(add.description, /only the owner can listen/i);
+  const { text, audio } = add.inputSchema.properties;
+  assert.match(text.description, /Never a transcript of an audio file\.$/);
+  assert.match(audio.description, /Never a transcript instead\.$/);
+  assert.equal(audio.maxItems, 4);
 });

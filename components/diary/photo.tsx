@@ -6,7 +6,8 @@
 // load only once their entry comes near the screen.
 
 import { useEffect, useRef, useState } from 'react';
-import { openBytes, photoAad } from '@/lib/diary/crypto.mjs';
+import { readSealed, useNear } from '@/components/diary/sealed';
+import { photoAad } from '@/lib/diary/crypto.mjs';
 import type { DiaryPhotoRef } from '@/lib/diary/schema';
 import { FOCUS_RING } from '@/lib/styles';
 
@@ -16,15 +17,6 @@ type Tile =
   /** The browser can't show it (HEIC outside Safari): saved instead. */
   | { kind: 'download'; url: string }
   | { kind: 'failed' };
-
-/** The photo's plain bytes, or 'ended' when the session is gone. */
-async function readPhoto(key: CryptoKey, photo: DiaryPhotoRef): Promise<Blob | 'ended'> {
-  const res = await fetch(`/api/diary/photos/${encodeURIComponent(photo.id)}`);
-  if (res.status === 401) return 'ended';
-  if (!res.ok) throw new Error(String(res.status));
-  const body = new Uint8Array(await res.arrayBuffer());
-  return new Blob([await openBytes(key, body, photoAad(photo.id))], { type: photo.t });
-}
 
 const TILE =
   'relative block aspect-4/3 w-full overflow-hidden rounded-lg bg-gray-100 dark:bg-zinc-900';
@@ -44,26 +36,11 @@ export function EntryPhotos({
   const grid = useRef<HTMLDivElement>(null);
   const openers = useRef<(HTMLButtonElement | null)[]>([]);
   const dialog = useRef<HTMLDialogElement>(null);
-  const [near, setNear] = useState(false);
+  const near = useNear(grid);
   const [tiles, setTiles] = useState<Tile[]>(() =>
     photos.map(() => ({ kind: 'loading' }))
   );
   const [opened, setOpened] = useState<number | null>(null);
-
-  useEffect(() => {
-    const el = grid.current;
-    if (!el) return;
-    const watch = new IntersectionObserver(
-      (seen) => {
-        if (!seen.some((s) => s.isIntersecting)) return;
-        setNear(true);
-        watch.disconnect();
-      },
-      { rootMargin: '600px 0px' }
-    );
-    watch.observe(el);
-    return () => watch.disconnect();
-  }, []);
 
   useEffect(() => {
     if (!near) return;
@@ -72,7 +49,12 @@ export function EntryPhotos({
     const settle = (i: number, tile: Tile) =>
       setTiles((all) => all.map((t, j) => (j === i ? tile : t)));
     photos.forEach((photo, i) => {
-      readPhoto(dataKey, photo).then(
+      readSealed(
+        dataKey,
+        `/api/diary/photos/${encodeURIComponent(photo.id)}`,
+        photoAad(photo.id),
+        photo.t
+      ).then(
         (blob) => {
           if (!live) return;
           if (blob === 'ended') return onExpired();

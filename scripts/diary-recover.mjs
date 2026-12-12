@@ -2,9 +2,11 @@
 // Opens the diary without a passkey (docs/diary.md, "Recovery"): decrypts a
 // backup (export v2) with the recovery private key alone and writes one
 // Markdown file per day, each entry under its time and "via" label, its
-// photos written next to the day files and linked from their entry.
+// audio files and photos written next to the day files and linked from their
+// entry (audio first, as the page shows them).
 //
-//   node scripts/diary-recover.mjs <export.json> <out-dir> [--tz <IANA zone>] [--photos <dir>]
+//   node scripts/diary-recover.mjs <export.json> <out-dir> [--tz <IANA zone>]
+//     [--photos <dir of photo and audio objects>]
 //
 // Days and times are in --tz, by default this machine's zone. Plain `node`
 // (24.x, engines) strips the types of the lib/diary .ts modules it imports.
@@ -13,12 +15,15 @@
 // CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID injected by `secrets run`:
 //   npx --yes wrangler@4.169.1 r2 object get <backup bucket>/backups/diary-<date>.json \
 //     --remote --file /tmp/diary.json
-// Photos are separate objects in the same bucket, still encrypted. For each
-// `id` in the export's `photos` records, fetch it into one dir under its id:
+// Photos and audio files are separate objects in the same bucket, still
+// encrypted, both under diary/photos/. For each `id` in the export's `photos`
+// records (a record of an audio type is an audio file), fetch it into one dir
+// under its id:
 //   npx --yes wrangler@4.169.1 r2 object get <backup bucket>/diary/photos/<id> \
 //     --remote --file /tmp/diary-photos/<id>
-// and pass that dir as --photos. A photo absent from it is counted, not fatal;
-// without --photos the entries still come back, each photo noted by id.
+// and pass that dir as --photos. A photo or audio file absent from it is
+// counted, not fatal; without --photos the entries still come back, each photo
+// or audio file noted by id. Audio comes back byte for byte as uploaded.
 //
 // Run it only through the secrets catalog, so the private key never reaches a
 // terminal, a file or a log: `secrets run` with env
@@ -44,6 +49,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
+  audioAad,
   entryAad,
   importDataKey,
   open,
@@ -52,12 +58,12 @@ import {
   unwrapWithRecovery,
 } from '../lib/diary/crypto.mjs';
 import { DAY_RE, dayIn, formatDay, formatTime, isTimeZone } from '../lib/diary/day.ts';
-import { diaryEntryPlainSchema } from '../lib/diary/schema.ts';
+import { DIARY_AUDIO_EXT, diaryEntryPlainSchema } from '../lib/diary/schema.ts';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 const USAGE =
-  'usage: node scripts/diary-recover.mjs <export.json> <out-dir> [--tz <zone>] [--photos <dir>]';
+  'usage: node scripts/diary-recover.mjs <export.json> <out-dir> [--tz <zone>] [--photos <dir of photo and audio objects>]';
 
 /** @type {Record<import('../lib/diary/schema.ts').DiaryPhotoType, string>} stored type → file extension */
 const PHOTO_EXT = {
@@ -74,8 +80,9 @@ const PHOTO_EXT = {
  *   read: (id: string) => Uint8Array<ArrayBuffer> | null,
  *   write: (file: string, bytes: Uint8Array) => void,
  * }} PhotoStore
- *   `read` gives a photo's encrypted object, or null when it is not there;
- *   `write` saves a decrypted photo under a file name next to the day files
+ *   `read` gives a photo or audio file's encrypted object, or null when it is
+ *   not there; `write` saves a decrypted one under a file name next to the day
+ *   files
  */
 
 /**
@@ -86,8 +93,8 @@ const PHOTO_EXT = {
  * }} exportObj
  * @param {JsonWebKey} privateJwk
  * @param {string} tz IANA zone the days and times are in
- * @param {PhotoStore} [store] where the photos come from and go; without it
- *   every photo is counted as missing
+ * @param {PhotoStore} [store] where the photos and audio files come from and
+ *   go; without it every one is counted as missing
  * @returns {Promise<{
  *   pages: { day: string, markdown: string }[],
  *   entries: number,
@@ -95,11 +102,15 @@ const PHOTO_EXT = {
  *   photos: number,
  *   missingPhotos: number,
  *   failedPhotos: string[],
+ *   audio: number,
+ *   missingAudio: number,
+ *   failedAudio: string[],
  * }>}
  *   one page per day, oldest first, each the whole file's text; `entries`
  *   counts the entries opened, `failed` names the ids that would not open;
  *   `photos` counts the photos written, `missingPhotos` those with no object,
- *   `failedPhotos` names those whose object would not open
+ *   `failedPhotos` names those whose object would not open; `audio`,
+ *   `missingAudio` and `failedAudio` say the same of the audio files
  */
 export async function recoverDiary(exportObj, privateJwk, tz, store) {
   if (exportObj.v !== 2) {
@@ -123,11 +134,38 @@ export async function recoverDiary(exportObj, privateJwk, tz, store) {
   const days = new Map();
   /** @type {string[]} */
   const failed = [];
-  /** @type {string[]} */
-  const failedPhotos = [];
+  const tally = {
+    photo: { written: 0, missing: 0, /** @type {string[]} */ failed: [] },
+    audio: { written: 0, missing: 0, /** @type {string[]} */ failed: [] },
+  };
+  /**
+   * Writes one photo or audio file and gives its line in the entry: a link,
+   * or a note that it was not recovered.
+   * @param {'photo' | 'audio'} kind
+   * @param {string} id
+   * @param {string} ext
+   */
+  const recoverFile = async (kind, id, ext) => {
+    const note = `_${kind} ${id} not recovered_`;
+    try {
+      const body = store ? store.read(id) : null;
+      if (!store || !body) {
+        tally[kind].missing++;
+        return note;
+      }
+      // The schema holds id to 16 base64url chars and t to the extension
+      // tables' keys, so this is a plain file name.
+      const file = `${id}.${ext}`;
+      const aad = kind === 'audio' ? audioAad(id) : photoAad(id);
+      store.write(file, await openBytes(key, body, aad));
+      tally[kind].written++;
+      return kind === 'audio' ? `[audio](${file})` : `![photo](${file})`;
+    } catch {
+      tally[kind].failed.push(String(id));
+      return note;
+    }
+  };
   let entries = 0;
-  let photos = 0;
-  let missingPhotos = 0;
   for (const entry of sorted) {
     try {
       // The day becomes a file name, so it comes only from the instant.
@@ -138,25 +176,11 @@ export async function recoverDiary(exportObj, privateJwk, tz, store) {
       );
       /** @type {string[]} */
       const lines = [];
+      for (const { id, t } of plain.audio ?? []) {
+        lines.push(await recoverFile('audio', id, DIARY_AUDIO_EXT[t]));
+      }
       for (const { id, t } of plain.photos ?? []) {
-        const note = `_photo ${id} not recovered_`;
-        try {
-          const body = store ? store.read(id) : null;
-          if (!store || !body) {
-            missingPhotos++;
-            lines.push(note);
-            continue;
-          }
-          // The schema holds id to 16 base64url chars and t to PHOTO_EXT's keys,
-          // so this is a plain file name.
-          const file = `${id}.${PHOTO_EXT[t]}`;
-          store.write(file, await openBytes(key, body, photoAad(id)));
-          photos++;
-          lines.push(`![photo](${file})`);
-        } catch {
-          failedPhotos.push(String(id));
-          lines.push(note);
-        }
+        lines.push(await recoverFile('photo', id, PHOTO_EXT[t]));
       }
       const blocks = [plain.text, lines.join('\n'), `_via ${plain.via}_`].filter(Boolean);
       const section = `\n## ${formatTime(entry.a, tz)}\n\n${blocks.join('\n\n')}\n`;
@@ -170,7 +194,17 @@ export async function recoverDiary(exportObj, privateJwk, tz, store) {
     day,
     markdown: `# ${formatDay(day)}\n${(days.get(day) ?? []).join('')}`,
   }));
-  return { pages, entries, failed, photos, missingPhotos, failedPhotos };
+  return {
+    pages,
+    entries,
+    failed,
+    photos: tally.photo.written,
+    missingPhotos: tally.photo.missing,
+    failedPhotos: tally.photo.failed,
+    audio: tally.audio.written,
+    missingAudio: tally.audio.missing,
+    failedAudio: tally.audio.failed,
+  };
 }
 
 /** The real path of p, even when its tail does not exist yet. @param {string} p */
@@ -288,6 +322,14 @@ async function main(args) {
         : `${result.missingPhotos} photos missing from ${photosDir}`
     );
   }
+  if (result.audio > 0) console.log(`recovered ${result.audio} audio files`);
+  if (result.missingAudio > 0) {
+    console.log(
+      photosDir === undefined
+        ? `${result.missingAudio} audio files not recovered; add them with --photos <dir>`
+        : `${result.missingAudio} audio files missing from ${photosDir}`
+    );
+  }
   let code = 0;
   if (result.failed.length > 0) {
     console.error(`${result.failed.length} entries failed: ${result.failed.join(', ')}`);
@@ -296,6 +338,12 @@ async function main(args) {
   if (result.failedPhotos.length > 0) {
     console.error(
       `${result.failedPhotos.length} photos failed: ${result.failedPhotos.join(', ')}`
+    );
+    code = 1;
+  }
+  if (result.failedAudio.length > 0) {
+    console.error(
+      `${result.failedAudio.length} audio files failed: ${result.failedAudio.join(', ')}`
     );
     code = 1;
   }

@@ -80,6 +80,10 @@ test('home page renders', async () => {
   const { page, pageErrors, consoleErrors } = await openPage();
   const res = await page.goto('/');
   assert.equal(res?.status(), 200);
+  // Only the diary page plays audio (from blob: URLs); the site's policy stays as it was.
+  const csp = res?.headers()['content-security-policy'] ?? '';
+  assert.match(csp, /default-src 'self'/);
+  assert.doesNotMatch(csp, /media-src/);
   await page.getByRole('heading', { level: 1, name: SITE_NAME, exact: true }).waitFor();
   await page.getByRole('heading', { name: 'Recent Posts' }).waitFor();
   assert.ok((await page.locator('a[href^="/blog/"]').count()) > 0, 'no post links');

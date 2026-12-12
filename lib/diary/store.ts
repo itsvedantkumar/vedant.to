@@ -15,9 +15,11 @@
  *                             restarts its idle expiry (lib/diary/agent.ts)
  *   diary:manage      string  SHA-256 of the manage proof (lib/diary/crypto.mjs),
  *                             which the page sends to change or delete anything
- *   diary:photos       hash  photo id → { v: 1, e: entry id | null, b: stored
- *                             bytes, t: type, w, h, at: upload ms }; the bytes
- *                             are the R2 object diary/photos/<id> (lib/diary/photos.ts)
+ *   diary:photos       hash  id of a photo or audio file → { v: 1, e: entry id
+ *                             | null, b: stored bytes, t: type, w, h (0 for
+ *                             audio), at: upload ms }; the bytes are the R2
+ *                             object diary/photos/<id> (lib/diary/photos.ts).
+ *                             The photo-* keys below hold audio files too.
  *   diary:photo-pending zset photo ids uploaded and not yet attached, by upload ms
  *   diary:photo-trash  zset  photo ids whose entry was deleted, by deletion ms
  *   diary:photo-bytes  string bytes of photos pending or attached, for the cap
@@ -75,12 +77,12 @@ export const DIARY_ENTRIES_MAX = 100_000;
  */
 export const DIARY_BYTES_MAX = 64 * 1024 * 1024;
 /**
- * Encrypted photo bytes the diary may hold in R2 together, pending or
- * attached: years of photos, not an unbounded bill for a leaked link.
- * Trashed photos do not count, so deleting junk frees room at once.
+ * Encrypted bytes of photos and audio files the diary may hold in R2
+ * together, pending or attached: years of them, not an unbounded bill for a
+ * leaked link. Trashed files do not count, so deleting junk frees room at once.
  */
 export const DIARY_PHOTO_BYTES_MAX = 5 * 1024 ** 3;
-/** Encrypted photo bytes one connection may store in any 24 hours. */
+/** Encrypted bytes of photos and audio files one connection may store in any 24 hours. */
 export const PHOTO_AGENT_BYTES_PER_DAY = 1024 ** 3;
 const DAY_MS = 86_400_000;
 /** Days without use or a keep after which a link stops working for good. */
@@ -96,14 +98,17 @@ export function agentExpiresAt(a: {
   return Math.max(a.at, a.used ?? 0, a.kept ?? 0) + AGENT_IDLE_MS;
 }
 
-/** How long an uploaded photo waits for an entry before it is purged. */
+/** How long an uploaded photo or audio file waits for an entry before it is purged. */
 export const PHOTO_PENDING_MS = 3_600_000;
-/** How long a deleted entry's photos stay, so a backup from before can restore them. */
+/**
+ * How long a deleted entry's photos and audio files stay, so a backup from
+ * before can restore them.
+ */
 export const PHOTO_TRASH_MS = 30 * DAY_MS;
 /**
- * How much longer than PHOTO_PENDING_MS a pending photo waits to be purged:
- * past its claim window by more than clocks on two servers may differ, so no
- * entry can claim a photo whose bytes are being deleted.
+ * How much longer than PHOTO_PENDING_MS a pending photo or audio file waits
+ * to be purged: past its claim window by more than clocks on two servers may
+ * differ, so no entry can claim a file whose bytes are being deleted.
  */
 const PURGE_SLACK_MS = 5 * 60_000;
 export type PhotoRecord = z.output<typeof diaryPhotoRecordSchema>;
@@ -294,6 +299,31 @@ redis.call('ZADD', KEYS[3], ARGV[3], ARGV[1])
 redis.call('INCRBY', KEYS[4], bytes)
 redis.call('ZADD', KEYS[5], ARGV[3], ARGV[1] .. ':' .. ARGV[4])
 redis.call('PEXPIRE', KEYS[5], ARGV[8])
+return 1
+`;
+
+/**
+ * Undoes ADD_PHOTO_LUA for a photo or audio file whose bytes never reached
+ * R2, or that an entry was refused with: only while its record is still
+ * pending (starts `{"v":1,"e":null`) and its id is in the pending set, it
+ * forgets the record and the pending member, takes its bytes off the cap's
+ * count and its "<id>:<bytes>" member out of the connection's budget
+ * (KEYS[4]). Only the connection that uploaded it can drop it: that member
+ * must be in its budget (a pending file is under an hour old, well inside
+ * the budget's 24 hours). 1 dropped, 0 not pending (unknown, claimed,
+ * trashed or purged), another connection's, or its budget already released
+ * (releasePhotoBudget: then only the purge forgets it).
+ */
+export const DROP_PHOTO_LUA = `
+local pending = '{"v":1,"e":null'
+local record = redis.call('HGET', KEYS[1], ARGV[1])
+if not record or string.sub(record, 1, #pending) ~= pending then return 0 end
+if not redis.call('ZSCORE', KEYS[2], ARGV[1]) then return 0 end
+local bytes = string.match(record, '"b":(%d+)')
+if not bytes or redis.call('ZREM', KEYS[4], ARGV[1] .. ':' .. bytes) == 0 then return 0 end
+redis.call('HDEL', KEYS[1], ARGV[1])
+redis.call('ZREM', KEYS[2], ARGV[1])
+redis.call('DECRBY', KEYS[3], bytes)
 return 1
 `;
 
@@ -494,9 +524,9 @@ export async function deleteEntry(id: string): Promise<boolean> {
 }
 
 /**
- * Records a photo connection `agent` uploaded as pending; its bytes go to R2
- * right after. The record is serialised here, `v` and `e` first, as
- * ADD_ENTRY_LUA expects.
+ * Records a photo or audio file connection `agent` uploaded as pending; its
+ * bytes go to R2 right after. The record is serialised here, `v` and `e`
+ * first, as ADD_ENTRY_LUA and DROP_PHOTO_LUA expect.
  */
 export async function addPendingPhoto(
   id: string,
@@ -524,7 +554,38 @@ export async function addPendingPhoto(
   return 'uninitialized';
 }
 
-/** A photo's record, or null when there is none or it is malformed. */
+/**
+ * Forgets a pending photo or audio file of connection `agent` as if it was
+ * never uploaded (DROP_PHOTO_LUA): true when it was dropped, false when it
+ * was not pending. Its R2 object is the caller's to delete.
+ */
+export async function dropPendingPhoto(id: string, agent: string): Promise<boolean> {
+  const result = await db().eval(
+    DROP_PHOTO_LUA,
+    [PHOTOS, PHOTO_PENDING, PHOTO_BYTES, photoBudget(agent)],
+    [id]
+  );
+  return result === 1;
+}
+
+/**
+ * Gives connection `agent` back the daily budget a photo or audio file of
+ * `bytes` stored bytes took: its "<id>:<bytes>" member leaves the
+ * connection's own budget key, and nothing else changes. For a file whose
+ * save or entry was refused but whose R2 object could not be deleted: its
+ * record stays pending (its bytes still count toward the diary's cap) until
+ * the purge deletes the object and then forgets it, but the connection is
+ * not charged for it. True when the member was there.
+ */
+export async function releasePhotoBudget(
+  id: string,
+  bytes: number,
+  agent: string
+): Promise<boolean> {
+  return (await db().zrem(photoBudget(agent), `${id}:${bytes}`)) === 1;
+}
+
+/** A photo or audio file's record, or null when there is none or it is malformed. */
 async function photoRecord(id: string): Promise<PhotoRecord | null> {
   const value = await db().hget(PHOTOS, id);
   const result = diaryPhotoRecordSchema.safeParse(
@@ -533,7 +594,7 @@ async function photoRecord(id: string): Promise<PhotoRecord | null> {
   return result.success ? result.data : null;
 }
 
-/** An uploaded photo still waiting for its entry (and not expired), or null. */
+/** An uploaded photo or audio file still waiting for its entry (and not expired), or null. */
 export async function pendingPhoto(id: string): Promise<PhotoRecord | null> {
   const [record, since] = await Promise.all([
     photoRecord(id),
@@ -543,7 +604,10 @@ export async function pendingPhoto(id: string): Promise<PhotoRecord | null> {
   return record && record.e === null && fresh ? record : null;
 }
 
-/** A photo that belongs to an entry still in the diary, or null (unknown, pending, trashed). */
+/**
+ * A photo or audio file that belongs to an entry still in the diary, or null
+ * (unknown, pending, trashed).
+ */
 export async function livePhoto(id: string): Promise<PhotoRecord | null> {
   const [record, trashed] = await Promise.all([
     photoRecord(id),
@@ -553,7 +617,7 @@ export async function livePhoto(id: string): Promise<PhotoRecord | null> {
 }
 
 /**
- * Up to `limit` photos due to be purged at `now`: pending for longer than
+ * Up to `limit` photos and audio files due to be purged at `now`: pending for longer than
  * PHOTO_PENDING_MS plus PURGE_SLACK_MS, and with `trash`, up to `limit`
  * more trashed longer than PHOTO_TRASH_MS.
  */

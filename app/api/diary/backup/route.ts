@@ -26,9 +26,9 @@ const PURGE_ROUNDS = 5;
  * only knows this token. The response names the object and its size and
  * carries no diary data, so the token is no way to read the diary either.
  *
- * The export lists every photo record, so recovery knows which object
+ * The export lists every photo and audio record, so recovery knows which object
  * (diary/photos/<id>, in this bucket) belongs to which entry. Only once that
- * night's export is stored does it purge photos nobody will see again:
+ * night's export is stored does it purge photos and audio nobody will see again:
  * uploads no entry claimed, and photos of entries deleted more than 30 days
  * ago (kept that long so a backup from before the delete can still restore
  * them). A failed export purges nothing. Their R2 objects go first, then

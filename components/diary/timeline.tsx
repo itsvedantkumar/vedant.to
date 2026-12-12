@@ -5,10 +5,15 @@
 // are opened here with the data key and shown as plain text, never as HTML.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { EntryAudio } from '@/components/diary/audio';
 import { EntryPhotos } from '@/components/diary/photo';
 import { DIARY_PROOF_HEADER, entryAad, open } from '@/lib/diary/crypto.mjs';
 import { dayIn, formatTime, headingDay, isoIn } from '@/lib/diary/day';
-import { type DiaryPhotoRef, diaryEntryPlainSchema } from '@/lib/diary/schema';
+import {
+  type DiaryAudioRef,
+  type DiaryPhotoRef,
+  diaryEntryPlainSchema,
+} from '@/lib/diary/schema';
 import type { ListedEntry } from '@/lib/diary/store';
 import { FOCUS_RING } from '@/lib/styles';
 
@@ -26,12 +31,13 @@ export const DANGER_ACTION = `text-sm font-medium text-red-600 underline-offset-
 
 export const browserZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 
-/** An entry once opened; `text` is null when it could not be read, '' when it is photos only. */
+/** An entry once opened; `text` is null when it could not be read, '' when it is photos or audio only. */
 type Shown = {
   id: string;
   a: number;
   text: string | null;
   photos: DiaryPhotoRef[];
+  audio: DiaryAudioRef[];
 };
 
 type EntriesPage = { entries: ListedEntry[]; next: number | null };
@@ -58,9 +64,15 @@ async function readEntry(key: CryptoKey, entry: ListedEntry): Promise<Shown> {
     const plain = diaryEntryPlainSchema.parse(
       JSON.parse(await open(key, sealed, entryAad(entry.id)))
     );
-    return { id: entry.id, a: entry.a, text: plain.text, photos: plain.photos ?? [] };
+    return {
+      id: entry.id,
+      a: entry.a,
+      text: plain.text,
+      photos: plain.photos ?? [],
+      audio: plain.audio ?? [],
+    };
   } catch {
-    return { id: entry.id, a: entry.a, text: null, photos: [] };
+    return { id: entry.id, a: entry.a, text: null, photos: [], audio: [] };
   }
 }
 
@@ -365,6 +377,14 @@ function EntryRow({
               {entry.text}
             </p>
           )
+        )}
+        {entry.audio.length > 0 && (
+          <EntryAudio
+            dataKey={dataKey}
+            audio={entry.audio}
+            label={time}
+            onExpired={onExpired}
+          />
         )}
         {entry.photos.length > 0 && (
           <EntryPhotos
