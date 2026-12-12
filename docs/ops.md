@@ -93,9 +93,11 @@ The mirror adds these failure lines, each with the one backup-failed mail: `diar
 (the body is never read), `diary mirror: bad response` (counts that are not non-negative
 integers), `diary mirror: <error name>` (the call itself threw, for example a timeout) and
 `diary mirror: <n> files not copied (<error>)` (pending or failed files after the last call;
-the bracket holds an error name only when it is a plain name). With `DIARY_MIRROR=1` a missing
-or broken mirror config is a failure line, never silence; a fork without Backblaze sets
-`diaryMirror: false`.
+the bracket holds an error name only when it is a plain name; `UnexpectedExport` means B2
+holds an export dated after R2's newest, which only a leaked write key can put there). With
+`DIARY_MIRROR=1` a missing or broken mirror config is a failure line, never silence: the
+route's 503 gives `HTTP 503`, and a Worker without `DIARY_BACKUP_TOKEN` or `DIARY_URL` gives
+`diary mirror: not configured`. A fork without Backblaze sets `diaryMirror: false`.
 
 Pruning never runs on a day the snapshot failed, so a fetch that keeps failing cannot age every
 copy out; the backup-failed email fires instead.
@@ -184,7 +186,11 @@ The diary's second copy adds five Vercel Production variables: `DIARY_MIRROR_END
 `vedant-to-diary-mirror-key-id` and `vedant-to-diary-mirror-application-key`). The Mac's read
 key is `vedant-to-diary-mirror-read-key-id` and `vedant-to-diary-mirror-read-application-key`.
 `scripts/diary-mirror-setup.mjs` makes both keys. Rotate the site's key like any app secret
-above.
+above. The three plain values are endpoint `https://s3.us-east-005.backblazeb2.com`, region
+`us-east-005` and bucket `diary-mirror-5f06b4cd`; the pull script needs them too. The
+Backblaze sign-in is the alert inbox, password `backblaze-account-password` in the catalog,
+plus a code Backblaze emails at each sign-in. The master application key was regenerated after
+setup and its new value never saved, so deleting takes that sign-in.
 
 ## Redacted lines (/sidequests)
 
