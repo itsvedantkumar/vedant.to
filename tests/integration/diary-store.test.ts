@@ -724,6 +724,27 @@ describe(
       assert.equal(await bytesAt('diary:photo-trash-bytes'), 8);
     });
 
+    test('releasing a file’s budget takes only its member out of its connection’s budget', async () => {
+      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
+      const budget = `diary:photo-budget:${AGENT}`;
+      const state = async () => ({
+        photos: await local.raw.send(['HGETALL', 'diary:photos']),
+        pending: await local.raw.send(['ZRANGE', 'diary:photo-pending', '0', '-1']),
+        bytes: await bytesAt('diary:photo-bytes'),
+        budget: await local.raw.send(['ZRANGE', budget, '0', '-1']),
+      });
+      await store.addPendingPhoto(id('v'), photo(300), AGENT);
+      await store.addPendingPhoto(id('w'), photo(400), AGENT);
+      const before = await state();
+      assert.equal(await store.releasePhotoBudget(id('v'), 300, 'another agent'), false);
+      assert.equal(await store.releasePhotoBudget(id('v'), 301, AGENT), false);
+      assert.deepEqual(await state(), before);
+      assert.equal(await store.releasePhotoBudget(id('v'), 300, AGENT), true);
+      assert.equal(await store.releasePhotoBudget(id('v'), 300, AGENT), false);
+      // The record, its pending member and its bytes stay for the purge.
+      assert.deepEqual(await state(), { ...before, budget: [`${id('w')}:400`] });
+    });
+
     test('the purge forgets stale photos only, even one claimed after it listed them', async () => {
       await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
       const now = Date.now();

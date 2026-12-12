@@ -163,8 +163,11 @@ type Box = { type: string; body: number; end: number };
  */
 function mp4(b: Uint8Array): DiaryAudioType | null {
   let visits = 0;
-  /** The whole boxes in [from, to), up to the first one that is malformed. */
-  const boxes = (from: number, to: number): Box[] => {
+  /**
+   * The whole boxes in [from, to), up to the first one that is malformed,
+   * or up to and including the first of type `last`.
+   */
+  const boxes = (from: number, to: number, last?: string): Box[] => {
     const out: Box[] = [];
     for (let at = from; at + 8 <= to && ++visits <= ELEMENTS_MAX;) {
       let size = u32be(b, at);
@@ -177,11 +180,9 @@ function mp4(b: Uint8Array): DiaryAudioType | null {
         size = to - at;
       }
       if (size < body - at || at + size > to) break;
-      out.push({
-        type: String.fromCharCode(b[at + 4], b[at + 5], b[at + 6], b[at + 7]),
-        body,
-        end: at + size,
-      });
+      const type = String.fromCharCode(b[at + 4], b[at + 5], b[at + 6], b[at + 7]);
+      out.push({ type, body, end: at + size });
+      if (type === last) break;
       at += size;
     }
     return out;
@@ -189,7 +190,9 @@ function mp4(b: Uint8Array): DiaryAudioType | null {
   const child = (parent: Box | undefined, type: string) =>
     parent && boxes(parent.body, parent.end).find((x) => x.type === type);
 
-  const moov = boxes(0, b.length).find((x) => x.type === 'moov');
+  // The top level is walked to `moov` only: what follows it (a fragmented
+  // file's moof and mdat, one pair per 100 ms) never counts against the limit.
+  const moov = boxes(0, b.length, 'moov').find((x) => x.type === 'moov');
   if (!moov) return null;
   let sound = false;
   let video = false;

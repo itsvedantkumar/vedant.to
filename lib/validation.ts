@@ -403,15 +403,26 @@ export const diaryAddEntryArgsSchema = z
     (a) => (a.text ?? '').length > 0 || a.photos !== undefined || a.audio !== undefined,
     { message: 'text is required unless photos or audio are given', path: ['text'] }
   )
-  .refine(
-    (a) => {
-      const uploads = [...(a.photos ?? []), ...(a.audio ?? [])].flatMap((p) =>
-        'upload' in p ? [p.upload] : []
-      );
-      return new Set(uploads).size === uploads.length;
-    },
-    { message: 'each upload may be attached once', path: ['photos'] }
-  );
+  .superRefine((a, ctx) => {
+    // Named in the list it was repeated in; a repeat across both lists is
+    // the audio list's.
+    const seen = new Set<string>();
+    const repeatedIn = new Set<'photos' | 'audio'>();
+    for (const list of ['photos', 'audio'] as const) {
+      for (const file of a[list] ?? []) {
+        if (!('upload' in file)) continue;
+        if (seen.has(file.upload)) repeatedIn.add(list);
+        seen.add(file.upload);
+      }
+    }
+    for (const list of repeatedIn) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'each upload may be attached once',
+        path: [list],
+      });
+    }
+  });
 
 /**
  * A stored photo or audio file's record in `diary:photos` (lib/diary/store.ts):

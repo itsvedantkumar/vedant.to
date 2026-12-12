@@ -120,8 +120,16 @@ test('add_entry takes audio like photos: alone, up to four, each upload once acr
     /text is required unless photos or audio are given/
   );
   const same = up();
-  assert.equal(ok({ photos: [same], audio: [same] }), false);
-  assert.equal(ok({ audio: [same, same] }), false);
+  // A repeated upload is named in the list it was repeated in.
+  const repeatedIn = (a: unknown) =>
+    diaryAddEntryArgsSchema
+      .safeParse(a)
+      .error?.issues.filter((i) => i.message === 'each upload may be attached once')
+      .map((i) => i.path.join('.'));
+  assert.deepEqual(repeatedIn({ photos: [same, same] }), ['photos']);
+  assert.deepEqual(repeatedIn({ audio: [same, same] }), ['audio']);
+  assert.deepEqual(repeatedIn({ photos: [same], audio: [same] }), ['audio']);
+  assert.deepEqual(repeatedIn({ photos: [same, same], audio: [up()] }), ['photos']);
 });
 
 test('the longest ordinary entry with four photos and four audio files fits the stored size', async () => {

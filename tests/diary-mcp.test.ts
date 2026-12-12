@@ -1122,11 +1122,16 @@ test('upload refusals: not an image, too large, wrong type, bad token, rate', as
   limiter.answer = (prefix) => ({ success: prefix !== 'diary-agent-photo' });
   const limited = await upload(await jpeg());
   assert.equal(limited.status, 429);
+  // The hourly limit is shared with audio, and says so.
+  assert.deepEqual(limited.json, { error: 'too many files' });
   const linked = await tool('add_entry', {
     photos: [{ url: 'https://photos.example/a.jpg' }],
   });
   assert.equal(linked.isError, true);
-  assert.match(linked.content[0].text, /Too many photos/);
+  assert.equal(
+    linked.content[0].text,
+    'Too many files: at most 60 photos and audio files an hour. Try again later. Nothing was saved.'
+  );
   resetLimiter();
 
   // One stored photo: the octet-stream upload.
@@ -1227,7 +1232,7 @@ test('one connection stores at most 1 GiB of photos in 24 hours', async () => {
   );
   const up = await upload(await jpeg());
   assert.equal(up.status, 429);
-  assert.deepEqual(up.json, { error: 'daily photo budget used up' });
+  assert.deepEqual(up.json, { error: 'daily storage budget used up' });
   serveLinks(await jpeg());
   const linked = await tool('add_entry', {
     photos: [{ url: 'https://photos.example/a.jpg' }],

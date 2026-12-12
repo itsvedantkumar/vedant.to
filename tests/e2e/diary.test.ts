@@ -1799,6 +1799,9 @@ async function audioRun(engine: Engine, t: TestContext): Promise<void> {
     'a line of text and nothing else',
   ];
   const four = [f.flac, f.m4a, f.fmp4, f.mp4Video].filter((x) => x !== null);
+  // Sniffs as M4A but holds no samples: no engine can play it, so the page
+  // offers the decrypted file as a download.
+  const unplayable = audioFile('empty.m4a', m4a(), 'audio/mp4', 'audio/mp4');
   const specs: Spec[] = [
     // A WhatsApp voice note as `voice.ogg`, then as `voice.opus`: curl sends
     // each with its own Content-Type, the bytes are the same.
@@ -1817,6 +1820,7 @@ async function audioRun(engine: Engine, t: TestContext): Promise<void> {
     { shot: 'webm', at: '11:00', text: texts[2], audio: [[f.webm], [f.webmVideo]] },
     { shot: 'loading', at: '11:30', audio: [[f.ogg]] },
     { shot: 'failed', at: '12:00', audio: [[f.ogg]] },
+    { shot: 'unplayable', at: '12:15', audio: [[unplayable]] },
     { shot: 'text-only', at: '12:30', text: texts[3], audio: [] },
   ];
   const saved: { entry: string; audio: string[] }[] = [];
@@ -1840,7 +1844,7 @@ async function audioRun(engine: Engine, t: TestContext): Promise<void> {
     return i;
   };
   // The agent hears of audio, never what is in it.
-  const read = await agent.tool('read_entries', { day: yesterday });
+  const read = await agent.tool('read_entries', { from: yesterday, to: yesterday });
   assert.match(read, /\(1 audio file\)/);
   assert.match(read, /\(2 photos, 1 audio file\)/);
   assert.match(read, /\(3 audio files\)/);
@@ -1894,6 +1898,8 @@ async function audioRun(engine: Engine, t: TestContext): Promise<void> {
           .waitFor();
       else if (spec.shot === 'failed')
         await group.getByText("(couldn't open this audio)", { exact: true }).waitFor();
+      else if (spec.shot === 'unplayable')
+        await group.getByText(/^can't play this audio here · download$/).waitFor();
       else for (const p of players[i]) await p.button.waitFor({ timeout: 15_000 });
     } catch (err) {
       throw new Error(`${spec.shot}: ${JSON.stringify(await row.innerText())}`, {
@@ -1903,6 +1909,53 @@ async function audioRun(engine: Engine, t: TestContext): Promise<void> {
   }
   assert.ok(held.length > 0, 'the held file was never asked for');
   for (const img of await day.locator('img').all()) await drawn(img);
+
+  // The file no engine can play: a download of the decrypted original, named
+  // by its id and stored type, whose blob: URL dies with the lock.
+  const [unplayableId] = saved[at('unplayable')].audio;
+  const download = groups[at('unplayable')].getByRole('link', {
+    name: 'download',
+    exact: true,
+  });
+  assert.equal(await download.getAttribute('download'), `audio-${unplayableId}.m4a`);
+  const downloadUrl = (await download.getAttribute('href')) ?? '';
+  assert.match(downloadUrl, /^blob:/);
+  const [saving] = await Promise.all([page.waitForEvent('download'), download.click()]);
+  // Off the link again, so the screens below show it at rest.
+  await page.mouse.move(0, 0);
+  assert.equal(saving.suggestedFilename(), `audio-${unplayableId}.m4a`);
+  assert.deepEqual(
+    new Uint8Array(readFileSync(await saving.path())),
+    unplayable.bytes,
+    'the download is not the file the agent sent'
+  );
+  // The diary page's own connect-src keeps fetch() off blob: URLs, so a plain
+  // page of the same origin (blob: URLs are per origin) tries the URL, in a
+  // tab of its own that closes again.
+  await context.route(`${origin}/e2e-blob-probe`, (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      body: '<!doctype html><title>probe</title>',
+    })
+  );
+  const downloadBytes = async (): Promise<number[] | null> => {
+    const probe = await context.newPage();
+    try {
+      await probe.goto(`${origin}/e2e-blob-probe`);
+      return await probe.evaluate(async (url) => {
+        try {
+          return [...new Uint8Array(await (await fetch(url)).arrayBuffer())];
+        } catch {
+          return null;
+        }
+      }, downloadUrl);
+    } finally {
+      await probe.close();
+      await page.bringToFront();
+    }
+  };
+  assert.deepEqual(await downloadBytes(), [...unplayable.bytes]);
+
   const long = players[at('eleven-minutes')][0];
   await long.slider.waitFor();
   // Its length as this engine reads it (WebKit may estimate an Ogg file's).
@@ -2019,7 +2072,8 @@ async function audioRun(engine: Engine, t: TestContext): Promise<void> {
 
   // Every file plays to its end, the time rising and then back at the total.
   for (const [i, spec] of specs.entries()) {
-    if (['eleven-minutes', 'loading', 'failed'].includes(spec.shot)) continue;
+    if (['eleven-minutes', 'loading', 'failed', 'unplayable'].includes(spec.shot))
+      continue;
     for (const [k, p] of players[i].entries()) {
       await p.row.scrollIntoViewIfNeeded();
       const took = await playToEnd(page, p);
@@ -2102,6 +2156,9 @@ async function audioRun(engine: Engine, t: TestContext): Promise<void> {
   await lockedOut(async () => {
     await page.getByRole('button', { name: 'lock', exact: true }).click();
     await unlockButton(page).waitFor();
+    // Locked: the download row is gone and its file no longer loads.
+    assert.equal(await page.getByText(/^can't play this audio here/).count(), 0);
+    assert.equal(await downloadBytes(), null, 'the download URL outlived the lock');
   });
   // The idle lock: playing is not activity.
   await lockedOut(async () => {

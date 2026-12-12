@@ -288,6 +288,17 @@ for (const [name, bytes] of REFUSED) {
   });
 }
 
+test('a fragmented MP4 (moov, then 6 000 moof and mdat fragments) is audio: the walk stops at moov', () => {
+  // MediaRecorder writes one moof+mdat per 100 ms: 6 000 fragments is ten
+  // minutes, and none of them may count against the element limit.
+  const fragments = concat(
+    ...Array.from({ length: 6_000 }, () =>
+      concat(box('moof', new Uint8Array(16)), box('mdat', new Uint8Array(40)))
+    )
+  );
+  assert.equal(sniff(concat(m4a(), fragments)), 'audio/mp4');
+});
+
 test('a WebM whose DocType is hundreds of kilobytes long is refused, not thrown on', () => {
   // EBML header of 300 000 bytes holding one DocType of 299 994 'A's.
   const bytes = new Uint8Array(300_014).fill(0x41);

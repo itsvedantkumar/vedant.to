@@ -546,9 +546,7 @@ async function entryFiles(
   );
   for (let n = 0; n < links.length; n++) {
     if (fileLimit && !(await limitStrict(fileLimit, ctx.id))) {
-      return kind === 'photo'
-        ? `Too many photos: at most ${FILES_PER_HOUR} an hour. Try again later.`
-        : `Too many files: at most ${FILES_PER_HOUR} photos and audio files an hour. Try again later.`;
+      return `Too many files: at most ${FILES_PER_HOUR} photos and audio files an hour. Try again later.`;
     }
   }
   // Settled, not raced: every file a link stored is in `linked` before this
@@ -1199,20 +1197,13 @@ export async function agentGet(
   });
 }
 
-/** What an upload answers, per kind, when it is refused. */
+/**
+ * What an upload answers, per kind, when it is refused. The hourly limit and
+ * the daily budget are shared by both kinds, so they read the same.
+ */
 const UPLOAD_REFUSED = {
-  photo: {
-    unavailable: 'photos unavailable',
-    limit: 'too many photos',
-    budget: 'daily photo budget used up',
-    full: 'no room for more photos',
-  },
-  audio: {
-    unavailable: 'audio unavailable',
-    limit: 'too many files',
-    budget: 'daily storage budget used up',
-    full: 'no room for more audio',
-  },
+  photo: { unavailable: 'photos unavailable', full: 'no room for more photos' },
+  audio: { unavailable: 'audio unavailable', full: 'no room for more audio' },
 } as const;
 
 /** An uploaded photo, processed, or the response that refuses it. */
@@ -1254,7 +1245,7 @@ export async function agentUpload(
   if (!storage) return diaryError(503, refused.unavailable);
   try {
     if (fileLimit && !(await limitStrict(fileLimit, ctx.id))) {
-      return diaryError(429, refused.limit);
+      return diaryError(429, 'too many files');
     }
     const bytes = await readCapped(req.body, BODY_MAX[kind]);
     if (!bytes) return diaryError(413, 'too large');
@@ -1269,7 +1260,7 @@ export async function agentUpload(
     }
     switch (saved.why) {
       case 'budget':
-        return diaryError(429, refused.budget);
+        return diaryError(429, 'daily storage budget used up');
       case 'full':
         return diaryError(409, refused.full);
       case 'uninitialized':

@@ -184,8 +184,15 @@ export class FakeRedis {
     if (hash?.size === 0) this.hashes.delete(key);
   }
 
+  async zrem(key: string, ...members: string[]): Promise<number> {
+    this.calls.push('zrem');
+    const n = members.filter((m) => this.zsets.get(key)?.has(m)).length;
+    for (const member of members) this.zremRaw(key, member);
+    return n;
+  }
+
   /** A Lua script's ZREM. */
-  private zrem(key: string, member: string): void {
+  private zremRaw(key: string, member: string): void {
     const zset = this.zsets.get(key);
     zset?.delete(member);
     if (zset?.size === 0) this.zsets.delete(key);
@@ -349,7 +356,7 @@ export class FakeRedis {
             photo,
             JSON.stringify({ ...JSON.parse(records.get(photo)!), e: id })
           );
-          this.zrem(pendingKey, photo);
+          this.zremRaw(pendingKey, photo);
         }
         if (photoIds.length > 0) this.hash(entryPhotosKey).set(id, photoIds.join(' '));
         return 1;
@@ -357,7 +364,7 @@ export class FakeRedis {
       case diary.DELETE_ENTRY_LUA: {
         const [entriesKey, timelineKey, bytesKey, entryPhotosKey, trashKey] = keys;
         const [, , , , , photosKey, photoBytesKey, trashBytesKey] = keys;
-        this.zrem(timelineKey, args[0]);
+        this.zremRaw(timelineKey, args[0]);
         const entries = this.hashes.get(entriesKey);
         const value = entries?.get(args[0]);
         if (value === undefined) return 0;
@@ -420,9 +427,9 @@ export class FakeRedis {
         const size = /"b":(\d+)/.exec(raw)?.[1];
         if (size === undefined || !this.zsets.get(budgetKey)?.has(`${id}:${size}`))
           return 0;
-        this.zrem(budgetKey, `${id}:${size}`);
+        this.zremRaw(budgetKey, `${id}:${size}`);
         this.hdelRaw(photosKey, id);
-        this.zrem(pendingKey, id);
+        this.zremRaw(pendingKey, id);
         const bytes = Number(this.strings.get(bytesKey) ?? 0);
         this.strings.set(bytesKey, String(bytes - Number(size)));
         return 1;
@@ -445,8 +452,8 @@ export class FakeRedis {
             this.strings.set(counter, String(bytes - JSON.parse(raw).b));
             this.hdelRaw(photosKey, id);
           }
-          this.zrem(pendingKey, id);
-          this.zrem(trashKey, id);
+          this.zremRaw(pendingKey, id);
+          this.zremRaw(trashKey, id);
           n++;
         }
         return n;

@@ -228,7 +228,15 @@ seat or a log integration to the Vercel project while URL-form links are on.
   ciphertext (`GET /api/diary/audio/<id>`, owner session only), decrypts it in the page and
   plays it from a blob (the diary page's policy allows `media-src blob:`); locking stops
   playback and revokes the blob. A browser that cannot decode a type shows a download link
-  instead.
+  instead. One known gap: an M4A in AAC-ELD with SBR sniffs as M4A and plays in Safari, but
+  Chrome cannot decode it, so Chrome offers it as a download.
+- **A failed store**: when the R2 write fails, the upload answers 503 and `add_entry` an
+  error ending "Nothing was saved."; the object is deleted in case the write landed, then
+  the record, its pending entry, its bytes and the connection's budget are undone. Files a
+  link stored for an entry that is then refused are undone the same way. When the object
+  cannot be deleted either (R2 down), the connection's budget is given back at once, but
+  the record stays pending and its bytes count toward the 5 GiB cap until the purge, at
+  least 65 minutes later and once R2 answers, deletes the object and then the record.
 - **Read window**: an agent reads, searches and deletes only entries from the last 30 days.
   Older entries are never decrypted for an agent. It can still write an entry dated any
   time back to 2000; once older than 30 days, that entry is the owner's alone.
@@ -305,41 +313,41 @@ current passkey that holds a wrap of the data key.
 Two code reviews and three security audits attacked the diary. Each of these is covered by a
 test (unit, real-Redis integration, or browser e2e):
 
-| Attack                                                                     | Result                                                            |
-| -------------------------------------------------------------------------- | ----------------------------------------------------------------- |
-| A blog page asks the passkey for the diary's PRF output                    | impossible: rpID is the diary host                                |
-| Stolen session adds its own passkey, links a fake key, removes the owner's | 401 `proof required` at step one                                  |
-| Removed passkey's session keeps working                                    | 401 `locked`                                                      |
-| Stale or ownerless wrap lets the last real passkey be removed              | 409 `last linked`                                                 |
-| CMS-login holder plants a second passkey before setup, or fills the slots  | each setup replaces the last                                      |
-| Setup code reused, expired or used after creation                          | refused                                                           |
-| Wrong, short, long or lowercase backup token                               | 401, no Redis call                                                |
-| Unknown, wrong or turned-off agent link                                    | the same 404, constant time                                       |
-| Agent link from a browser page (any Origin)                                | 403                                                               |
-| One oversized entry to break reads and backups                             | refused before storage                                            |
-| Entries at the same instant to burn Redis commands                         | one script call each                                              |
-| `/diary`, `/keystatic`, `/ingest`, encoded-slash paths on the diary host   | 404                                                               |
-| Diary paths on the main site                                               | 404                                                               |
-| A photo link to a private address, or one that redirects there             | refused before connecting                                         |
-| A photo link that swaps its DNS answer between check and connect           | connects only to the checked address                              |
-| Oversized, endless or non-image photo downloads and uploads                | refused (25 MB, 15 s, 4 MB, type sniffed)                         |
-| An agent asks for a photo's bytes                                          | impossible: reads give a count                                    |
-| A deleted entry's photo through the photo route                            | 404                                                               |
-| A 34-byte image that decodes to 16000 × 16000 pixels                       | refused before decoding                                           |
-| A stranger, a CMS session or an agent token fetches audio                  | the audio route answers 401 without the diary session             |
-| An agent asks for audio back                                               | impossible: reads give a count; GET on the upload path is 405     |
-| Non-audio bytes sent as audio; oversized or endless audio                  | refused (415 by sniffed type; 25 MB, 15 s, 4 MB)                  |
-| An audio link to a private address, or one that redirects there            | the same checks as a photo link                                   |
-| One link fills storage with audio to lock the owner out                    | audio counts in the 60 an hour, the 1 GiB a day and the 5 GiB cap |
-| A deleted entry's audio through the audio route                            | 404 at once; purged after 30 days like photos                     |
-| Plain audio at rest                                                        | R2 holds ciphertext bound to `diary/audio/v1\|<id>`               |
-| Decrypted audio outliving the lock                                         | playback stopped and blob URLs revoked on lock                    |
-| A photo id used as audio, or the reverse                                   | refused by record type; the two bound labels differ               |
-| A crafted container that hangs or crashes the sniffer                      | bounded, never throws; no decoder runs on the server              |
-| HTML or script disguised as audio                                          | must sniff as a known container; served only as ciphertext        |
-| A failed store leaving bytes that count against the owner                  | record, pending entry, byte count and budget rolled back          |
-| One link fills photo storage to lock the owner out                         | 1 GiB a day per link; deleted and stale photos free space at once |
-| Impossible dates (`2026-02-30`), far-future ranges                         | refused or handled                                                |
+| Attack                                                                     | Result                                                                                                                                |
+| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| A blog page asks the passkey for the diary's PRF output                    | impossible: rpID is the diary host                                                                                                    |
+| Stolen session adds its own passkey, links a fake key, removes the owner's | 401 `proof required` at step one                                                                                                      |
+| Removed passkey's session keeps working                                    | 401 `locked`                                                                                                                          |
+| Stale or ownerless wrap lets the last real passkey be removed              | 409 `last linked`                                                                                                                     |
+| CMS-login holder plants a second passkey before setup, or fills the slots  | each setup replaces the last                                                                                                          |
+| Setup code reused, expired or used after creation                          | refused                                                                                                                               |
+| Wrong, short, long or lowercase backup token                               | 401, no Redis call                                                                                                                    |
+| Unknown, wrong or turned-off agent link                                    | the same 404, constant time                                                                                                           |
+| Agent link from a browser page (any Origin)                                | 403                                                                                                                                   |
+| One oversized entry to break reads and backups                             | refused before storage                                                                                                                |
+| Entries at the same instant to burn Redis commands                         | one script call each                                                                                                                  |
+| `/diary`, `/keystatic`, `/ingest`, encoded-slash paths on the diary host   | 404                                                                                                                                   |
+| Diary paths on the main site                                               | 404                                                                                                                                   |
+| A photo link to a private address, or one that redirects there             | refused before connecting                                                                                                             |
+| A photo link that swaps its DNS answer between check and connect           | connects only to the checked address                                                                                                  |
+| Oversized, endless or non-image photo downloads and uploads                | refused (25 MB, 15 s, 4 MB, type sniffed)                                                                                             |
+| An agent asks for a photo's bytes                                          | impossible: reads give a count                                                                                                        |
+| A deleted entry's photo through the photo route                            | 404                                                                                                                                   |
+| A 34-byte image that decodes to 16000 × 16000 pixels                       | refused before decoding                                                                                                               |
+| A stranger, a CMS session or an agent token fetches audio                  | the audio route answers 401 without the diary session                                                                                 |
+| An agent asks for audio back                                               | impossible: reads give a count; GET on the upload path is 405                                                                         |
+| Non-audio bytes sent as audio; oversized or endless audio                  | refused (415 by sniffed type; 25 MB, 15 s, 4 MB)                                                                                      |
+| An audio link to a private address, or one that redirects there            | the same checks as a photo link                                                                                                       |
+| One link fills storage with audio to lock the owner out                    | audio counts in the 60 an hour, the 1 GiB a day and the 5 GiB cap                                                                     |
+| A deleted entry's audio through the audio route                            | 404 at once; purged after 30 days like photos                                                                                         |
+| Plain audio at rest                                                        | R2 holds ciphertext bound to `diary/audio/v1\|<id>`                                                                                   |
+| Decrypted audio outliving the lock                                         | playback stopped and blob URLs revoked on lock                                                                                        |
+| A photo id used as audio, or the reverse                                   | refused by record type; the two bound labels differ                                                                                   |
+| A crafted container that hangs or crashes the sniffer                      | bounded, never throws; no decoder runs on the server                                                                                  |
+| HTML or script disguised as audio                                          | must sniff as a known container; served only as ciphertext                                                                            |
+| A failed store leaving bytes that count against the owner                  | record, pending entry, byte count and budget rolled back; with R2 down, the budget at once and the rest by the purge (65 min or more) |
+| One link fills photo storage to lock the owner out                         | 1 GiB a day per link; deleted and stale photos free space at once                                                                     |
+| Impossible dates (`2026-02-30`), far-future ranges                         | refused or handled                                                                                                                    |
 
 Passive checks of the live host: Mozilla Observatory A+ (130, 12 of 12), TLS 1.2 and 1.3
 only, zero third-party or analytics requests from the page.
