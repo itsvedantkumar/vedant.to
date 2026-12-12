@@ -9,15 +9,17 @@ import { openBytes } from '@/lib/diary/crypto.mjs';
 /**
  * A photo or audio file's plain bytes as a Blob of `type`, or 'ended' when
  * the session is gone. Throws when the server answers anything else (404, a
- * 503 while storage is down) or the bytes do not open under `aad`.
+ * 503 while storage is down), the bytes do not open under `aad`, or `signal`
+ * aborts.
  */
 export async function readSealed(
   key: CryptoKey,
   path: string,
   aad: string,
-  type: string
+  type: string,
+  signal?: AbortSignal
 ): Promise<Blob | 'ended'> {
-  const res = await fetch(path);
+  const res = await fetch(path, { signal });
   if (res.status === 401) return 'ended';
   if (!res.ok) throw new Error(String(res.status));
   const body = new Uint8Array(await res.arrayBuffer());
@@ -27,7 +29,8 @@ export async function readSealed(
 /**
  * A video's sealed parts (ids in order) opened one at a time and joined into
  * one Blob of `type`, or 'ended' when the session is gone. `onProgress` hears
- * each part as it opens. Throws on any other failure, as readSealed does.
+ * each part as it opens. Throws on any other failure, as readSealed does, and
+ * with an AbortError once `signal` aborts: no part is fetched after that.
  */
 export async function readSealedParts(
   key: CryptoKey,
@@ -35,15 +38,18 @@ export async function readSealedParts(
   pathOf: (id: string) => string,
   aadOf: (id: string) => string,
   type: string,
-  onProgress: (done: number, total: number) => void
+  onProgress: (done: number, total: number) => void,
+  signal?: AbortSignal
 ): Promise<Blob | 'ended'> {
   const parts: Blob[] = [];
   for (const id of ids) {
-    const part = await readSealed(key, pathOf(id), aadOf(id), type);
+    signal?.throwIfAborted();
+    const part = await readSealed(key, pathOf(id), aadOf(id), type, signal);
     if (part === 'ended') return 'ended';
     parts.push(part);
     onProgress(parts.length, ids.length);
   }
+  signal?.throwIfAborted();
   return new Blob(parts, { type });
 }
 

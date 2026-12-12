@@ -39,6 +39,7 @@ import {
   DIARY_AGENT_BODY_MAX,
   DIARY_AUDIO_UPLOAD_MAX,
   DIARY_PHOTO_UPLOAD_MAX,
+  DIARY_VIDEO_URL_MAX,
 } from '@/lib/validation';
 import { isoIn } from '@/lib/diary/day';
 import { NOT_AUDIO, NOT_VIDEO } from '@/lib/diary/audio';
@@ -1846,6 +1847,60 @@ test('a video stored from a link is discarded when the entry is refused', async 
   assert.equal(full.content[0].text, 'The diary is full; nothing was saved.');
   assert.deepEqual(fileState(), NOTHING_STORED);
   assert.equal(r2.objects.size, 0);
+});
+
+test('a video link to a private address is refused before connecting, and nothing stays pending', async () => {
+  mock.method(photoTransport, 'resolve', async () => [
+    { address: '10.0.0.7', family: 4 },
+  ]);
+  const get = mock.method(photoTransport, 'get', async () => {
+    throw new Error('must not connect');
+  });
+  const r = await tool('add_entry', {
+    text: 'look',
+    video: [{ url: 'https://inside.example/a.mp4' }],
+  });
+  assert.equal(r.isError, true);
+  assert.equal(
+    r.content[0].text,
+    'Video 1: the link does not point to a public address. Nothing was saved.'
+  );
+  assert.equal(get.mock.callCount(), 0);
+  assert.deepEqual(fileState(), NOTHING_STORED);
+  assert.equal(r2.puts.length, 0);
+  assert.deepEqual(await store.allEntries(), []);
+});
+
+test('a video over 25 MB is refused, declared or streamed, and nothing stays pending', async () => {
+  const chunk = new Uint8Array(1024 * 1024);
+  const chunks = Math.ceil(DIARY_VIDEO_URL_MAX / chunk.length) + 1;
+  for (const declared of [DIARY_VIDEO_URL_MAX + 1, null]) {
+    let cancelled = 0;
+    mock.method(photoTransport, 'resolve', async () => [
+      { address: '93.184.215.14', family: 4 },
+    ]);
+    mock.method(photoTransport, 'get', async () => ({
+      status: 200,
+      location: null,
+      length: declared,
+      body: (async function* () {
+        for (let i = 0; i < chunks; i++) yield chunk;
+      })(),
+      cancel: () => void cancelled++,
+    }));
+    const r = await tool('add_entry', {
+      video: [{ url: 'https://files.example/long.mp4' }],
+    });
+    assert.equal(r.isError, true, String(declared));
+    assert.equal(
+      r.content[0].text,
+      'Video 1: the video is larger than 25 MB. Nothing was saved.'
+    );
+    assert.equal(cancelled, 1, String(declared));
+    assert.deepEqual(fileState(), NOTHING_STORED);
+    assert.equal(r2.puts.length, 0);
+    assert.deepEqual(await store.allEntries(), []);
+  }
 });
 
 test('a pending part of the owner’s recording cannot be attached as an agent’s upload', async () => {

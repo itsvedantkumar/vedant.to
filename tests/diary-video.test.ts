@@ -1,4 +1,5 @@
-// Covers lib/diary/video.ts: how a recording reaches the server. The server is
+// Covers lib/diary/video.ts: how a recording reaches the server, and
+// readSealedParts (components/diary/sealed.ts): how the page reads it back. The server is
 // a stand-in for the routes' answers (tests/diary-routes.test.ts proves the
 // routes themselves); the sealing is the real lib/diary/crypto.mjs, so every
 // stored part is opened back to the bytes it came from.
@@ -13,8 +14,10 @@ import {
   open,
   openBytes,
   photoAad,
+  sealBytes,
   videoAad,
 } from '@/lib/diary/crypto.mjs';
+import { readSealedParts } from '@/components/diary/sealed';
 import { isoIn } from '@/lib/diary/day';
 import { diaryEntryPlainSchema } from '@/lib/diary/schema';
 import {
@@ -39,6 +42,7 @@ type Seen = {
   query: URLSearchParams;
   headers: Headers;
   body: unknown;
+  signal: AbortSignal | null;
 };
 
 type Stored = { iv: string; ct: string; a: number; files: string[] };
@@ -77,6 +81,7 @@ function server(
       query: url.searchParams,
       headers: new Headers(init?.headers),
       body: init?.body ?? null,
+      signal: init?.signal ?? null,
     };
     seen.push(req);
     const custom = answer?.(req, seen.length);
@@ -133,7 +138,7 @@ function pauses() {
   return { asked, pause: async (ms: number) => void asked.push(ms) };
 }
 
-async function save(take: Take, srv: Server, waits = pauses()) {
+async function save(take: Take, srv: Server, waits = pauses(), signal?: AbortSignal) {
   const progress: [number, number][] = [];
   const result = await saveTake(
     key,
@@ -141,8 +146,7 @@ async function save(take: Take, srv: Server, waits = pauses()) {
     take,
     TZ,
     (done, total) => progress.push([done, total]),
-    srv.send,
-    waits.pause
+    { send: srv.send, pause: waits.pause, signal }
   );
   return { result, progress };
 }
@@ -433,4 +437,101 @@ test('a full diary or an ended session at the entry stops the save', async () =>
     const { result } = await save(take, srv);
     assert.deepEqual(result, { ok: false, why });
   }
+});
+
+test('two overlapping saves of one take send each part once and post one entry, in order', async () => {
+  const take = takeOf(3 * P, false);
+  const srv = server();
+  const [a, b] = await Promise.all([save(take, srv), save(take, srv)]);
+  assert.deepEqual(a.result, { ok: true });
+  assert.deepEqual(b.result, { ok: true });
+  const ids = srv.puts().map(idOf);
+  assert.equal(ids.length, 3);
+  assert.equal(srv.posts().length, 1);
+  const { sealed, plain } = await openEntry(srv);
+  assert.deepEqual(plain.video![0].parts, ids);
+  assert.deepEqual(sealed.files, ids);
+  for (const [i, id] of ids.entries()) {
+    const body = srv.files.get(id) as Uint8Array<ArrayBuffer>;
+    assert.deepEqual(
+      await openBytes(key, body, videoAad(id)),
+      take.bytes.subarray(i * P, (i + 1) * P)
+    );
+  }
+});
+
+test('an abort stops after the request in flight; a later save resumes without re-sending stored parts', async () => {
+  const take = takeOf(3 * P, false);
+  const stop = new AbortController();
+  // Requests: 1 room, 2 part 1, 3 part 2 (the save is aborted while it is in flight).
+  const down = server((_, n) => {
+    if (n === 3) stop.abort();
+    return undefined;
+  });
+  const { result } = await save(take, down, pauses(), stop.signal);
+  assert.equal(result.ok, false);
+  assert.equal(down.seen.length, 3, 'nothing is sent after the request in flight');
+  for (const req of down.seen) assert.equal(req.signal, stop.signal);
+  assert.equal(down.posts().length, 0);
+  assert.deepEqual(take.sent.parts, down.puts().map(idOf));
+
+  const up = server();
+  for (const id of take.sent.parts) up.files.set(id, down.files.get(id)!);
+  const { result: again } = await save(take, up);
+  assert.deepEqual(again, { ok: true });
+  assert.equal(up.puts().length, 1);
+  const { plain } = await openEntry(up);
+  assert.deepEqual(plain.video![0].parts, [...down.puts().map(idOf), idOf(up.puts()[0])]);
+});
+
+test('an abort during a retry wait stops the save before the next attempt', async () => {
+  const take = takeOf(10, false);
+  const stop = new AbortController();
+  const srv = server((req) =>
+    req.method === 'PUT' ? json({ error: 'x' }, 503) : undefined
+  );
+  const { result } = await save(
+    take,
+    srv,
+    {
+      asked: [],
+      pause: async () => void stop.abort(),
+    },
+    stop.signal
+  );
+  assert.equal(result.ok, false);
+  assert.equal(srv.puts().length, 1);
+});
+
+test('opening a video stops at the part in flight when it is aborted', async (t) => {
+  const ids = ['AAAAAAAAAAAAAAAA', 'BBBBBBBBBBBBBBBB', 'CCCCCCCCCCCCCCCC'];
+  const sealed = new Map<string, Uint8Array<ArrayBuffer>>();
+  for (const id of ids)
+    sealed.set(id, await sealBytes(key, new Uint8Array(randomBytes(100)), videoAad(id)));
+  const stop = new AbortController();
+  const asked: { id: string; signal: AbortSignal | null }[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    const id = input.split('/').pop()!;
+    asked.push({ id, signal: init?.signal ?? null });
+    return new Response(sealed.get(id));
+  });
+  const progress: number[] = [];
+  await assert.rejects(
+    readSealedParts(
+      key,
+      ids,
+      (id) => `/api/diary/video/${id}`,
+      videoAad,
+      'video/mp4',
+      (done) => {
+        progress.push(done);
+        // The tile is closed once the first part has opened.
+        if (done === 1) stop.abort();
+      },
+      stop.signal
+    ),
+    { name: 'AbortError' }
+  );
+  assert.deepEqual(asked, [{ id: ids[0], signal: stop.signal }]);
+  assert.deepEqual(progress, [1]);
 });

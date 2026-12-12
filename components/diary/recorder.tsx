@@ -135,29 +135,39 @@ const ROUND = `inline-flex size-16 items-center justify-center rounded-full bord
 
 const MAX_CLOCK = clock(DIARY_VIDEO_MS_MAX / 1000);
 
+/**
+ * Stop is ignored this long after recording starts: start and stop share a
+ * spot, so a double-click must not end a take before it holds a byte.
+ */
+const STOP_GRACE_MS = 500;
+
 export function Recorder({
   dataKey,
   proof,
   take,
   onTake,
+  onDrop,
   onSaved,
   onLeave,
   onLock,
   onExpired,
-  onActivity,
+  onBusy,
 }: {
   dataKey: CryptoKey;
   /** The manage proof (lib/diary/unlock.ts KeyHolder), which every write needs. */
   proof: string;
   /** The recording not yet saved, held by DiaryApp so a lock keeps it. */
   take: Take | null;
-  onTake: (take: Take | null) => void;
+  /** Hold this finished recording until it is saved or discarded. */
+  onTake: (take: Take) => void;
+  /** This recording was saved or discarded: forget it, unless a newer one is held. */
+  onDrop: (take: Take) => void;
   onSaved: () => void;
   onLeave: () => void;
   onLock: () => void;
   onExpired: () => void;
-  /** Called every second while counting down, recording or saving: no idle lock then. */
-  onActivity: () => void;
+  /** True from the countdown until the take is saved or failed: the idle lock waits. */
+  onBusy: (busy: boolean) => void;
 }) {
   const [current, setPhase] = useState<Phase>(() =>
     take ? { kind: 'failed', why: 'failed' } : { kind: 'asking' }
@@ -197,10 +207,14 @@ export function Recorder({
   const mounted = useRef(false);
   /** Bumped by every camera opening and by unmounting; a stale opening lets its stream go. */
   const opening = useRef({ n: 0 });
+  /** Bumped by a cancel, so a countdown tick already due cannot start recording. */
+  const countdowns = useRef(0);
+  /** Stops the save in progress when the screen goes (lock, leave, session ended). */
+  const saving = useRef<AbortController | null>(null);
   /** The latest callbacks, for work that finishes after a render (or after unmounting). */
-  const latest = useRef({ onTake, onSaved, onExpired, onActivity });
+  const latest = useRef({ onTake, onDrop, onSaved, onExpired, onBusy });
   useEffect(() => {
-    latest.current = { onTake, onSaved, onExpired, onActivity };
+    latest.current = { onTake, onDrop, onSaved, onExpired, onBusy };
   });
 
   const stopTracks = useCallback(() => {
@@ -240,8 +254,11 @@ export function Recorder({
             const track = opened.getVideoTracks()[0];
             const settings = track?.getSettings() ?? {};
             setMirror(settings.facingMode !== 'environment');
+            // Front and back on a phone or tablet only: a computer's camera
+            // may say which way it faces, and its cameras go in a list.
+            const touch = window.matchMedia?.('(pointer: coarse)').matches ?? false;
             const sides = track?.getCapabilities?.().facingMode ?? [];
-            if (sides.length > 0) {
+            if (touch && sides.length > 0) {
               setFlip(settings.facingMode === 'environment' ? 'user' : 'environment');
               setCameras([]);
             } else {
@@ -280,16 +297,30 @@ export function Recorder({
     async (made: Take) => {
       setConfirming(false);
       setPhase({ kind: 'saving', done: 0, total: 1 });
-      // A file this browser could not read or seal is a failed save like any other.
-      const result = await saveTake(dataKey, proof, made, tz, (done, total) => {
-        if (mounted.current) setPhase({ kind: 'saving', done, total });
-      }).catch(() => ({ ok: false, why: 'failed' }) as const);
+      saving.current?.abort();
+      const stop = new AbortController();
+      saving.current = stop;
+      // A file this browser could not read or seal is a failed save like any
+      // other. saveTake runs one save of a take at a time, so a save still
+      // settling from before a lock is waited for, never doubled.
+      const result = await saveTake(
+        dataKey,
+        proof,
+        made,
+        tz,
+        (done, total) => {
+          if (!stop.signal.aborted) setPhase({ kind: 'saving', done, total });
+        },
+        { signal: stop.signal }
+      ).catch(() => ({ ok: false, why: 'failed' }) as const);
+      if (saving.current === stop) saving.current = null;
       if (result.ok) {
-        latest.current.onTake(null);
-        if (mounted.current) latest.current.onSaved();
+        latest.current.onDrop(made);
+        if (!stop.signal.aborted) latest.current.onSaved();
         return;
       }
-      if (!mounted.current) return;
+      // Aborted: the screen is gone and the take stays held, to resume later.
+      if (stop.signal.aborted) return;
       if (result.why === 'ended') return latest.current.onExpired();
       setPhase({ kind: 'failed', why: result.why });
     },
@@ -301,8 +332,21 @@ export function Recorder({
     (type: RecorderType) => {
       recorder.current = null;
       const { at, t0, w, h } = started.current;
+      const blob = new Blob(chunks.current, { type: type.t });
+      chunks.current = [];
+      if (blob.size === 0) {
+        // Nothing was recorded (the camera gave no data): no take, the camera stays.
+        if (!mounted.current) return;
+        if (stream.current?.getVideoTracks()[0]?.readyState === 'live')
+          setPhase({ kind: 'ready' });
+        else {
+          setPhase({ kind: 'asking' });
+          openCamera('ready');
+        }
+        return;
+      }
       const made: Take = {
-        blob: new Blob(chunks.current, { type: type.t }),
+        blob,
         t: type.t,
         startedAt: at,
         ms: Math.min(performance.now() - t0, DIARY_VIDEO_MS_MAX),
@@ -311,13 +355,12 @@ export function Recorder({
         poster: poster.current,
         sent: unsent(),
       };
-      chunks.current = [];
       stopTracks();
       latest.current.onTake(made);
       // Unmounted while recording (the session ended elsewhere): it is saved after the next unlock.
       if (mounted.current) void save(made);
     },
-    [save, stopTracks]
+    [save, stopTracks, openCamera]
   );
 
   const stopRecording = useCallback(() => {
@@ -327,6 +370,12 @@ export function Recorder({
     rec.stop();
     setPhase({ kind: 'saving', done: 0, total: 1 });
   }, []);
+
+  /** The stop button: ignored just after the start, so a double-click keeps recording. */
+  const pressStop = useCallback(() => {
+    if (performance.now() - started.current.t0 < STOP_GRACE_MS) return;
+    stopRecording();
+  }, [stopRecording]);
 
   const startRecording = useCallback(() => {
     const live = stream.current;
@@ -374,7 +423,8 @@ export function Recorder({
 
   // Mounted: the camera opens and the countdown runs, unless a take is
   // waiting to be saved. Unmounted (lock, leave, session ended): the camera
-  // stops; a recording in progress ends and its take goes to DiaryApp.
+  // stops; a recording in progress ends and its take goes to DiaryApp; a
+  // save in progress stops after its request in flight, the take still held.
   useEffect(() => {
     mounted.current = true;
     const openings = opening.current;
@@ -382,6 +432,7 @@ export function Recorder({
     return () => {
       mounted.current = false;
       openings.n++;
+      saving.current?.abort();
       const rec = recorder.current;
       if (rec && rec.state !== 'inactive') rec.stop();
       stopTracks();
@@ -416,22 +467,34 @@ export function Recorder({
   const count = phase.kind === 'countdown' ? phase.n : 0;
   useEffect(() => {
     if (count === 0) return;
+    const run = countdowns.current;
     const timer = setTimeout(() => {
+      if (run !== countdowns.current) return;
       if (count > 1) setPhase({ kind: 'countdown', n: count - 1 });
       else startRecording();
     }, 1000);
     return () => clearTimeout(timer);
   }, [count, startRecording]);
 
+  /**
+   * Esc, the cancel button or a tap on the picture: back to ready, only while
+   * counting down. Once recording has started, stop and save is the way out.
+   */
+  const cancel = useCallback(() => {
+    if (recorder.current) return;
+    countdowns.current++;
+    setPhase((p) => (p.kind === 'countdown' ? { kind: 'ready' } : p));
+  }, []);
+
   const counting = phase.kind === 'countdown';
   useEffect(() => {
     if (!counting) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setPhase({ kind: 'ready' });
+      if (e.key === 'Escape') cancel();
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [counting]);
+  }, [counting, cancel]);
 
   // While recording: the clock, the 5-minute stop, and a stop that saves when
   // the camera goes away (unplugged, another app, an iPhone sent to the
@@ -482,26 +545,27 @@ export function Recorder({
     };
   }, [awake]);
 
+  // Counting down, recording and saving hold the idle lock off, even when the
+  // page comes back from the background after its 15 minutes.
   const busy = counting || awake;
   useEffect(() => {
     if (!busy) return;
-    const ping = () => latest.current.onActivity();
-    ping();
-    const timer = setInterval(ping, 1000);
-    return () => clearInterval(timer);
+    const mark = latest.current.onBusy;
+    mark(true);
+    return () => mark(false);
   }, [busy]);
 
-  // Leaving the page while a recording is in progress or unsaved asks first.
-  const guard = awake || take !== null;
+  // Leaving the page while recording or saving asks first. A take held
+  // after that is DiaryApp's to guard, locked or not.
   useEffect(() => {
-    if (!guard) return;
+    if (!awake) return;
     const ask = (e: BeforeUnloadEvent) => {
       e.preventDefault();
       e.returnValue = '';
     };
     window.addEventListener('beforeunload', ask);
     return () => window.removeEventListener('beforeunload', ask);
-  }, [guard]);
+  }, [awake]);
 
   // Focus follows the one control each step leads with.
   useEffect(() => {
@@ -540,12 +604,9 @@ export function Recorder({
     };
   }, [offersCopy, take]);
 
-  function cancel() {
-    setPhase({ kind: 'ready' });
-  }
-
   /** Opens the camera again from a button: asking at once, then `next`. */
   function reopen(next: 'countdown' | 'ready') {
+    countdowns.current++;
     setPhase({ kind: 'asking' });
     openCamera(next);
   }
@@ -561,7 +622,7 @@ export function Recorder({
 
   function discard() {
     setConfirming(false);
-    onTake(null);
+    if (take) onDrop(take);
     reopen('ready');
   }
 
@@ -688,7 +749,7 @@ export function Recorder({
                 type="button"
                 aria-label="stop and save"
                 className={ROUND}
-                onClick={stopRecording}
+                onClick={pressStop}
               >
                 <span
                   aria-hidden="true"

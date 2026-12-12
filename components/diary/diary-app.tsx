@@ -172,6 +172,8 @@ export function DiaryApp({ start = 'timeline' }: { start?: 'timeline' | 'record'
   /** The setup code was used, or turned out not to work: back to unlocking. */
   const [setupOver, setSetupOver] = useState(false);
   const lastActivity = useRef(0);
+  /** The record screen is counting down, recording or saving: no idle lock then. */
+  const recordBusy = useRef(false);
   const mainButton = useRef<HTMLButtonElement>(null);
 
   // Fragments never reach a server or a log, but the address bar, history
@@ -189,9 +191,16 @@ export function DiaryApp({ start = 'timeline' }: { start?: 'timeline' | 'record'
 
   const expired = useCallback(() => lock('ended'), [lock]);
 
-  const holdTake = useCallback((next: Take | null) => {
+  const holdTake = useCallback((next: Take) => {
     heldTake.current = next;
     setTake(next);
+  }, []);
+
+  /** `done` was saved or discarded; a newer take held since stays. */
+  const dropTake = useCallback((done: Take) => {
+    if (heldTake.current !== done) return;
+    heldTake.current = null;
+    setTake(null);
   }, []);
 
   /** Shows `view` and puts its address in the bar, without a navigation. */
@@ -202,7 +211,9 @@ export function DiaryApp({ start = 'timeline' }: { start?: 'timeline' | 'record'
   }, []);
 
   const leaveRecord = useCallback(() => show('timeline'), [show]);
-  const touched = useCallback(() => {
+  /** The idle clock restarts when the record screen stops being busy. */
+  const markBusy = useCallback((busy: boolean) => {
+    recordBusy.current = busy;
     lastActivity.current = Date.now();
   }, []);
 
@@ -277,7 +288,8 @@ export function DiaryApp({ start = 'timeline' }: { start?: 'timeline' | 'record'
       window.addEventListener(e, touch, { capture: true, passive: true });
 
     const check = () => {
-      if (idleExpired(lastActivity.current, Date.now())) lock('idle');
+      if (!recordBusy.current && idleExpired(lastActivity.current, Date.now()))
+        lock('idle');
     };
     const timer = window.setInterval(check, IDLE_CHECK_MS);
     // Coming back to the page also asks the server, so a session ended
@@ -315,6 +327,19 @@ export function DiaryApp({ start = 'timeline' }: { start?: 'timeline' | 'record'
     window.addEventListener('pagehide', onHide);
     return () => window.removeEventListener('pagehide', onHide);
   }, [isOpen]);
+
+  // A recording not yet saved is lost with the page: leaving asks first,
+  // locked or not.
+  const holding = take !== null;
+  useEffect(() => {
+    if (!holding) return;
+    const ask = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', ask);
+    return () => window.removeEventListener('beforeunload', ask);
+  }, [holding]);
 
   const settingUp = setupCode !== null && !setupOver;
 
@@ -381,11 +406,12 @@ export function DiaryApp({ start = 'timeline' }: { start?: 'timeline' | 'record'
         proof={state.holder.proof}
         take={take}
         onTake={holdTake}
+        onDrop={dropTake}
         onSaved={leaveRecord}
         onLeave={leaveRecord}
         onLock={() => lock()}
         onExpired={expired}
-        onActivity={touched}
+        onBusy={markBusy}
       />
     );
   }

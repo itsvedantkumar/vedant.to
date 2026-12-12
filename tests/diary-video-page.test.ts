@@ -64,11 +64,12 @@ test('the record screen first asks for the camera, offering no camera list and n
       proof: 'proof',
       take: null,
       onTake: () => {},
+      onDrop: () => {},
       onSaved: () => {},
       onLeave: () => {},
       onLock: () => {},
       onExpired: () => {},
-      onActivity: () => {},
+      onBusy: () => {},
     })
   );
   assert.match(html, /allow the camera and microphone to record\./);

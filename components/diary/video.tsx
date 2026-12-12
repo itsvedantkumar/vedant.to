@@ -4,9 +4,9 @@
 // a tap plays it in place. The server answers ciphertext only; the first
 // frame is a sealed JPEG fetched once the entry comes near the screen, and
 // the video's sealed parts are fetched and opened only on play, then joined
-// and played from a blob: URL. One video is open at a time; leaving the page
-// (lock, idle lock, delete, another view) stops it, takes its source away
-// and revokes every blob: URL.
+// and played from a blob: URL. One video is open at a time; opening another
+// or leaving the page (lock, idle lock, delete, another view) stops it,
+// stops fetching its parts, takes its source away and revokes every blob: URL.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { clock } from '@/components/diary/clock';
@@ -54,17 +54,22 @@ export function EntryVideo({
   const [play, setPlay] = useState<Play>({ kind: 'idle' });
   /** Bumped when an opening is abandoned (closed, unmounted), so its result is dropped. */
   const runs = useRef(0);
+  /** Stops the parts still to fetch of the opening in progress. */
+  const opening = useRef<AbortController | null>(null);
   /** A WebM recorded live says its length is Infinity until it is sought to the end once. */
   const measuring = useRef(false);
 
   const close = useCallback(() => {
     runs.current++;
+    opening.current?.abort();
+    opening.current = null;
     setPlay({ kind: 'idle' });
   }, []);
 
   useEffect(
     () => () => {
       runs.current++;
+      opening.current?.abort();
       if (closeOpened === close) closeOpened = null;
     },
     [close]
@@ -75,11 +80,13 @@ export function EntryVideo({
     if (!near || !posterRef) return;
     let live = true;
     let url: string | null = null;
+    const stop = new AbortController();
     readSealed(
       dataKey,
       `/api/diary/photos/${encodeURIComponent(posterRef.id)}`,
       photoAad(posterRef.id),
-      posterRef.t
+      posterRef.t,
+      stop.signal
     ).then(
       (blob) => {
         if (!live) return;
@@ -92,6 +99,7 @@ export function EntryVideo({
     );
     return () => {
       live = false;
+      stop.abort();
       if (url) URL.revokeObjectURL(url);
     };
   }, [near, dataKey, posterRef, onExpired]);
@@ -121,6 +129,9 @@ export function EntryVideo({
     if (closeOpened && closeOpened !== close) closeOpened();
     closeOpened = close;
     const run = ++runs.current;
+    opening.current?.abort();
+    const stop = new AbortController();
+    opening.current = stop;
     setPlay({ kind: 'opening', done: 0, total: video.parts.length });
     try {
       const blob = await readSealedParts(
@@ -131,7 +142,8 @@ export function EntryVideo({
         video.t,
         (done, total) => {
           if (run === runs.current) setPlay({ kind: 'opening', done, total });
-        }
+        },
+        stop.signal
       );
       if (run !== runs.current) return;
       if (blob === 'ended') return onExpired();
@@ -139,6 +151,8 @@ export function EntryVideo({
       setPlay({ kind: 'ready', url: URL.createObjectURL(blob) });
     } catch {
       if (run === runs.current) setPlay({ kind: 'failed' });
+    } finally {
+      if (opening.current === stop) opening.current = null;
     }
   }
 
