@@ -2429,14 +2429,16 @@ const SAVE_FAILED = "couldn't save the video. it's still here.";
 
 /**
  * Runs in a WebKit page before its scripts, which refuses getUserMedia under
- * Playwright: a camera made of a portrait canvas whose colour keeps turning,
- * and a quiet tone, as one stream; one camera listed.
+ * Playwright: a camera made of a portrait 720p canvas whose colour keeps
+ * turning under moving squares, and a quiet tone, as one stream; one camera
+ * listed. 720p is a phone camera's smallest usual size, and the size at which
+ * an H.264 level 3.0 recorder writes nothing in WebKit.
  */
 function cameraStandIn(): void {
   const open = () => {
     const canvas = document.createElement('canvas');
-    canvas.width = 360;
-    canvas.height = 640;
+    canvas.width = 720;
+    canvas.height = 1280;
     const g = canvas.getContext('2d');
     if (!g) throw new Error('no 2d canvas');
     let hue = 0;
@@ -2444,6 +2446,10 @@ function cameraStandIn(): void {
       hue = (hue + 9) % 360;
       g.fillStyle = `hsl(${hue} 70% 50%)`;
       g.fillRect(0, 0, canvas.width, canvas.height);
+      for (let i = 0; i < 24; i++) {
+        g.fillStyle = `hsl(${(hue + i * 15) % 360} 80% 40%)`;
+        g.fillRect((i * 97 + hue * 3) % 660, (i * 53 + hue * 5) % 1220, 60, 60);
+      }
     };
     paint();
     setInterval(paint, 40);
@@ -2660,6 +2666,11 @@ async function videoRun(engine: Engine): Promise<void> {
   await sleep(1500);
   await stopButton(page).click();
   await page.getByRole('progressbar').waitFor();
+  // WebKit writes nothing, with no error, for a frame its H.264 level cannot hold.
+  if (engine === 'webkit') {
+    const took = (await recordedBytes(page)).length;
+    assert.ok(took > 100_000, `the WebKit take is ${took} bytes`);
+  }
   await shot(page, name('saving'));
   await page.waitForURL(`${origin}/`, { timeout: 30_000 });
   await page.unroute('**/api/diary/files/**', slowParts);

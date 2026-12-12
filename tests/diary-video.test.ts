@@ -166,12 +166,24 @@ test('pickRecorderType asks for MP4 with AAC, then WebM, else nothing', () => {
     pickRecorderType(() => true),
     RECORDER_TYPES[0]
   );
-  assert.equal(RECORDER_TYPES[0].mime, 'video/mp4;codecs=avc1.42E01E,mp4a.40.2');
+  assert.equal(RECORDER_TYPES[0].mime, 'video/mp4;codecs=avc1.640028,mp4a.40.2');
   assert.equal(pickRecorderType((m) => m.startsWith('video/webm'))?.t, 'video/webm');
   assert.equal(
     pickRecorderType(() => false),
     null
   );
+});
+
+// WebKit writes an empty recording, with no error, when the frame is larger
+// than the level named in the codec string allows (level 3.0 holds 720 × 576);
+// a phone camera gives 720p or 1080p. Level 4.0 holds 1080p.
+test('no recorder type names an H.264 level below 4.0', () => {
+  for (const { mime } of RECORDER_TYPES)
+    for (const [, level] of mime.matchAll(/avc1\.[0-9A-F]{4}([0-9A-F]{2})/gi))
+      assert.ok(
+        parseInt(level, 16) >= 0x28,
+        `${mime} names level ${parseInt(level, 16) / 10}`
+      );
 });
 
 for (const [size, sealed] of [
