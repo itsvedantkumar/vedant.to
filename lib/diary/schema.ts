@@ -36,7 +36,59 @@ export const diaryPhotoRefSchema = z.object({
 
 export type DiaryPhotoRef = z.output<typeof diaryPhotoRefSchema>;
 
-/** An entry's plaintext, once opened. Text may be empty when a photo is attached. */
+/** Audio files one entry may carry, beside its photos. */
+export const DIARY_AUDIO_PER_ENTRY = 4;
+
+/**
+ * The audio types the diary stores (lib/diary/audio.ts sniffs them), each
+ * byte for byte as received. Only types Chrome and WebKit both play from a
+ * blob; a video file is kept whole and played as sound.
+ */
+export const DIARY_AUDIO_TYPES = [
+  'audio/ogg',
+  'audio/mpeg',
+  'audio/wav',
+  'audio/flac',
+  'audio/mp4',
+  'video/mp4',
+  'audio/webm',
+  'video/webm',
+] as const;
+
+export type DiaryAudioType = (typeof DIARY_AUDIO_TYPES)[number];
+
+const AUDIO_TYPES: ReadonlySet<string> = new Set(DIARY_AUDIO_TYPES);
+
+/** Whether a stored file's type is audio (else it is a photo). */
+export function isAudioType(t: string): t is DiaryAudioType {
+  return AUDIO_TYPES.has(t);
+}
+
+/** The file extension an audio type is downloaded and recovered under. */
+export const DIARY_AUDIO_EXT: Record<DiaryAudioType, string> = {
+  'audio/ogg': 'ogg',
+  'audio/mpeg': 'mp3',
+  'audio/wav': 'wav',
+  'audio/flac': 'flac',
+  'audio/mp4': 'm4a',
+  'video/mp4': 'mp4',
+  'audio/webm': 'webm',
+  'video/webm': 'webm',
+};
+
+/** An audio file as its entry lists it: id and type. */
+export const diaryAudioRefSchema = z.object({
+  id: z.string().regex(/^[A-Za-z0-9_-]{16}$/),
+  t: z.enum(DIARY_AUDIO_TYPES),
+});
+
+export type DiaryAudioRef = z.output<typeof diaryAudioRefSchema>;
+
+/**
+ * An entry's plaintext, once opened. Text may be empty when a photo or audio
+ * is attached. Audio has its own field so code that predates it still reads
+ * the text and photos.
+ */
 export const diaryEntryPlainSchema = z
   .object({
     v: z.literal(1),
@@ -44,8 +96,9 @@ export const diaryEntryPlainSchema = z
     at: z.string().max(40),
     via: z.string().max(40),
     photos: z.array(diaryPhotoRefSchema).min(1).max(DIARY_PHOTOS_PER_ENTRY).optional(),
+    audio: z.array(diaryAudioRefSchema).min(1).max(DIARY_AUDIO_PER_ENTRY).optional(),
   })
-  .refine((p) => p.text.length > 0 || p.photos !== undefined, {
-    message: 'an entry needs text or a photo',
+  .refine((p) => p.text.length > 0 || p.photos !== undefined || p.audio !== undefined, {
+    message: 'an entry needs text, a photo or audio',
     path: ['text'],
   });
