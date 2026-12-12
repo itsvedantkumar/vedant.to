@@ -19,6 +19,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  audioAad,
   entryAad,
   generateRecoveryKeyPair,
   importDataKey,
@@ -199,6 +200,9 @@ test('recoverDiary groups entries by day in the zone, oldest first', async () =>
     photos: 0,
     missingPhotos: 0,
     failedPhotos: [],
+    audio: 0,
+    missingAudio: 0,
+    failedAudio: [],
   });
   const utc = await recoverDiary(exportObj, privateJwk, 'UTC');
   assert.deepEqual(
@@ -543,4 +547,246 @@ test('the CLI refuses a --photos path that is not a directory and writes nothing
   assert.equal(run.status, 2);
   assert.match(run.stderr, /--photos/);
   assert.equal(existsSync(outDir), false);
+});
+
+// On 2026-12-13 (Kolkata): an entry with text, a voice note and a photo, then
+// one with two audio files and nothing else. Recovery never sniffs, so the
+// bytes are random behind a container's magic.
+const AUDIO_DAY = '2026-12-13.md';
+
+/** makeDiary plus entries with audio, exported the way the server does. */
+async function makeAudioDiary() {
+  const diary = await makeDiary();
+  const { exportObj, key } = diary;
+  const magic = (head: string, size: number) => {
+    const bytes = crypto.getRandomValues(new Uint8Array(size));
+    bytes.set(new TextEncoder().encode(head));
+    return bytes;
+  };
+  const files = [
+    { kind: 'audio', t: 'audio/ogg', ext: 'ogg', wall: '2026-12-13T08:05', head: 'OggS' },
+    { kind: 'photo', t: 'image/jpeg', ext: 'jpg', wall: '2026-12-13T08:05', head: '' },
+    { kind: 'audio', t: 'audio/ogg', ext: 'ogg', wall: '2026-12-13T21:30', head: 'OggS' },
+    { kind: 'audio', t: 'audio/mpeg', ext: 'mp3', wall: '2026-12-13T21:30', head: 'ID3' },
+  ].map((f) => ({ ...f, id: newEntryId(), plain: magic(f.head, 5000) }));
+  const objects: Record<string, Uint8Array<ArrayBuffer>> = {};
+  for (const f of files) {
+    const aad = f.kind === 'audio' ? audioAad(f.id) : photoAad(f.id);
+    objects[f.id] = await sealBytes(key, f.plain, aad);
+  }
+  const records = [];
+  for (const [wall, text] of [
+    ['2026-12-13T08:05', 'walk'],
+    ['2026-12-13T21:30', ''],
+  ]) {
+    const id = newEntryId();
+    const a = wallToMs(wall, KOLKATA);
+    const mine = files.filter((f) => f.wall === wall);
+    const photos = mine.filter((f) => f.kind === 'photo');
+    const plain = JSON.stringify({
+      v: 1,
+      text,
+      at: isoIn(a, KOLKATA),
+      via: 'instinct',
+      ...(photos.length > 0 && {
+        photos: photos.map((f) => ({ id: f.id, t: f.t, w: 0, h: 0 })),
+      }),
+      audio: mine.filter((f) => f.kind === 'audio').map((f) => ({ id: f.id, t: f.t })),
+    });
+    exportObj.entries.push({ id, v: 1, a, ...(await seal(key, plain, entryAad(id))) });
+    records.push(
+      ...mine.map((f) => ({
+        id: f.id,
+        v: 1,
+        e: id,
+        b: objects[f.id].length,
+        t: f.t,
+        w: 0,
+        h: 0,
+        at: a,
+      }))
+    );
+  }
+  const voice = files.filter((f) => f.kind === 'audio');
+  return {
+    ...diary,
+    exportObj: { ...exportObj, photos: records },
+    files,
+    voice,
+    objects,
+  };
+}
+
+/** The 2026-12-13 page, each file either linked or noted as not recovered. */
+function audioPage(
+  files: { kind: string; id: string; ext: string }[],
+  recovered: string[]
+) {
+  const line = (f: { kind: string; id: string; ext: string }) => {
+    if (!recovered.includes(f.id)) return `_${f.kind} ${f.id} not recovered_`;
+    const file = `${f.id}.${f.ext}`;
+    return f.kind === 'audio' ? `[audio](${file})` : `![photo](${file})`;
+  };
+  return [
+    '# sunday, december 13, 2026',
+    '',
+    '## 8:05 am',
+    '',
+    'walk',
+    '',
+    line(files[0]),
+    line(files[1]),
+    '',
+    '_via instinct_',
+    '',
+    '## 9:30 pm',
+    '',
+    line(files[2]),
+    line(files[3]),
+    '',
+    '_via instinct_',
+    '',
+  ].join('\n');
+}
+
+test('recoverDiary decrypts each audio file to identical bytes and links it after the text', async () => {
+  const { exportObj, privateJwk, files, objects } = await makeAudioDiary();
+  const written = new Map<string, Uint8Array>();
+  const result = await recoverDiary(exportObj, privateJwk, KOLKATA, {
+    read: (id) => objects[id] ?? null,
+    write: (file, bytes) => written.set(file, bytes),
+  });
+  assert.equal(result.entries, 6);
+  assert.deepEqual(result.failed, []);
+  assert.equal(result.photos, 1);
+  assert.equal(result.audio, 3);
+  assert.equal(result.missingAudio, 0);
+  assert.deepEqual(result.failedAudio, []);
+  assert.equal(
+    result.pages.find((p) => p.day === '2026-12-13')?.markdown,
+    audioPage(
+      files,
+      files.map((f) => f.id)
+    )
+  );
+  assert.deepEqual(new Map(files.map((f) => [`${f.id}.${f.ext}`, f.plain])), written);
+});
+
+test('an audio object sealed under the photo label does not open as audio', async () => {
+  const { exportObj, privateJwk, key, voice, objects } = await makeAudioDiary();
+  const asPhoto = await sealBytes(key, voice[0].plain, photoAad(voice[0].id));
+  const result = await recoverDiary(exportObj, privateJwk, KOLKATA, {
+    read: (id) => (id === voice[0].id ? asPhoto : (objects[id] ?? null)),
+    write: () => {},
+  });
+  assert.deepEqual(result.failedAudio, [voice[0].id]);
+  assert.equal(result.audio, 2);
+});
+
+test('the CLI with --photos writes each audio file next to its day, private, byte for byte', async (t) => {
+  const { exportObj, privateJwk, files, voice, objects } = await makeAudioDiary();
+  const { exportPath, outDir } = await setup(t, exportObj);
+  const photosDir = await setupPhotos(t, objects);
+
+  const run = runCli(
+    [exportPath, outDir, '--tz', KOLKATA, '--photos', photosDir],
+    privateJwk
+  );
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /recovered 6 entries in 3 days to /);
+  assert.match(run.stdout, /recovered 1 photos/);
+  assert.match(run.stdout, /recovered 3 audio files/);
+  assert.doesNotMatch(run.stdout + run.stderr, /walk|instinct/);
+
+  const out = readAll(outDir);
+  assert.equal(
+    out[AUDIO_DAY],
+    audioPage(
+      files,
+      files.map((f) => f.id)
+    )
+  );
+  assert.equal(voice[0].ext, 'ogg');
+  for (const f of voice) {
+    const file = join(outDir, `${f.id}.${f.ext}`);
+    assert.deepEqual(new Uint8Array(readFileSync(file)), f.plain);
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+  }
+});
+
+test('an audio file missing from --photos is counted and the run still succeeds', async (t) => {
+  const { exportObj, privateJwk, files, voice, objects } = await makeAudioDiary();
+  const { exportPath, outDir } = await setup(t, exportObj);
+  const rest = { ...objects };
+  delete rest[voice[2].id];
+  const photosDir = await setupPhotos(t, rest);
+
+  const run = runCli(
+    [exportPath, outDir, '--tz', KOLKATA, '--photos', photosDir],
+    privateJwk
+  );
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /recovered 2 audio files/);
+  assert.match(run.stdout, /1 audio files missing from /);
+  assert.equal(
+    readAll(outDir)[AUDIO_DAY],
+    audioPage(
+      files,
+      files.filter((f) => f.id !== voice[2].id).map((f) => f.id)
+    )
+  );
+  assert.equal(existsSync(join(outDir, `${voice[2].id}.mp3`)), false);
+});
+
+test('a tampered audio file fails alone: its id is listed, everything else is written', async (t) => {
+  const { exportObj, privateJwk, files, voice, objects } = await makeAudioDiary();
+  const { exportPath, outDir } = await setup(t, exportObj);
+  const bad = objects[voice[0].id].slice();
+  bad[40] ^= 1;
+  const photosDir = await setupPhotos(t, { ...objects, [voice[0].id]: bad });
+
+  const run = runCli(
+    [exportPath, outDir, '--tz', KOLKATA, '--photos', photosDir],
+    privateJwk
+  );
+  assert.equal(run.status, 1);
+  assert.match(run.stdout, /recovered 6 entries in 3 days to /);
+  assert.match(run.stdout, /recovered 1 photos/);
+  assert.match(run.stdout, /recovered 2 audio files/);
+  assert.match(run.stderr, new RegExp(`1 audio files failed: ${voice[0].id}`));
+  assert.doesNotMatch(run.stderr, /photos failed/);
+  const out = readAll(outDir);
+  assert.equal(
+    out[AUDIO_DAY],
+    audioPage(
+      files,
+      files.slice(1).map((f) => f.id)
+    )
+  );
+  assert.equal(out['2026-12-10.md'], KOLKATA_FILES['2026-12-10.md']);
+  assert.equal(existsSync(join(outDir, `${voice[0].id}.ogg`)), false);
+  for (const f of files.slice(1)) {
+    assert.deepEqual(
+      new Uint8Array(readFileSync(join(outDir, `${f.id}.${f.ext}`))),
+      f.plain
+    );
+  }
+});
+
+test('without --photos the audio files are counted as not recovered', async (t) => {
+  const { exportObj, privateJwk, files } = await makeAudioDiary();
+  const { exportPath, outDir } = await setup(t, exportObj);
+
+  const run = runCli([exportPath, outDir, '--tz', KOLKATA], privateJwk);
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /3 audio files not recovered; add them with --photos <dir>/);
+  const out = readAll(outDir);
+  assert.deepEqual(Object.keys(out), ['2026-12-10.md', '2026-12-11.md', AUDIO_DAY]);
+  assert.equal(out[AUDIO_DAY], audioPage(files, []));
+});
+
+test('the usage text says --photos holds photos and audio', () => {
+  const run = runCli([]);
+  assert.equal(run.status, 2);
+  assert.match(run.stderr, /--photos <dir of photo and audio objects>/);
 });
