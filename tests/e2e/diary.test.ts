@@ -73,13 +73,18 @@ import {
   manageProof,
   open as openEntry,
   openBytes,
+  photoAad,
   seal,
   sealBytes,
   unwrapForPasskey,
   videoAad,
 } from '@/lib/diary/crypto.mjs';
 import { DIARY_DEV_HOST } from '@/lib/diary/headers.mjs';
-import { diaryEntryPlainSchema, type DiaryAudioType } from '@/lib/diary/schema';
+import {
+  diaryEntryPlainSchema,
+  type DiaryAudioType,
+  type DiaryVideoRef,
+} from '@/lib/diary/schema';
 import type { PhotoRecord } from '@/lib/diary/store';
 import { diaryPhotoRecordSchema } from '@/lib/validation';
 import { freePort, launchBrowser, startServer, type Server } from '@/tests/e2e/server';
@@ -2997,6 +3002,339 @@ for (const engine of ['chrome', 'webkit'] as const)
     `a video recorded on /record saves, plays and survives a storage outage, in ${engine === 'chrome' ? 'Chrome' : 'WebKit'}`,
     { skip: engine === 'webkit' && WEBKIT_MISSING, timeout: 300_000 },
     () => videoRun(engine)
+  );
+
+/** Records one take of about `ms` on the record screen, from the open timeline; the entry it saved. */
+async function recordTake(
+  page: Page,
+  ms: number
+): Promise<{ id: string; score: number }> {
+  await page.getByRole('button', { name: 'record', exact: true }).click();
+  await stopButton(page).waitFor({ timeout: 15_000 });
+  await previewLive(page);
+  await sleep(ms);
+  await stopButton(page).click();
+  await page.waitForURL(`${origin}/`, { timeout: 60_000 });
+  return newestEntry();
+}
+
+/** A video entry opened by the owner: its reference, its whole file and its first frame. */
+type OpenedVideo = {
+  id: string;
+  /** The entry's place in the timeline (ms). */
+  at: number;
+  ref: DiaryVideoRef;
+  bytes: Buffer;
+  poster: Buffer | null;
+};
+
+/** The first video of the entry `id` (placed at `at`), opened from the store and the bucket. */
+async function openedVideo(
+  key: CryptoKey,
+  { id, score }: { id: string; score: number }
+): Promise<OpenedVideo> {
+  const [ref] = (await openedEntry(key, id)).video ?? [];
+  assert.ok(ref, `entry ${id} lists no video`);
+  let poster: Buffer | null = null;
+  if (ref.poster) {
+    const body = bucket.objects.get(`${BUCKET}/diary/photos/${ref.poster.id}`);
+    assert.ok(body, `poster ${ref.poster.id} is not in the bucket`);
+    poster = Buffer.from(
+      await openBytes(key, new Uint8Array(body), photoAad(ref.poster.id))
+    );
+  }
+  return { id, at: score, ref, bytes: await storedVideo(key, ref.parts), poster };
+}
+
+type Owner = { key: CryptoKey; proof: string };
+
+/** The headers the open page sends on a write: its origin and the manage proof. */
+const ownerHeaders = ({ proof }: Owner) => ({
+  Origin: origin,
+  [DIARY_PROOF_HEADER]: proof,
+});
+
+/** Seals `plain` under a new id and stores it as the owner's pending file, as the page does; the id. */
+async function putOwnerFile(
+  context: BrowserContext,
+  owner: Owner,
+  plain: Uint8Array<ArrayBuffer>,
+  aad: (id: string) => string,
+  query: Record<string, string>
+): Promise<string> {
+  const id = randomBytes(12).toString('base64url');
+  const res = await context.request.put(
+    `${origin}/api/diary/files/${id}?${new URLSearchParams(query)}`,
+    {
+      headers: { ...ownerHeaders(owner), 'Content-Type': 'application/octet-stream' },
+      data: Buffer.from(await sealBytes(owner.key, plain, aad(id))),
+    }
+  );
+  assert.equal(res.status(), 201, await res.text());
+  return id;
+}
+
+/**
+ * Stores `video.bytes` again as a new recorded entry at `video.at`, written as
+ * the owner from Node the way the record screen writes one: the file cut into
+ * `parts` consecutive slices of equal length (the last one shorter by the
+ * remainder), each sealed under its own id, its first frame too, then the
+ * entry that claims them. `video` may come from another engine's recording.
+ */
+async function writeVideoEntry(
+  context: BrowserContext,
+  owner: Owner,
+  video: Pick<OpenedVideo, 'at' | 'bytes' | 'poster'> & {
+    ref: Omit<DiaryVideoRef, 'parts'>;
+  },
+  parts: number
+): Promise<{ id: string; parts: string[] }> {
+  const { bytes, ref } = video;
+  assert.ok(bytes.length >= parts, `${bytes.length} bytes cannot make ${parts} parts`);
+  const size = Math.ceil(bytes.length / parts);
+  const ids: string[] = [];
+  for (let at = 0; at < bytes.length; at += size)
+    ids.push(
+      await putOwnerFile(
+        context,
+        owner,
+        new Uint8Array(bytes.subarray(at, at + size)),
+        videoAad,
+        { t: ref.t }
+      )
+    );
+  assert.equal(ids.length, parts);
+  let poster: DiaryVideoRef['poster'];
+  if (video.poster && ref.poster) {
+    const { w, h } = ref.poster;
+    const id = await putOwnerFile(
+      context,
+      owner,
+      new Uint8Array(video.poster),
+      photoAad,
+      { t: 'image/jpeg', w: String(w), h: String(h) }
+    );
+    poster = { id, t: 'image/jpeg', w, h };
+  }
+  const entry: DiaryVideoRef = {
+    t: ref.t,
+    parts: ids,
+    ms: ref.ms,
+    w: ref.w,
+    h: ref.h,
+    ...(poster && { poster }),
+  };
+  const id = randomBytes(12).toString('base64url');
+  const sealed = await seal(
+    owner.key,
+    JSON.stringify({
+      v: 1,
+      text: '',
+      at: isoIn(video.at, ZONE),
+      via: 'record',
+      video: [entry],
+    }),
+    entryAad(id)
+  );
+  const res = await context.request.post(`${origin}/api/diary/entries`, {
+    headers: { ...ownerHeaders(owner), 'Content-Type': 'application/json' },
+    data: { id, ...sealed, a: video.at, files: poster ? [...ids, poster.id] : ids },
+  });
+  assert.equal(res.status(), 201, await res.text());
+  return { id, parts: ids };
+}
+
+/** Deletes the entry `id` as the owner. */
+async function deleteEntryAsOwner(
+  context: BrowserContext,
+  owner: Owner,
+  id: string
+): Promise<void> {
+  const res = await context.request.delete(`${origin}/api/diary/entries/${id}`, {
+    headers: ownerHeaders(owner),
+  });
+  assert.equal(res.status(), 200, await res.text());
+}
+
+// The delays production adds, measured on 2026-12-13 (docs: the playback
+// plan's "What was measured" table): one 4 MiB part read through the site's
+// function (India → Vercel's bom1 edge → the function in iad1 → R2 in APAC →
+// back) took 2.45 to 3.02 s, mean 2.83 s (`vercel logs requests`, V's own
+// play, 6 parts); a call to the function with no work 0.34 to 0.49 s warm
+// (curl, 5 tries); the same sealed part read straight from R2 0.26 s
+// (GetObject × 4). Injected with context.route.
+const VIA_SERVER_PART_MS = 2830;
+const API_CALL_MS = 450;
+const DIRECT_PART_MS = 260;
+/** Tap to first frame, at most, on home Wi-Fi. */
+const FIRST_FRAME_TARGET_MS = 2000;
+/** Off until the direct reads land (plan step 5); until then the timing is only printed. */
+const ASSERT_FIRST_FRAME = false;
+
+/** Holds every request in `context` that production makes slow by the time it takes there. */
+async function productionDelays(context: BrowserContext): Promise<void> {
+  const held = (ms: number) => (route: Route) => sleep(ms).then(() => route.continue());
+  const here = (url: URL, path: (p: string) => boolean) =>
+    url.origin === origin && path(url.pathname);
+  await context.route(
+    (url) => here(url, (p) => p.startsWith('/api/diary/video/')),
+    held(VIA_SERVER_PART_MS)
+  );
+  await context.route(
+    (url) => here(url, (p) => p === '/api/diary/files'),
+    held(API_CALL_MS)
+  );
+  await context.route(
+    (url) => here(url, (p) => p.startsWith('/api/diary/files/')),
+    (route) =>
+      route.request().method() === 'POST' ? held(API_CALL_MS)(route) : route.fallback()
+  );
+  // Registered after diaryPage's catch-all, so it runs first and lets the
+  // bucket's requests through (continue, not fallback).
+  await context.route(
+    (url) => url.origin === new URL(bucket.url).origin,
+    held(DIRECT_PART_MS)
+  );
+}
+
+type Timed = Window & {
+  __timing?: { frame: number; videos: number };
+  __timingClick?(): Promise<void>;
+};
+
+/**
+ * From the tap on `tile`'s play button to its video's first frame, and to the
+ * end of the last of `parts` arriving, read through the site or straight
+ * from the bucket, in ms. The tap and the frame are both timed on the page's
+ * real clock (its Date and performance.now are the installed clock's); the
+ * downloads in Node, from the moment the page reports the tap.
+ */
+async function timeFirstFrame(
+  page: Page,
+  tile: Locator,
+  parts: string[]
+): Promise<{ firstFrame: number; downloadEnd: number }> {
+  let tapped = 0;
+  await page.exposeFunction('__timingClick', () => {
+    tapped = Date.now();
+  });
+  const finished = new Map<string, number>();
+  const bucketOrigin = new URL(bucket.url).origin;
+  page.on('requestfinished', (req) => {
+    const url = new URL(req.url());
+    const part = parts.find((id) => url.pathname.endsWith(`/${id}`));
+    if (
+      part &&
+      req.method() === 'GET' &&
+      (url.origin === bucketOrigin ||
+        (url.origin === origin && url.pathname.startsWith('/api/diary/video/')))
+    )
+      finished.set(part, Date.now());
+  });
+  const button = tile.getByRole('button', { name: /^play video, / });
+  await button.evaluate((el) => {
+    const w = window as unknown as Timed;
+    const timing = { frame: -1, videos: 0 };
+    w.__timing = timing;
+    const group = el.closest('[role="group"]');
+    if (!group) throw new Error('the play button is in no tile');
+    el.addEventListener(
+      'click',
+      () => {
+        // A new event's timeStamp is the page's real now: performance.now
+        // is the installed clock's, Playwright's input events carry a
+        // timeStamp of their own, and the frame callback's `now` came out
+        // seconds before the tap in both engines.
+        const now = () => new Event('now').timeStamp;
+        const tap = now();
+        void w.__timingClick?.();
+        const at = () => {
+          if (timing.frame < 0) timing.frame = now() - tap;
+        };
+        const armed = new WeakSet<HTMLVideoElement>();
+        const arm = (v: HTMLVideoElement) => {
+          if (armed.has(v)) return;
+          armed.add(v);
+          timing.videos++;
+          if ('requestVideoFrameCallback' in v) v.requestVideoFrameCallback(at);
+          else
+            (v as HTMLVideoElement).addEventListener('loadeddata', at, {
+              once: true,
+            });
+        };
+        group.querySelectorAll('video').forEach(arm);
+        new MutationObserver(() => group.querySelectorAll('video').forEach(arm)).observe(
+          group,
+          { childList: true, subtree: true }
+        );
+      },
+      { capture: true, once: true }
+    );
+  });
+  await button.click();
+  let firstFrame = -1;
+  await until(
+    async () => {
+      firstFrame =
+        (await page.evaluate(() => (window as unknown as Timed).__timing?.frame)) ?? -1;
+      return firstFrame >= 0 && finished.size === parts.length;
+    },
+    () =>
+      `first frame ${tapped ? 'not shown' : 'never tapped'}, ${finished.size} of ${parts.length} parts read`,
+    120_000
+  ).catch(async (err: unknown) => {
+    throw new Error(
+      `${String(err)}: ${JSON.stringify(await page.evaluate(() => (window as unknown as Timed).__timing))}`
+    );
+  });
+  return { firstFrame, downloadEnd: Math.max(...finished.values()) - tapped };
+}
+
+/**
+ * Tap to first frame on a 3-part video, with production's delays injected:
+ * a take of about 12 s recorded on the record screen is stored again by the
+ * owner cut into 3 equal parts (the first entry deleted), and the new one is
+ * played at phone width. Prints `timing <engine> first-frame=<ms>
+ * download-end=<ms> parts=3`. Only with E2E_TIMING set
+ * (`npm run e2e:diary:timing`, after `npm run build`).
+ */
+async function timingRun(engine: Engine): Promise<void> {
+  const { context, page, errors } = await openVideoDiary(engine);
+  await unlock(page, errors, createButton(page));
+  const take = await recordTake(page, 12_000);
+  const owner = await ownerKey();
+  const recorded = await openedVideo(owner.key, take);
+  const written = await writeVideoEntry(context, owner, recorded, 3);
+  await deleteEntryAsOwner(context, owner, take.id);
+
+  await page.setViewportSize(PHONE);
+  await productionDelays(context);
+  await page.goto(`${origin}/`);
+  await unlock(page, errors);
+  await until(async () => (await videoGroups(page).count()) === 1, 'the 3-part video');
+  const tile = videoGroups(page).first();
+  if (recorded.poster) await drawn(tile.locator('img'));
+
+  const { firstFrame, downloadEnd } = await timeFirstFrame(page, tile, written.parts);
+  console.log(
+    `timing ${engine} first-frame=${Math.round(firstFrame)} download-end=${Math.round(downloadEnd)} parts=3`
+  );
+  if (ASSERT_FIRST_FRAME)
+    assert.ok(
+      firstFrame <= FIRST_FRAME_TARGET_MS,
+      `first frame after ${Math.round(firstFrame)} ms`
+    );
+  await context.close();
+}
+
+for (const engine of ['chrome', 'webkit'] as const)
+  test(
+    `timing: tap to first frame, ${engine}`,
+    {
+      skip: !process.env.E2E_TIMING || (engine === 'webkit' && WEBKIT_MISSING),
+      timeout: 300_000,
+    },
+    () => timingRun(engine)
   );
 
 after(async () => {
