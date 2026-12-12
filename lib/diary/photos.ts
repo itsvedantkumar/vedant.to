@@ -53,6 +53,7 @@ import {
 import {
   addPendingPhoto,
   dropPendingPhoto,
+  pendingPhoto,
   purgePhotos,
   stalePhotos,
 } from '@/lib/diary/store';
@@ -338,8 +339,15 @@ export async function savePhoto<T extends DiaryPhotoType | DiaryAudioType>(
       })
     );
   } catch (err) {
-    await dropPendingPhoto(id, agent).catch(() => false);
-    await storage.client.send(new DeleteObjectCommand(object)).catch(() => null);
+    // The object goes first, in case the write landed after all; only then
+    // the record, so no object is ever left without one. When the delete
+    // fails, the record stays pending and the purge deletes the object
+    // before it forgets the record.
+    const deleted = await storage.client
+      .send(new DeleteObjectCommand(object))
+      .then(() => true)
+      .catch(() => false);
+    if (deleted) await dropPendingPhoto(id, agent).catch(() => false);
     console.error(
       `[diary] file store failed (${err instanceof Error ? err.name : typeof err})`
     );
@@ -350,11 +358,14 @@ export async function savePhoto<T extends DiaryPhotoType | DiaryAudioType>(
 
 /**
  * Undoes the pending photos and audio files `ids` of connection `agent`, as
- * when the entry they were stored for is refused: each record still pending
- * is dropped (dropPendingPhoto), then the objects of those dropped are
- * deleted in one quiet DeleteObjects call. A file an entry claimed meanwhile
- * is left alone. Never throws: a failure is logged, and a record left behind
- * is purged with the other expired uploads.
+ * when the entry they were stored for is refused. The objects of those still
+ * pending go first, in one quiet DeleteObjects call; then the records of
+ * those deleted are dropped (dropPendingPhoto), so no object is ever left
+ * without a record. A file an entry claimed is left alone: these ids were
+ * never shown to anyone, so only the refused call's own entry could have
+ * claimed them, and it has answered by now. Never throws: a failure is
+ * logged, and a record left behind is purged with the other expired
+ * uploads, its object deleted first.
  */
 export async function discardPending(
   storage: PhotoStorage,
@@ -363,28 +374,34 @@ export async function discardPending(
 ): Promise<void> {
   if (ids.length === 0) return;
   let failed = false;
-  const dropped = await Promise.all(
+  const records = await Promise.all(
     ids.map((id) =>
-      dropPendingPhoto(id, agent).catch(() => {
+      pendingPhoto(id).catch(() => {
         failed = true;
-        return false;
+        return null;
       })
     )
   );
-  const gone = ids.filter((_, i) => dropped[i]);
-  if (gone.length > 0) {
-    const deleted = await storage.client
+  const pending = ids.filter((_, i) => records[i]);
+  if (pending.length > 0) {
+    const sent = await storage.client
       .send(
         new DeleteObjectsCommand({
           Bucket: storage.bucket,
           Delete: {
-            Objects: gone.map((id) => ({ Key: photoObjectKey(id) })),
+            Objects: pending.map((id) => ({ Key: photoObjectKey(id) })),
             Quiet: true,
           },
         })
       )
       .catch(() => null);
-    if (!deleted || (deleted.Errors?.length ?? 0) > 0) failed = true;
+    const refused = new Set(sent?.Errors?.map((error) => error.Key));
+    const deleted = sent ? pending.filter((id) => !refused.has(photoObjectKey(id))) : [];
+    if (deleted.length < pending.length) failed = true;
+    const dropped = await Promise.all(
+      deleted.map((id) => dropPendingPhoto(id, agent).catch(() => false))
+    );
+    if (dropped.includes(false)) failed = true;
   }
   if (failed) console.error('[diary] discarding files failed');
 }

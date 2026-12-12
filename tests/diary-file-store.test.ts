@@ -171,6 +171,16 @@ test('a failed cleanup after a failed write is swallowed; the purge has the rest
   assert.equal(Object.keys(counted().pending).length, 1);
 });
 
+test('when the object cannot be deleted either, the record stays pending so the purge deletes it first', async () => {
+  mock.method(console, 'error', () => {});
+  r2.putsFail = true;
+  r2.deletesFail = true;
+  const got = await savePhoto(storage(), key, audio(), AGENT);
+  assert.deepEqual(got, { ok: false, why: 'storage' });
+  // Dropping the record now would orphan an object the write may have left.
+  assert.equal(Object.keys(counted().pending).length, 1);
+});
+
 test('a Redis failure while saving still throws', async () => {
   const realEval = fake.eval.bind(fake);
   mock.method(fake, 'eval', async (script: string, keys: string[], args: string[]) => {
@@ -232,6 +242,16 @@ test('discardPending never throws, whatever fails; each failure is logged', asyn
   const a = await saved(audio());
   r2.deletesFail = true;
   await discardPending(storage(), [a], AGENT);
+  // Its object may still be there, so its record stays for the purge, which
+  // deletes the object before it forgets the record.
+  assert.ok(counted().pending[a]);
+  r2.deletesFail = false;
+  const refused = await saved(audio());
+  const fine = await saved(audio());
+  r2.refusedDeletes.add(`${BUCKET}/${photoObjectKey(refused)}`);
+  await discardPending(storage(), [refused, fine], AGENT);
+  assert.ok(counted().pending[refused]);
+  assert.equal(counted().pending[fine], undefined);
   const b = await saved(audio());
   mock.method(fake, 'eval', async () => {
     throw new Error('redis down');
@@ -240,6 +260,10 @@ test('discardPending never throws, whatever fails; each failure is logged', asyn
   await discardPending(storage(), [], AGENT);
   assert.deepEqual(
     logged.mock.calls.map((c) => c.arguments),
-    [['[diary] discarding files failed'], ['[diary] discarding files failed']]
+    [
+      ['[diary] discarding files failed'],
+      ['[diary] discarding files failed'],
+      ['[diary] discarding files failed'],
+    ]
   );
 });

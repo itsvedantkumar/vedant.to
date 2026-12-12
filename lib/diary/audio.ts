@@ -248,10 +248,17 @@ function element(b: Uint8Array, at: number, to: number): Element | null {
   return { id, body, end: unknown ? null : body + size };
 }
 
-/** The text of a string element, trailing NUL padding dropped. */
+/** Longest string element read: DocType and CodecID are a few bytes. */
+const TEXT_MAX = 64;
+
+/**
+ * The text of a string element, trailing NUL padding dropped; '' (which
+ * matches nothing) when longer than TEXT_MAX.
+ */
 function text(b: Uint8Array, el: Element & { end: number }): string {
   let end = el.end;
   while (end > el.body && b[end - 1] === 0) end--;
+  if (end - el.body > TEXT_MAX) return '';
   return String.fromCharCode(...b.subarray(el.body, end));
 }
 

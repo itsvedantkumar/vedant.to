@@ -288,6 +288,15 @@ for (const [name, bytes] of REFUSED) {
   });
 }
 
+test('a WebM whose DocType is hundreds of kilobytes long is refused, not thrown on', () => {
+  // EBML header of 300 000 bytes holding one DocType of 299 994 'A's.
+  const bytes = new Uint8Array(300_014).fill(0x41);
+  bytes.set([
+    0x1a, 0x45, 0xdf, 0xa3, 0x10, 0x04, 0x93, 0xe6, 0x42, 0x82, 0x10, 0x04, 0x93, 0xe0,
+  ]);
+  assert.equal(sniff(bytes), null);
+});
+
 test('the element limit is what refuses the crafted inputs above (just under it is accepted)', () => {
   assert.equal(
     sniff(
