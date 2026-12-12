@@ -1,11 +1,12 @@
 // Storing a photo or audio file (lib/diary/photos.ts savePhoto, discardPending;
-// lib/diary/store.ts dropPendingPhoto, releasePhotoBudget) against the
-// in-memory Redis and R2: a file is sealed under the label its type picks,
-// and a save that fails at R2, or a file an entry was refused with, leaves
-// nothing that counts against the connection; when its object cannot be
-// deleted either, only its record waits for the purge. The bytes are synthetic.
+// lib/diary/store.ts dropPendingPhoto) against the in-memory Redis and R2: a
+// file is sealed under the label its type picks, and a save that fails at R2,
+// or a file an entry was refused with, leaves no record, pending entry, bytes
+// or budget behind, even when its object cannot be deleted. The bytes are
+// synthetic.
 import { afterEach, beforeEach, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { DeleteObjectsCommand } from '@aws-sdk/client-s3';
 import { stub } from '@/tests/alias-hook.mjs';
 import { setR2 } from '@/tests/fakes/r2';
 import { setRedis } from '@/tests/fakes/redis';
@@ -35,7 +36,7 @@ setR2(r2);
 
 // Dynamic, not static: the stubs above have to be in place first.
 const store = await import('@/lib/diary/store');
-const { discardPending, photoObjectKey, photoStorage, purgeStalePhotos, savePhoto } =
+const { discardPending, photoObjectKey, photoStorage, savePhoto } =
   await import('@/lib/diary/photos');
 
 const BUCKET = 'diary-backups';
@@ -171,17 +172,17 @@ test('a failed drop after a failed write is swallowed; the purge has the rest', 
   );
   const got = await savePhoto(storage(), key, audio(), AGENT);
   assert.deepEqual(got, { ok: false, why: 'storage' });
-  // The object went, then the drop was tried and failed.
-  assert.equal(r2.deletes.length, 1);
   assert.equal(
     evals.mock.calls.filter((c) => c.arguments[0] === store.DROP_PHOTO_LUA).length,
     1
   );
-  // The record stays pending, so the purge removes it after 65 minutes.
+  // The record stays pending, so the purge deletes the object, then forgets
+  // the record, after 65 minutes; nothing is deleted now.
   assert.equal(Object.keys(counted().pending).length, 1);
+  assert.equal(r2.deletes.length, 0);
 });
 
-test('when the object cannot be deleted either, the budget is released at once and the record waits for the purge', async () => {
+test('R2 fully down (write and delete fail): still no record, pending entry, bytes or budget', async () => {
   await claim([await saved(photo())]);
   const before = counted();
   mock.method(console, 'error', () => {});
@@ -189,41 +190,10 @@ test('when the object cannot be deleted either, the budget is released at once a
   r2.deletesFail = true;
   const got = await savePhoto(storage(), key, audio(), AGENT);
   assert.deepEqual(got, { ok: false, why: 'storage' });
-  const during = counted();
-  // Dropping the record now would orphan an object the write may have left,
-  // so it stays pending and its bytes count against the cap until the purge;
-  // the connection's daily budget gets them back at once.
-  const [left] = Object.keys(during.pending);
-  assert.ok(left);
-  assert.equal(during.bytes, before.bytes + JSON.parse(during.records[left]).b);
-  assert.deepEqual(during.budget, before.budget);
-  // R2 answers again; 66 minutes later the purge deletes the object, then
-  // forgets the record: everything is as before the refused save.
-  r2.putsFail = false;
-  r2.deletesFail = false;
-  r2.deletes.length = 0;
-  const purged = await purgeStalePhotos(storage(), Date.now() + 66 * 60_000, 20, {
-    trash: false,
-  });
-  assert.deepEqual(purged, { purged: 1, failed: 0 });
-  assert.deepEqual(r2.deletes, [`${BUCKET}/${photoObjectKey(left)}`]);
+  // Had the write landed after all, its ciphertext would stay in R2 with no
+  // record, counting toward no cap: the cost of never keeping a record the
+  // agent was told was not saved.
   assert.deepEqual(counted(), before);
-});
-
-test('releasePhotoBudget takes one file out of its connection’s budget, nothing else', async () => {
-  const a = await saved(audio());
-  const b = await saved(audio(400));
-  const before = counted();
-  const bytesOf = (id: string) => JSON.parse(before.records[id]).b as number;
-  assert.equal(await store.releasePhotoBudget(a, bytesOf(a), 'another agent'), false);
-  assert.equal(await store.releasePhotoBudget(a, bytesOf(a) + 1, AGENT), false);
-  assert.deepEqual(counted(), before);
-  assert.equal(await store.releasePhotoBudget(a, bytesOf(a), AGENT), true);
-  assert.equal(await store.releasePhotoBudget(a, bytesOf(a), AGENT), false);
-  assert.deepEqual(counted(), {
-    ...before,
-    budget: { [`${b}:${bytesOf(b)}`]: before.budget[`${b}:${bytesOf(b)}`] },
-  });
 });
 
 test('a Redis failure while saving still throws', async () => {
@@ -282,29 +252,42 @@ test('discardPending drops pending files and their objects, never a claimed one'
   assert.equal(sent.mock.callCount(), 1, 'one DeleteObjects call');
 });
 
-test('discardPending whose deletes fail releases the budget at once; the records wait for the purge', async () => {
+test('discardPending whose deletes fail still leaves no record, pending entry, bytes or budget', async () => {
   mock.method(console, 'error', () => {});
+  const before = counted();
   // The whole DeleteObjects call fails.
   const a = await saved(audio());
   r2.deletesFail = true;
   await discardPending(storage(), [a], AGENT);
-  assert.ok(counted().pending[a]);
-  assert.ok(counted().records[a]);
-  assert.deepEqual(counted().budget, {});
+  assert.deepEqual(counted(), before);
   r2.deletesFail = false;
   // One key refused, the other deleted.
   const refused = await saved(audio());
   const fine = await saved(audio());
   r2.refusedDeletes.add(`${BUCKET}/${photoObjectKey(refused)}`);
   await discardPending(storage(), [refused, fine], AGENT);
-  const now = counted();
-  assert.ok(now.pending[refused]);
-  assert.equal(now.pending[fine], undefined);
-  assert.deepEqual(now.budget, {});
-  assert.equal(
-    now.bytes,
-    JSON.parse(now.records[a]).b + JSON.parse(now.records[refused]).b
-  );
+  assert.deepEqual(counted(), before);
+});
+
+test('an entry that claims the files while they are discarded never loses their bytes', async () => {
+  // add_entry discards its link files when addEntry throws, and a script call
+  // that timed out on our side can still land on Redis during the discard.
+  // Whichever way the race goes, an entry that holds a file holds its bytes.
+  const a = await saved(audio());
+  const entry = newEntryId();
+  let claimed: string | undefined;
+  const realSend = r2.send.bind(r2);
+  mock.method(r2, 'send', async (cmd: unknown) => {
+    if (claimed === undefined && cmd instanceof DeleteObjectsCommand) {
+      const sealed = await seal(key, '{"v":1,"text":"x"}', entryAad(entry));
+      claimed = await store.addEntry(entry, Date.now(), sealed, [a]);
+    }
+    return realSend(cmd);
+  });
+  await discardPending(storage(), [a], AGENT);
+  assert.ok(claimed);
+  if (claimed === 'added') assert.ok(r2.objects.has(`${BUCKET}/${photoObjectKey(a)}`));
+  else assert.equal(claimed, 'photo-gone');
 });
 
 test('discardPending never throws, whatever fails; each failure is logged', async () => {
@@ -312,16 +295,10 @@ test('discardPending never throws, whatever fails; each failure is logged', asyn
   const a = await saved(audio());
   r2.deletesFail = true;
   await discardPending(storage(), [a], AGENT);
-  // Its object may still be there, so its record stays for the purge, which
-  // deletes the object before it forgets the record.
-  assert.ok(counted().pending[a]);
   r2.deletesFail = false;
   const refused = await saved(audio());
-  const fine = await saved(audio());
   r2.refusedDeletes.add(`${BUCKET}/${photoObjectKey(refused)}`);
-  await discardPending(storage(), [refused, fine], AGENT);
-  assert.ok(counted().pending[refused]);
-  assert.equal(counted().pending[fine], undefined);
+  await discardPending(storage(), [refused], AGENT);
   const b = await saved(audio());
   mock.method(fake, 'eval', async () => {
     throw new Error('redis down');

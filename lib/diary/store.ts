@@ -311,8 +311,7 @@ return 1
  * (KEYS[4]). Only the connection that uploaded it can drop it: that member
  * must be in its budget (a pending file is under an hour old, well inside
  * the budget's 24 hours). 1 dropped, 0 not pending (unknown, claimed,
- * trashed or purged), another connection's, or its budget already released
- * (releasePhotoBudget: then only the purge forgets it).
+ * trashed or purged) or another connection's.
  */
 export const DROP_PHOTO_LUA = `
 local pending = '{"v":1,"e":null'
@@ -566,23 +565,6 @@ export async function dropPendingPhoto(id: string, agent: string): Promise<boole
     [id]
   );
   return result === 1;
-}
-
-/**
- * Gives connection `agent` back the daily budget a photo or audio file of
- * `bytes` stored bytes took: its "<id>:<bytes>" member leaves the
- * connection's own budget key, and nothing else changes. For a file whose
- * save or entry was refused but whose R2 object could not be deleted: its
- * record stays pending (its bytes still count toward the diary's cap) until
- * the purge deletes the object and then forgets it, but the connection is
- * not charged for it. True when the member was there.
- */
-export async function releasePhotoBudget(
-  id: string,
-  bytes: number,
-  agent: string
-): Promise<boolean> {
-  return (await db().zrem(photoBudget(agent), `${id}:${bytes}`)) === 1;
 }
 
 /** A photo or audio file's record, or null when there is none or it is malformed. */
