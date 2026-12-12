@@ -1,8 +1,8 @@
 # Diary
 
 A private diary on its own host (`diaryHost` in `site.config.mjs`). An AI agent writes the
-entries, with photos if it has them, through a private link; the owner reads them in the
-browser after unlocking with the diary's own passkey. Every entry and photo is encrypted
+entries, with photos and audio files if it has them, through a private link; the owner reads them in the
+browser after unlocking with the diary's own passkey. Every entry, photo and audio file is encrypted
 under one data key that the server never stores in a usable form.
 
 This document is the architecture: what runs where, how an entry travels, which key opens
@@ -19,24 +19,24 @@ flowchart LR
 
   subgraph app["Next.js app on Vercel"]
     proxy["proxy.ts<br/>diary host: 404 for everything else"]
-    mcp["/api/diary/mcp (+ /photos)<br/>lib/diary/agent.ts, photos.ts"]
+    mcp["/api/diary/mcp (+ /photos, /audio)<br/>lib/diary/agent.ts, photos.ts"]
     api["/api/diary/*<br/>session API"]
     setup["/api/auth/diary-setup"]
     backup["/api/diary/backup"]
   end
 
   redis[("Upstash Redis<br/>diary:* keys, ciphertext only")]
-  r2[("R2 private bucket<br/>encrypted photos, nightly exports")]
-  web["Photo host<br/>(a link the agent gives)"]
+  r2[("R2 private bucket<br/>encrypted photos and audio, nightly exports")]
+  web["File host<br/>(a link the agent gives)"]
 
   agent -->|"link secret, per request"| mcp
   browser --> proxy --> api
   cms -->|"one-time setup code"| setup
   worker -->|"backup token"| backup
   mcp --> redis
-  mcp -->|"encrypted photo"| r2
+  mcp -->|"encrypted photo or audio"| r2
   mcp -->|"download, public https only"| web
-  api -->|"encrypted photo, read"| r2
+  api -->|"encrypted photo or audio, read"| r2
   api --> redis
   setup --> redis
   backup --> redis
@@ -59,12 +59,13 @@ sequenceDiagram
   participant A as Agent
   participant S as Server (agent.ts)
   participant R as Redis
-  A->>S: add_entry {text, at?, photos?} with <id>.<secret>
+  A->>S: add_entry {text?, at?, photos?, audio?} with <id>.<secret>
   S->>R: agent record (hash of secret, wrapped data key)
   S->>S: check SHA-256(secret) in constant time, unwrap data key with HKDF(secret)
   S->>S: photos: download link or take the upload, shrink to 3000 px keeping all metadata
-  S->>S: seal each photo with AES-GCM under the data key, bound to its photo id
-  S->>S: seal {text, at, via, photos} with AES-GCM, bound to a fresh entry id
+  S->>S: audio: download link or take the upload, check it is a playable audio file, keep it byte for byte
+  S->>S: seal each photo and audio file with AES-GCM under the data key, bound to its own id
+  S->>S: seal {text, at, via, photos, audio} with AES-GCM, bound to a fresh entry id
   S->>R: one script stores ciphertext + timeline instant + byte count
   S-->>A: "Saved for <day> at <time>"
   Note over S: the data key and the secret are zeroed after the request
@@ -138,50 +139,51 @@ flowchart TD
 
 ## What is stored
 
-| Key                          | Holds                                                                                                  | Readable by the server            |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------ | --------------------------------- |
-| `diary:entries`              | entry id → `{iv, ct, a}`                                                                               | ciphertext; instant `a`           |
-| `diary:timeline`             | entry ids scored by instant                                                                            | instants                          |
-| `diary:bytes`                | total ciphertext bytes, for the size cap                                                               | a number                          |
-| `diary:keys`                 | passkey credential hash → wrapped data key                                                             | wraps only                        |
-| `diary:recovery`             | data key wrapped to the recovery public key                                                            | wrap only                         |
-| `diary:manage`               | SHA-256 of the manage proof                                                                            | a hash                            |
-| `diary:creds`                | diary passkeys: credential id, public key, label, created                                              | yes (no secrets)                  |
-| `diary:cred-state`           | per passkey: signature counter, last use, suspended                                                    | yes                               |
-| `diary:cred-cids`            | credential hash → id of each current passkey                                                           | yes                               |
-| `diary:setup:<hash>`         | a setup code's expiry, 10 minutes                                                                      | a hash of the code                |
-| `diary:agents`               | agent id → secret hash, wrapped data key, name, time zone, at                                          | name and time zone; wrap and hash |
-| `diary:agent-used`           | agent id → last use                                                                                    | yes                               |
-| `diary:agent-kept`           | agent id → when the owner last chose `keep`                                                            | yes                               |
-| `diary:photos`               | photo id → entry id, stored bytes, type, width, height, at                                             | yes (no image)                    |
-| `diary:entry-photos`         | entry id → its photo ids, so a delete finds them                                                       | yes                               |
-| `diary:photo-pending`        | uploaded photos not yet in an entry; purged after 65 minutes by the next photo save or the nightly run | yes                               |
-| `diary:photo-trash`          | photos of deleted entries (purged after 30 days)                                                       | yes                               |
-| `diary:photo-bytes`          | stored photo bytes, for the size cap (trash not counted)                                               | a number                          |
-| `diary:photo-trash-bytes`    | bytes of trashed photos                                                                                | a number                          |
-| `diary:photo-budget:<agent>` | photos a connection stored in the last 24 hours, with sizes                                            | ids and sizes                     |
-| R2 `diary/photos/<id>`       | the photo, `iv ‖ AES-GCM ciphertext`, bound to `diary/photo/v1\|<id>`                                  | ciphertext only                   |
+| Key                          | Holds                                                                                           | Readable by the server            |
+| ---------------------------- | ----------------------------------------------------------------------------------------------- | --------------------------------- |
+| `diary:entries`              | entry id → `{iv, ct, a}`                                                                        | ciphertext; instant `a`           |
+| `diary:timeline`             | entry ids scored by instant                                                                     | instants                          |
+| `diary:bytes`                | total ciphertext bytes, for the size cap                                                        | a number                          |
+| `diary:keys`                 | passkey credential hash → wrapped data key                                                      | wraps only                        |
+| `diary:recovery`             | data key wrapped to the recovery public key                                                     | wrap only                         |
+| `diary:manage`               | SHA-256 of the manage proof                                                                     | a hash                            |
+| `diary:creds`                | diary passkeys: credential id, public key, label, created                                       | yes (no secrets)                  |
+| `diary:cred-state`           | per passkey: signature counter, last use, suspended                                             | yes                               |
+| `diary:cred-cids`            | credential hash → id of each current passkey                                                    | yes                               |
+| `diary:setup:<hash>`         | a setup code's expiry, 10 minutes                                                               | a hash of the code                |
+| `diary:agents`               | agent id → secret hash, wrapped data key, name, time zone, at                                   | name and time zone; wrap and hash |
+| `diary:agent-used`           | agent id → last use                                                                             | yes                               |
+| `diary:agent-kept`           | agent id → when the owner last chose `keep`                                                     | yes                               |
+| `diary:photos`               | photo or audio id → entry id, stored bytes, type, width, height (0 for audio), at               | yes (no image or sound)           |
+| `diary:entry-photos`         | entry id → its photo and audio ids, so a delete finds them                                      | yes                               |
+| `diary:photo-pending`        | uploaded files not yet in an entry; purged after 65 minutes by the next save or the nightly run | yes                               |
+| `diary:photo-trash`          | files of deleted entries (purged after 30 days)                                                 | yes                               |
+| `diary:photo-bytes`          | stored photo and audio bytes, for the size cap (trash not counted)                              | a number                          |
+| `diary:photo-trash-bytes`    | bytes of trashed files                                                                          | a number                          |
+| `diary:photo-budget:<agent>` | files a connection stored in the last 24 hours, with sizes                                      | ids and sizes                     |
+| R2 `diary/photos/<id>`       | the photo, `iv ‖ AES-GCM ciphertext`, bound to `diary/photo/v1\|<id>`                           | ciphertext only                   |
+| R2 `diary/photos/<id>`       | an audio file, `iv ‖ AES-GCM ciphertext`, bound to `diary/audio/v1\|<id>`                       | ciphertext only                   |
 
 The server can see how many entries exist, when each is dated and how long each is, how
-many photos each has with their type, size and dimensions, the passkeys' metadata and the
+many photos and audio files each has with their type and size (and a photo's dimensions; no duration, no file name), the passkeys' metadata and the
 connections' names, time zones and use times. It never sees, at rest, entry text, photo
-contents or their metadata (location, time, camera), the data key, a PRF output, the
-manage proof or an agent secret. Like entry text, a photo is in the server's memory for the
+contents or their metadata (location, time, camera), audio contents, the data key, a PRF output, the
+manage proof or an agent secret. Like entry text, a photo or audio file is in the server's memory for the
 one request that stores it.
 
 ## Threat model
 
-| Who                                         | What they get                                                                                      |
-| ------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| Someone who copies the database or a backup | ciphertext, dates and sizes; no text, no photos, no photo locations                                |
-| Someone watching the network                | nothing (HTTPS only, HSTS)                                                                         |
-| A script on the main site or a subdomain    | nothing: the diary's passkeys answer only the diary host                                           |
-| A stolen diary session cookie               | the ciphertext list, for up to 12 hours; cannot delete, add passkeys or agents                     |
-| A stolen CMS login, after setup             | nothing in the diary                                                                               |
-| A leaked agent link                         | read and write of the last 30 days' text (never photos), within the limits below, until turned off |
-| Someone who can read Vercel request logs    | the URL form of an agent link (see below)                                                          |
-| Someone who can deploy code to the site     | everything a browser or agent request decrypts afterwards: not protected against                   |
-| The host of a photo link                    | that our server downloaded it, and from which address                                              |
+| Who                                         | What they get                                                                                               |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Someone who copies the database or a backup | ciphertext, dates and sizes; no text, no photos, no audio, no photo locations                               |
+| Someone watching the network                | nothing (HTTPS only, HSTS)                                                                                  |
+| A script on the main site or a subdomain    | nothing: the diary's passkeys answer only the diary host                                                    |
+| A stolen diary session cookie               | the ciphertext list, for up to 12 hours; cannot delete, add passkeys or agents                              |
+| A stolen CMS login, after setup             | nothing in the diary                                                                                        |
+| A leaked agent link                         | read and write of the last 30 days' text (never photos or audio), within the limits below, until turned off |
+| Someone who can read Vercel request logs    | the URL form of an agent link (see below)                                                                   |
+| Someone who can deploy code to the site     | everything a browser or agent request decrypts afterwards: not protected against                            |
+| The host of a photo or audio link           | that our server downloaded it, and from which address                                                       |
 
 The URL form of an agent link (`/api/diary/mcp/<id>.<secret>`) is in Vercel's request logs
 for as long as the plan keeps them; today only the owner can read them and no log drain
@@ -213,6 +215,20 @@ seat or a log integration to the Vercel project while URL-form links are on.
   download has 15 seconds. Agents never get photos back: reads say `(2 photos)`. The
   timeline fetches each photo's ciphertext (`GET /api/diary/photos/<id>`, a streamed
   response, so Vercel's 4.5 MB response cap does not apply) and decrypts it in the page.
+- **Audio**: `add_entry` takes up to 4 audio files (voice notes), each a link (`{url}`) the
+  server downloads, up to 25 MB, or an upload id (`{upload}`) from `POST <link>/audio`
+  (header form: `POST /api/diary/mcp/audio`), raw bytes up to 4 MB, valid for an hour. An
+  entry may have audio and no text. The file is stored byte for byte, never converted and
+  never played or decoded on the server; the bytes are sniffed and must be a container the
+  browsers play: Ogg Opus (WhatsApp voice notes), MP3, M4A or MP4 with AAC, WAV (16 or 24
+  bit, or 32 bit float), WebM with Opus, or FLAC. A file with picture and sound (`.mp4`,
+  `.webm`) is kept whole and played as sound. ALAC, Ogg Vorbis, AMR, `.aac`, CAF and
+  Matroska are refused. Links go through the same address checks and limits as photo links.
+  Agents never get audio back: reads say `(1 audio file)`. The timeline fetches each file's
+  ciphertext (`GET /api/diary/audio/<id>`, owner session only), decrypts it in the page and
+  plays it from a blob (the diary page's policy allows `media-src blob:`); locking stops
+  playback and revokes the blob. A browser that cannot decode a type shows a download link
+  instead.
 - **Read window**: an agent reads, searches and deletes only entries from the last 30 days.
   Older entries are never decrypted for an agent. It can still write an entry dated any
   time back to 2000; once older than 30 days, that entry is the owner's alone.
@@ -226,6 +242,24 @@ seat or a log integration to the Vercel project while URL-form links are on.
   nothing; the owner connects the agent again.
 - **Turning off**: the agents list, `turn off`. Its wrap is deleted at once.
 
+## Audio
+
+Decision: audio is a second kind of file in the photo store. It shares the photo keys,
+scripts, pending and trash lifecycle, byte counters, per-connection budget, hourly limit and
+R2 prefix (`diary/photos/<id>`); the record's type `t` tells which kind it is, and `w` and
+`h` are 0 for audio. What differs: no processing (the bytes are stored as received), its own
+bound label (`diary/audio/v1|<id>`), its own upload and read routes, and its own `audio`
+list in the entry's sealed text, so older code still reads the text.
+
+Turned down: separate `diary:audio*` keys and scripts (a copy of the whole lifecycle and a
+second set of counters to keep in step with the caps), and audio refs inside the entry's
+`photos` list (older code would then fail to read the whole entry, text included).
+
+Consequences: key names still say photo; renaming live keys is a migration the feature does
+not need. On a rollback to code without audio, entries with audio still show their text and
+photos; an entry that is audio only shows "(couldn't read this entry)" until the new code is
+back. Nothing is lost.
+
 ## Limits
 
 | Limit                                     | Value                                        |
@@ -234,11 +268,11 @@ seat or a log integration to the Vercel project while URL-form links are on.
 | Agent requests, per IP before any lookup  | 120 per 10 minutes                           |
 | Entries an agent adds                     | 200 per hour                                 |
 | Entries an agent deletes                  | 20 per day                                   |
-| Photos an agent stores                    | 60 per hour; 4 per entry                     |
-| One photo                                 | 25 MB by link, 4 MB by upload                |
-| Photo bytes per connection                | 1 GiB per 24 hours                           |
+| Photos and audio an agent stores          | 60 per hour together; 4 of each per entry    |
+| One photo or audio file                   | 25 MB by link, 4 MB by upload                |
+| Photo and audio bytes per connection      | 1 GiB per 24 hours                           |
 | One photo's pixels (PNG, WebP)            | 50 million                                   |
-| All photos                                | 5 GiB stored, not counting deleted ones      |
+| All photos and audio                      | 5 GiB stored, not counting deleted ones      |
 | Text of one entry                         | 20 000 characters                            |
 | Whole diary                               | 100 000 entries and 64 MiB of ciphertext     |
 | Agent connections                         | 10                                           |
@@ -292,6 +326,18 @@ test (unit, real-Redis integration, or browser e2e):
 | An agent asks for a photo's bytes                                          | impossible: reads give a count                                    |
 | A deleted entry's photo through the photo route                            | 404                                                               |
 | A 34-byte image that decodes to 16000 × 16000 pixels                       | refused before decoding                                           |
+| A stranger, a CMS session or an agent token fetches audio                  | the audio route answers 401 without the diary session             |
+| An agent asks for audio back                                               | impossible: reads give a count; GET on the upload path is 405     |
+| Non-audio bytes sent as audio; oversized or endless audio                  | refused (415 by sniffed type; 25 MB, 15 s, 4 MB)                  |
+| An audio link to a private address, or one that redirects there            | the same checks as a photo link                                   |
+| One link fills storage with audio to lock the owner out                    | audio counts in the 60 an hour, the 1 GiB a day and the 5 GiB cap |
+| A deleted entry's audio through the audio route                            | 404 at once; purged after 30 days like photos                     |
+| Plain audio at rest                                                        | R2 holds ciphertext bound to `diary/audio/v1\|<id>`               |
+| Decrypted audio outliving the lock                                         | playback stopped and blob URLs revoked on lock                    |
+| A photo id used as audio, or the reverse                                   | refused by record type; the two bound labels differ               |
+| A crafted container that hangs or crashes the sniffer                      | bounded, never throws; no decoder runs on the server              |
+| HTML or script disguised as audio                                          | must sniff as a known container; served only as ciphertext        |
+| A failed store leaving bytes that count against the owner                  | record, pending entry, byte count and budget rolled back          |
 | One link fills photo storage to lock the owner out                         | 1 GiB a day per link; deleted and stale photos free space at once |
 | Impossible dates (`2026-02-30`), far-future ranges                         | refused or handled                                                |
 
@@ -300,20 +346,21 @@ only, zero third-party or analytics requests from the page.
 
 ## What is where
 
-| Piece                                          | Where                                                                                                       |
-| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| Host routing, headers, 404 for everything else | `proxy.ts` (`diaryProxy`), `next.config.mjs`                                                                |
-| Page                                           | `app/diary/` (reached only by the `beforeFiles` rewrite of `/` in `next.config.mjs`), `components/diary/`   |
-| Session API (browser)                          | `app/api/diary/{unlock,init,keys,lock,entries,agents,enroll,passkeys}`, `lib/diary/guard.ts`                |
-| Diary passkeys                                 | `lib/diary/credentials.ts`, `lib/diary/enroll.ts`                                                           |
-| First passkey's setup code                     | `app/auth/keystatic/diary/` (CMS page), `app/api/auth/diary-setup`                                          |
-| Agent link (MCP)                               | `app/api/diary/mcp/`, `lib/diary/agent.ts`                                                                  |
-| Photos                                         | `lib/diary/photos.ts`, `lib/diary/fetch-photo.ts`, `app/api/diary/photos/`, `components/diary/photo.tsx`    |
-| Nightly backup                                 | `app/api/diary/backup`, called by the ops Worker (`docs/ops.md`)                                            |
-| Crypto                                         | `lib/diary/crypto.mjs` (WebCrypto, same code in the browser and on the server)                              |
-| Storage                                        | `lib/diary/store.ts` (Upstash Redis, the diary's `diary:*` keys), `lib/diary/credentials.ts` (its passkeys) |
-| Recovery                                       | `scripts/diary-recover.mjs`                                                                                 |
-| WhatsApp import (one-time, on the Mac)         | `scripts/whatsapp-diary.mjs`                                                                                |
+| Piece                                          | Where                                                                                                               |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| Host routing, headers, 404 for everything else | `proxy.ts` (`diaryProxy`), `next.config.mjs`                                                                        |
+| Page                                           | `app/diary/` (reached only by the `beforeFiles` rewrite of `/` in `next.config.mjs`), `components/diary/`           |
+| Session API (browser)                          | `app/api/diary/{unlock,init,keys,lock,entries,agents,enroll,passkeys}`, `lib/diary/guard.ts`                        |
+| Diary passkeys                                 | `lib/diary/credentials.ts`, `lib/diary/enroll.ts`                                                                   |
+| First passkey's setup code                     | `app/auth/keystatic/diary/` (CMS page), `app/api/auth/diary-setup`                                                  |
+| Agent link (MCP)                               | `app/api/diary/mcp/`, `lib/diary/agent.ts`                                                                          |
+| Photos                                         | `lib/diary/photos.ts`, `lib/diary/fetch-photo.ts`, `app/api/diary/photos/`, `components/diary/photo.tsx`            |
+| Audio                                          | `lib/diary/audio.ts` (sniffer), `app/api/diary/audio/`, `app/api/diary/mcp/**/audio/`, `components/diary/audio.tsx` |
+| Nightly backup                                 | `app/api/diary/backup`, called by the ops Worker (`docs/ops.md`)                                                    |
+| Crypto                                         | `lib/diary/crypto.mjs` (WebCrypto, same code in the browser and on the server)                                      |
+| Storage                                        | `lib/diary/store.ts` (Upstash Redis, the diary's `diary:*` keys), `lib/diary/credentials.ts` (its passkeys)         |
+| Recovery                                       | `scripts/diary-recover.mjs`                                                                                         |
+| WhatsApp import (one-time, on the Mac)         | `scripts/whatsapp-diary.mjs`                                                                                        |
 
 ## Backups
 
@@ -322,8 +369,8 @@ writes the ciphertext export to `backups/diary-<date>.json` in the private backu
 (`R2_BACKUP_BUCKET_NAME`); the Worker keeps 30 days (newest 7 always). The token can only
 trigger a backup; the response carries no diary data. A failed backup sends one alert.
 
-Photos are not copied into the export: they already sit encrypted in the same bucket under
-`diary/photos/`, and the export lists each photo's record. A deleted entry's photos stay
+Photos and audio are not copied into the export: they already sit encrypted in the same bucket under
+`diary/photos/`, and the export lists each file's record. A deleted entry's files stay
 there 30 days, so every kept backup can still restore them; the nightly run then removes
 them, and uploads no entry claimed within an hour.
 
@@ -339,10 +386,12 @@ Without any passkey, with the recovery key:
    `node scripts/diary-recover.mjs /tmp/diary.json /Users/<you>/Documents/diary-recovered-<date> --tz <zone> [--photos /tmp/diary-photos]`
    (an absolute path outside any git checkout: `secrets run` does not expand `~`, and the
    script refuses to write inside a repository).
-   One Markdown file per day, each entry under its time. For photos, first download each
+   One Markdown file per day, each entry under its time. For photos and audio, first download each
    `diary/photos/<id>` named in the export's `photos` records into `/tmp/diary-photos/`
-   (file name = photo id) with the same `wrangler r2 object get`; the script decrypts them
-   next to the day files and links them. Photos it can't find are counted, not fatal.
+   (file name = photo id) with the same `wrangler r2 object get`; audio files are in the same
+   place, their records have an audio type. The script decrypts them next to the day files
+   and links them; audio comes back as the identical file (`<id>.ogg`, `.mp3`, `.m4a`, …).
+   Files it can't find are counted, not fatal.
 3. Delete `/tmp/diary.json` and `/tmp/diary-photos/`.
 
 ## WhatsApp import

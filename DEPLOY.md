@@ -162,7 +162,7 @@ openssl rand -hex 32
 | `R2_ACCESS_KEY_ID`                      | Production          | As above                                                             | R2 token access key ID.                                            |
 | `R2_SECRET_ACCESS_KEY`                  | Production          | As above                                                             | R2 token secret.                                                   |
 | `R2_BUCKET_NAME`                        | Production          | **Build** (`images:sync`); also `ops:deploy`, `legacy:*`             | `<assets-bucket>`                                                  |
-| `R2_BACKUP_BUCKET_NAME`                 | Production          | Diary photos and nightly diary export; also `ops:deploy`             | `<backup-bucket>`                                                  |
+| `R2_BACKUP_BUCKET_NAME`                 | Production          | Diary photos, audio and nightly diary export; also `ops:deploy`      | `<backup-bucket>`                                                  |
 | `R2_ENDPOINT`                           | Never               | Tests only: the diary e2e's local fake                               | Unset.                                                             |
 | `DIARY_BACKUP_TOKEN`                    | Production          | Nightly diary backup (the backup route answers 503 without it)       | `openssl rand -hex 32`. Same value as the ops Worker secret.       |
 | `WHISPER_TOKEN_SECRET`                  | Production          | `/whisper`                                                           | `openssl rand -hex 32`                                             |

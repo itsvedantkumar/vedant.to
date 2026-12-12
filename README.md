@@ -158,8 +158,8 @@ Design, request flow and the recovery runbook: [docs/auth.md](docs/auth.md).
 ## Diary
 
 A private diary on its own host (`diaryHost` in `site.config.mjs`), separate from the blog
-and its CMS. An AI agent writes entries and photos through a private MCP link; the owner
-reads them in the browser after unlocking with the diary's own passkey. Text and photos
+and its CMS. An AI agent writes entries, photos and audio through a private MCP link; the owner
+reads them in the browser after unlocking with the diary's own passkey. Text, photos and audio
 are encrypted with a key the server never stores in usable form, and agents read only the
 last 30 days.
 
