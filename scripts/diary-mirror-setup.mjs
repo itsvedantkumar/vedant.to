@@ -230,8 +230,12 @@ function isInside(child, parent) {
 
 /** The work tree holding dir, or null when it is in none. @param {string} dir */
 function gitTop(dir) {
+  // GIT_DIR / GIT_WORK_TREE (set inside git hooks) would answer for that repo
+  // instead of dir's.
+  const { GIT_DIR: _dir, GIT_WORK_TREE: _tree, ...env } = process.env;
   const git = spawnSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], {
     encoding: 'utf8',
+    env,
   });
   return git.status === 0 && git.stdout.trim() ? realResolve(git.stdout.trim()) : null;
 }
