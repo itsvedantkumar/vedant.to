@@ -171,6 +171,40 @@ export function diaryEnv(): z.output<typeof diarySchema> {
   return parseGroup('diary', diarySchema);
 }
 
+// --- diary mirror (Backblaze B2) ---------------------------------------------
+
+const diaryMirrorSchema = z.object({
+  /** The bucket's S3 API, e.g. https://s3.us-east-005.backblazeb2.com. */
+  DIARY_MIRROR_ENDPOINT: optional(url),
+  DIARY_MIRROR_REGION: optional(z.string().min(1).max(64)),
+  DIARY_MIRROR_BUCKET: optional(z.string().min(1).max(256)),
+  /** An add-only application key: no readFiles, no deleteFiles. */
+  DIARY_MIRROR_KEY_ID: optional(secret),
+  DIARY_MIRROR_APPLICATION_KEY: optional(secret),
+});
+
+export type DiaryMirrorEnv = {
+  endpoint: string;
+  region: string;
+  bucket: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+};
+
+/** Null unless all five are set: a partial mirror config is no mirror. */
+export function diaryMirrorEnv(): DiaryMirrorEnv | null {
+  const env = parseGroup('diary mirror', diaryMirrorSchema);
+  const endpoint = env.DIARY_MIRROR_ENDPOINT;
+  const region = env.DIARY_MIRROR_REGION;
+  const bucket = env.DIARY_MIRROR_BUCKET;
+  const accessKeyId = env.DIARY_MIRROR_KEY_ID;
+  const secretAccessKey = env.DIARY_MIRROR_APPLICATION_KEY;
+  if (endpoint && region && bucket && accessKeyId && secretAccessKey) {
+    return { endpoint, region, bucket, accessKeyId, secretAccessKey };
+  }
+  return null;
+}
+
 // --- keystatic auth ----------------------------------------------------------
 
 const authSchema = z.object({

@@ -92,9 +92,16 @@ type Net = {
   diaryStatus: number;
   diaryRobots: string | null;
   diaryRedirect: string | null;
+  // Answers of `POST /api/diary/mirror`, one per call; past the end, a run with
+  // nothing left to copy. `throw` makes that fetch reject with a TimeoutError.
+  mirror: (MirrorAnswer | 'throw')[];
+  mirrorAuth: (string | null)[];
   urls: string[];
   mails: { subject: string; text: string }[];
 };
+
+// `raw` answers 200 with that text as the body instead of JSON.
+type MirrorAnswer = { status?: number; body?: Record<string, unknown>; raw?: string };
 
 let counter: Counter;
 let net: Net;
@@ -107,6 +114,7 @@ type Extra = {
   GITHUB_WEBHOOK_SECRET?: string;
   DIARY_URL?: string;
   DIARY_BACKUP_TOKEN?: string;
+  DIARY_MIRROR?: string;
 };
 
 function env(extra: Extra = {}) {
@@ -130,6 +138,10 @@ const DIARY = { DIARY_URL, DIARY_BACKUP_TOKEN: 'diary-token' };
 const DIARY_BACKUP_BYTES = 2345;
 // A failure body the Worker must never echo into its logs or alerts.
 const DIARY_ERROR_BODY = 'diary-error-body-do-not-log';
+const MIRRORED = { ...DIARY, DIARY_MIRROR: '1' };
+const MIRROR_CALLS_MAX = 5;
+const MIRROR_URL = `${DIARY_URL}/api/diary/mirror`;
+const MIRROR_DONE = { files: 0, copied: 0, bytes: 0, pending: 0, failed: 0, error: null };
 
 beforeEach(() => {
   mock.timers.enable({ apis: ['Date'], now: NOW });
@@ -149,6 +161,8 @@ beforeEach(() => {
     diaryStatus: 200,
     diaryRobots: 'noindex, nofollow, noarchive',
     diaryRedirect: null,
+    mirror: [],
+    mirrorAuth: [],
     urls: [],
     mails: [],
   };
@@ -169,6 +183,20 @@ beforeEach(() => {
         const key = `backups/diary-${TODAY}.json`;
         backups.seed(key, 'diary export');
         return Response.json({ key, bytes: DIARY_BACKUP_BYTES, days: 3 });
+      }
+      if (url.pathname === '/api/diary/mirror' && init?.method === 'POST') {
+        net.mirrorAuth.push(new Headers(init.headers).get('authorization'));
+        const answer: MirrorAnswer | 'throw' = net.mirror.shift() ?? {
+          body: MIRROR_DONE,
+        };
+        if (answer === 'throw') {
+          throw new DOMException('The operation timed out.', 'TimeoutError');
+        }
+        if (answer.status && answer.status !== 200) {
+          return new Response(DIARY_ERROR_BODY, { status: answer.status });
+        }
+        if (answer.raw !== undefined) return new Response(answer.raw, { status: 200 });
+        return Response.json(answer.body);
       }
       if (url.pathname === '/') {
         net.diaryRedirect = init?.redirect ?? null;
@@ -208,12 +236,19 @@ afterEach(() => {
   mock.restoreAll();
 });
 
+// Cloudflare passes a context; the handler ignores it and awaits its job,
+// because a run handed to waitUntil is cut off 30 seconds after the handler
+// returns and the diary mirror takes minutes. A no-op waitUntil here drops
+// any work handed to it, so such a run would fail these tests.
+type Ctx = { waitUntil: (p: Promise<unknown>) => void };
+const scheduled = worker.scheduled as (
+  event: { cron: string },
+  env: unknown,
+  ctx: Ctx
+) => Promise<void>;
+
 async function run(cron: string, extra: Extra = {}): Promise<void> {
-  const pending: Promise<unknown>[] = [];
-  await worker.scheduled({ cron }, env(extra), {
-    waitUntil: (p: Promise<unknown>) => pending.push(p),
-  });
-  await Promise.all(pending);
+  await scheduled({ cron }, env(extra), { waitUntil: () => {} });
 }
 
 function backupSummary(): Record<string, unknown> {
@@ -397,6 +432,201 @@ test('a run that prunes both stems, backs up the diary and alerts stays under 50
     key: `backups/diary-${TODAY}.json`,
     bytes: DIARY_BACKUP_BYTES,
   });
+  assert.equal(diaryKeys().length, 31);
+  assert.equal(net.mails.length, 1);
+});
+
+test('the backup run has finished when scheduled() returns', async () => {
+  let handedOff = false;
+  await scheduled({ cron: BACKUP_CRON }, env(), {
+    waitUntil: () => {
+      handedOff = true;
+    },
+  });
+  assert.equal(handedOff, false);
+  assert.ok(backups.objects.has(`backups/repo-${TODAY}.tar.gz`));
+  backupSummary();
+});
+
+function mirrorAnswer(fields: Record<string, unknown>): MirrorAnswer {
+  return { body: { ...MIRROR_DONE, ...fields } };
+}
+
+test('the diary mirror runs after a stored backup and repeats until nothing is pending', async () => {
+  net.mirror = [
+    mirrorAnswer({ files: 9, copied: 4, bytes: 400, pending: 5 }),
+    mirrorAnswer({ files: 9, copied: 3, bytes: 300, pending: 2 }),
+    mirrorAnswer({ files: 9, copied: 2, bytes: 200, pending: 0 }),
+  ];
+  await run(BACKUP_CRON, MIRRORED);
+  const backupAt = net.urls.indexOf(`${DIARY_URL}/api/diary/backup`);
+  const mirrorAt = net.urls.indexOf(MIRROR_URL);
+  assert.ok(backupAt >= 0 && mirrorAt > backupAt, net.urls.join('\n'));
+  assert.deepEqual(net.mirrorAuth, Array(3).fill('Bearer diary-token'));
+  const summary = backupSummary();
+  assert.deepEqual(summary.diaryMirror, {
+    files: 9,
+    copied: 9,
+    bytes: 900,
+    pending: 0,
+    failed: 0,
+    calls: 3,
+  });
+  assert.deepEqual(summary.failures, []);
+  assert.equal(net.mails.length, 0);
+});
+
+test('a mirror call that copies nothing ends the loop', async () => {
+  net.mirror = [
+    mirrorAnswer({ files: 3, copied: 1, bytes: 10, pending: 2 }),
+    mirrorAnswer({ files: 3, copied: 0, bytes: 0, pending: 2 }),
+  ];
+  await run(BACKUP_CRON, MIRRORED);
+  assert.equal(net.mirrorAuth.length, 2);
+  assert.deepEqual(backupSummary().failures, ['diary mirror: 2 files not copied']);
+  assert.equal(net.mails.length, 1);
+});
+
+test('files still pending after 5 calls fail the run with one mail', async () => {
+  net.mirror = Array.from({ length: 8 }, () =>
+    mirrorAnswer({ files: 100, copied: 10, bytes: 1000, pending: 50, failed: 1 })
+  );
+  await run(BACKUP_CRON, MIRRORED);
+  assert.equal(net.mirrorAuth.length, MIRROR_CALLS_MAX);
+  const summary = backupSummary();
+  assert.deepEqual(summary.diaryMirror, {
+    files: 100,
+    copied: 50,
+    bytes: 5000,
+    pending: 50,
+    failed: 1,
+    calls: MIRROR_CALLS_MAX,
+  });
+  assert.deepEqual(summary.failures, ['diary mirror: 51 files not copied']);
+  assert.equal(net.mails.length, 1);
+  assert.equal(net.mails[0].subject, '[site.test] backup failed');
+  assert.match(net.mails[0].text, /^diary mirror: 51 files not copied$/m);
+});
+
+test('a safe error name from the mirror travels with the failure line', async () => {
+  net.mirror = [mirrorAnswer({ files: 4, copied: 3, failed: 1, error: 'InternalError' })];
+  await run(BACKUP_CRON, MIRRORED);
+  assert.deepEqual(backupSummary().failures, [
+    'diary mirror: 1 files not copied (InternalError)',
+  ]);
+});
+
+test('an unsafe error string from the mirror is left out of logs and mail', async () => {
+  const unsafe = 'AccessDenied: key abc/def not allowed <xml>';
+  net.mirror = [mirrorAnswer({ files: 4, copied: 3, failed: 1, error: unsafe })];
+  await run(BACKUP_CRON, MIRRORED);
+  assert.deepEqual(backupSummary().failures, ['diary mirror: 1 files not copied']);
+  assert.equal(net.mails.length, 1);
+  assert.ok(![...logs, net.mails[0].text].some((l) => l.includes('AccessDenied')));
+});
+
+test('a mirror answering 503 fails the run without reading its body', async () => {
+  net.mirror = [{ status: 503 }];
+  await run(BACKUP_CRON, MIRRORED);
+  assert.equal(net.mirrorAuth.length, 1);
+  assert.deepEqual(backupSummary().failures, ['diary mirror: HTTP 503']);
+  assert.equal(net.mails.length, 1);
+  assert.match(net.mails[0].text, /^diary mirror: HTTP 503$/m);
+  assert.ok(![...logs, net.mails[0].text].some((l) => l.includes(DIARY_ERROR_BODY)));
+});
+
+test('a mirror answer with bad counts fails the run', async () => {
+  for (const bad of [
+    { copied: -1 },
+    { pending: 1.5 },
+    { bytes: '10' },
+    { failed: Number.MAX_SAFE_INTEGER + 1 },
+    { files: null },
+  ]) {
+    net.mirror = [mirrorAnswer(bad)];
+    net.mails = [];
+    logs = [];
+    await run(BACKUP_CRON, MIRRORED);
+    assert.deepEqual(
+      backupSummary().failures,
+      ['diary mirror: bad response'],
+      JSON.stringify(bad)
+    );
+    assert.equal(net.mails.length, 1);
+  }
+});
+
+test('a mirror answering 200 with a body that is not JSON fails the run', async () => {
+  net.mirror = [{ raw: '<html>gateway page</html>' }];
+  await run(BACKUP_CRON, MIRRORED);
+  assert.equal(net.mirrorAuth.length, 1);
+  const summary = backupSummary();
+  assert.deepEqual(summary.failures, ['diary mirror: bad response']);
+  assert.equal(net.mails.length, 1);
+  assert.match(net.mails[0].text, /^diary mirror: bad response$/m);
+  assert.ok(![...logs, net.mails[0].text].some((l) => l.includes('gateway page')));
+});
+
+test('the mirror on without the diary token or URL fails the run with one mail', async () => {
+  for (const extra of [
+    { DIARY_URL, DIARY_MIRROR: '1' },
+    { DIARY_BACKUP_TOKEN: 'diary-token', DIARY_MIRROR: '1' },
+    { DIARY_MIRROR: '1' },
+  ]) {
+    net.mails = [];
+    logs = [];
+    await run(BACKUP_CRON, extra);
+    assert.ok(!net.urls.includes(MIRROR_URL));
+    const summary = backupSummary();
+    assert.equal(summary.diaryMirror, 'not configured', JSON.stringify(extra));
+    assert.deepEqual(summary.failures, ['diary mirror: not configured']);
+    assert.equal(net.mails.length, 1);
+    assert.equal(net.mails[0].subject, '[site.test] backup failed');
+    assert.match(net.mails[0].text, /^diary mirror: not configured$/m);
+  }
+});
+
+test('a mirror call that times out fails the run with the error name', async () => {
+  net.mirror = ['throw'];
+  await run(BACKUP_CRON, MIRRORED);
+  assert.deepEqual(backupSummary().failures, ['diary mirror: TimeoutError']);
+  assert.equal(net.mails.length, 1);
+});
+
+test('with the mirror off nothing is called and nothing fails', async () => {
+  await run(BACKUP_CRON, DIARY);
+  await run(BACKUP_CRON, { ...DIARY, DIARY_MIRROR: '0' });
+  assert.ok(!net.urls.includes(MIRROR_URL));
+  for (const line of logs.filter((l) => l.startsWith('{"job":"backup"'))) {
+    const summary = JSON.parse(line);
+    assert.equal(summary.diaryMirror, 'not configured');
+    assert.deepEqual(summary.failures, []);
+  }
+  assert.equal(net.mails.length, 0);
+});
+
+test('a failed diary backup skips the mirror', async () => {
+  net.diaryBackupStatus = 500;
+  await run(BACKUP_CRON, MIRRORED);
+  assert.ok(!net.urls.includes(MIRROR_URL));
+  const summary = backupSummary();
+  assert.equal(summary.diaryMirror, null);
+  assert.deepEqual(summary.failures, ['diary: HTTP 500']);
+});
+
+test('the heaviest run with the mirror on at its call limit stays under 50', async () => {
+  seedSnapshots(range(1, 60));
+  seedDiaryBackups(range(1, 60));
+  for (const i of range(0, 59_999))
+    assets.seed(`i/${String(i).padStart(6, '0')}.webp`, 'x');
+  net.mirror = Array.from({ length: 8 }, () =>
+    mirrorAnswer({ files: 100, copied: 10, bytes: 1000, pending: 50 })
+  );
+  await run(BACKUP_CRON, MIRRORED);
+  assert.ok(counter.n <= SUBREQUEST_LIMIT, `${counter.n} subrequests`);
+  assert.equal(net.mirrorAuth.length, MIRROR_CALLS_MAX);
+  const summary = backupSummary();
+  assert.equal(summary.pruned, 30);
   assert.equal(diaryKeys().length, 31);
   assert.equal(net.mails.length, 1);
 });

@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import sharp from 'sharp';
 import { stub } from '@/tests/alias-hook.mjs';
 import { limiter, resetLimiter } from '@/tests/fakes/ratelimit';
+import { setMirror } from '@/tests/fakes/mirror';
 import { setR2 } from '@/tests/fakes/r2';
 import { setRedis } from '@/tests/fakes/redis';
 import { FakeR2 } from '@/tests/helpers/fake-r2';
@@ -51,6 +52,7 @@ import { DIARY_AGENTS_MAX, DIARY_PASSKEYS_MAX } from '@/lib/validation';
 const fake = new FakeDiaryRedis();
 stub('@/lib/redis', '@/tests/fakes/redis');
 stub('@/lib/r2', '@/tests/fakes/r2');
+stub('@/lib/mirror', '@/tests/fakes/mirror');
 stub('@upstash/ratelimit', '@/tests/fakes/ratelimit');
 setRedis(fake);
 
@@ -75,6 +77,7 @@ const agentsRoute = await import('@/app/api/diary/agents/route');
 const agentRoute = await import('@/app/api/diary/agents/[id]/route');
 const lockRoute = await import('@/app/api/diary/lock/route');
 const backupRoute = await import('@/app/api/diary/backup/route');
+const mirrorRoute = await import('@/app/api/diary/mirror/route');
 const enrollOptionsRoute = await import('@/app/api/diary/enroll/options/route');
 const enrollVerifyRoute = await import('@/app/api/diary/enroll/verify/route');
 const passkeysRoute = await import('@/app/api/diary/passkeys/route');
@@ -1261,6 +1264,184 @@ test('the backup answers 503 when it is not configured', async () => {
     })
   );
   assert.equal(res.status, 503);
+});
+
+// --- 20: the second copy ----------------------------------------------------------------
+
+const MIRROR_BUCKET = 'mirror-bucket';
+const b2 = new FakeR2();
+
+/** A fresh, empty mirror bucket, installed as @/lib/mirror's `mirror`. */
+function freshMirror() {
+  b2.reset();
+  setMirror({ client: b2, bucket: MIRROR_BUCKET });
+}
+
+function postMirror(c: Call = {}) {
+  return mirrorRoute.POST(
+    call('/api/diary/mirror', {
+      method: 'POST',
+      origin: null,
+      headers: { authorization: `Bearer ${BACKUP_TOKEN}` },
+      ...c,
+    })
+  );
+}
+
+function postBackup() {
+  return backupRoute.POST(
+    call('/api/diary/backup', {
+      method: 'POST',
+      origin: null,
+      headers: { authorization: `Bearer ${BACKUP_TOKEN}` },
+    })
+  );
+}
+
+test('the mirror needs its token before it reads anything, and answers counts only', async () => {
+  const device = dev.newAuthenticator(0);
+  const { key } = await setUp(device);
+  await storePhotoEntry(key, 1_000, 'mirrored words');
+  process.env.DIARY_BACKUP_TOKEN = BACKUP_TOKEN;
+  freshMirror();
+  const r2Sent = mock.method(r2, 'send');
+  const b2Sent = mock.method(b2, 'send');
+
+  fake.calls.length = 0;
+  for (const authorization of [
+    undefined,
+    'Bearer wrong',
+    `Bearer ${BACKUP_TOKEN}x`,
+    `Basic ${BACKUP_TOKEN}`,
+    BACKUP_TOKEN,
+  ]) {
+    const res = await postMirror({
+      headers: authorization ? { authorization } : {},
+    });
+    assert.equal(res.status, 401, String(authorization));
+    assert.deepEqual(await res.json(), { error: 'unauthorized' });
+  }
+  assert.deepEqual(fake.calls, []);
+  assert.equal(r2Sent.mock.callCount(), 0);
+  assert.equal(b2Sent.mock.callCount(), 0);
+
+  const res = await postMirror();
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  const out = (await res.json()) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(out).sort(), [
+    'bytes',
+    'copied',
+    'error',
+    'failed',
+    'files',
+    'pending',
+  ]);
+  assert.equal(out.files, 1);
+  assert.equal(out.copied, 1);
+  // One command to Redis: the photo records.
+  assert.deepEqual(fake.calls, ['hgetall']);
+});
+
+test('off the diary host the mirror is a 404 and touches nothing', async () => {
+  process.env.DIARY_BACKUP_TOKEN = BACKUP_TOKEN;
+  process.env.R2_BACKUP_BUCKET_NAME = PHOTO_BUCKET;
+  freshMirror();
+  const b2Sent = mock.method(b2, 'send');
+  fake.calls.length = 0;
+  const res = await postMirror({ host: SITE_HOST });
+  assert.equal(res.status, 404);
+  assert.deepEqual(fake.calls, []);
+  assert.equal(b2Sent.mock.callCount(), 0);
+});
+
+test('the mirror answers 503 when it, R2 or the token is not configured', async () => {
+  const configs: [string, () => void][] = [
+    ['no mirror', () => setMirror(null)],
+    ['no token', () => delete process.env.DIARY_BACKUP_TOKEN],
+    ['no backup bucket', () => delete process.env.R2_BACKUP_BUCKET_NAME],
+  ];
+  for (const [name, unset] of configs) {
+    process.env.DIARY_BACKUP_TOKEN = BACKUP_TOKEN;
+    process.env.R2_BACKUP_BUCKET_NAME = PHOTO_BUCKET;
+    freshMirror();
+    unset();
+    fake.calls.length = 0;
+    const res = await postMirror();
+    assert.equal(res.status, 503, name);
+    assert.deepEqual(await res.json(), { error: 'mirror not configured' }, name);
+    assert.deepEqual(fake.calls, [], name);
+    assert.equal(b2.puts.length, 0, name);
+  }
+});
+
+test('the mirror copies the export and the files of live and deleted entries, not uploads', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key } = await setUp(device);
+  process.env.DIARY_BACKUP_TOKEN = BACKUP_TOKEN;
+  freshMirror();
+  const kept = await storePhotoEntry(key, 1_000, 'kept');
+  const deleted = await storePhotoEntry(key, 2_000, 'deleted');
+  assert.equal((await deleteEntry(deleted.id, session)).status, 200);
+  const pending = await storePhoto(key);
+  const exported = (await (await postBackup()).json()) as { key: string };
+
+  const first = await postMirror();
+  assert.equal(first.status, 200);
+  const objects = [
+    exported.key,
+    `diary/photos/${kept.photo}`,
+    `diary/photos/${deleted.photo}`,
+  ];
+  const source = (k: string) => r2.objects.get(`${PHOTO_BUCKET}/${k}`);
+  assert.deepEqual(await first.json(), {
+    files: 3,
+    copied: 3,
+    bytes: objects.reduce((sum, k) => sum + (source(k)?.length ?? 0), 0),
+    pending: 0,
+    failed: 0,
+    error: null,
+  });
+  assert.deepEqual(
+    [...b2.objects.keys()].sort(),
+    objects.map((k) => `${MIRROR_BUCKET}/${k}`).sort()
+  );
+  for (const k of objects) {
+    const copy = b2.objects.get(`${MIRROR_BUCKET}/${k}`);
+    assert.ok(copy && Buffer.from(copy).equals(Buffer.from(source(k) ?? [])), k);
+  }
+  assert.ok(r2.objects.has(`${PHOTO_BUCKET}/diary/photos/${pending.id}`));
+  assert.equal(b2.objects.has(`${MIRROR_BUCKET}/diary/photos/${pending.id}`), false);
+
+  const second = await postMirror();
+  assert.equal(second.status, 200);
+  const again = (await second.json()) as Record<string, unknown>;
+  assert.equal(again.copied, 0);
+  assert.equal(again.pending, 0);
+  assert.deepEqual(b2.deletes, []);
+});
+
+test('a store or listing failure answers 503 and logs no detail', async () => {
+  process.env.DIARY_BACKUP_TOKEN = BACKUP_TOKEN;
+  process.env.R2_BACKUP_BUCKET_NAME = PHOTO_BUCKET;
+  freshMirror();
+  const logged: unknown[] = [];
+  mock.method(console, 'error', (...args: unknown[]) => logged.push(...args));
+  const redisDown = mock.method(fake, 'hgetall', async () => {
+    throw new Error('ERR hgetall failed near zebracorn42');
+  });
+  const res = await postMirror();
+  assert.equal(res.status, 503);
+  assert.deepEqual(await res.json(), { error: 'diary unavailable' });
+  redisDown.mock.restore();
+
+  mock.method(b2, 'send', async () => {
+    throw new Error('b2 listing failed near zebracorn42');
+  });
+  const listing = await postMirror();
+  assert.equal(listing.status, 503);
+  assert.deepEqual(await listing.json(), { error: 'diary unavailable' });
+  assert.doesNotMatch(logged.map(String).join('\n'), /zebracorn42|failed near/);
 });
 
 // --- 21: session lifetime ---------------------------------------------------------------
