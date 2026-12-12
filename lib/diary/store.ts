@@ -305,7 +305,10 @@ return 1
  * pending (starts `{"v":1,"e":null`) and its id is in the pending set, it
  * forgets the record and the pending member, takes its bytes off the cap's
  * count and its "<id>:<bytes>" member out of the connection's budget
- * (KEYS[4]). 1 dropped, 0 not pending (unknown, claimed, trashed or purged).
+ * (KEYS[4]). Only the connection that uploaded it can drop it: that member
+ * must be in its budget (a pending file is under an hour old, well inside
+ * the budget's 24 hours). 1 dropped, 0 not pending (unknown, claimed,
+ * trashed or purged) or another connection's.
  */
 export const DROP_PHOTO_LUA = `
 local pending = '{"v":1,"e":null'
@@ -313,12 +316,10 @@ local record = redis.call('HGET', KEYS[1], ARGV[1])
 if not record or string.sub(record, 1, #pending) ~= pending then return 0 end
 if not redis.call('ZSCORE', KEYS[2], ARGV[1]) then return 0 end
 local bytes = string.match(record, '"b":(%d+)')
+if not bytes or redis.call('ZREM', KEYS[4], ARGV[1] .. ':' .. bytes) == 0 then return 0 end
 redis.call('HDEL', KEYS[1], ARGV[1])
 redis.call('ZREM', KEYS[2], ARGV[1])
-if bytes then
-  redis.call('DECRBY', KEYS[3], bytes)
-  redis.call('ZREM', KEYS[4], ARGV[1] .. ':' .. bytes)
-end
+redis.call('DECRBY', KEYS[3], bytes)
 return 1
 `;
 

@@ -417,14 +417,14 @@ export class FakeRedis {
         const raw = this.hashes.get(photosKey)?.get(id);
         if (raw === undefined || !raw.startsWith('{"v":1,"e":null')) return 0;
         if (!this.zsets.get(pendingKey)?.has(id)) return 0;
+        const size = /"b":(\d+)/.exec(raw)?.[1];
+        if (size === undefined || !this.zsets.get(budgetKey)?.has(`${id}:${size}`))
+          return 0;
+        this.zrem(budgetKey, `${id}:${size}`);
         this.hdelRaw(photosKey, id);
         this.zrem(pendingKey, id);
-        const size = /"b":(\d+)/.exec(raw)?.[1];
-        if (size !== undefined) {
-          const bytes = Number(this.strings.get(bytesKey) ?? 0);
-          this.strings.set(bytesKey, String(bytes - Number(size)));
-          this.zrem(budgetKey, `${id}:${size}`);
-        }
+        const bytes = Number(this.strings.get(bytesKey) ?? 0);
+        this.strings.set(bytesKey, String(bytes - Number(size)));
         return 1;
       }
       case diary.PURGE_PHOTOS_LUA: {

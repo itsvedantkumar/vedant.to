@@ -37,14 +37,12 @@ import { z } from 'zod';
 import {
   agentSecretHash,
   agentWrapId,
-  audioAad,
   entryAad,
   fromB64u,
   importDataKey,
   kekFromAgentSecret,
   newEntryId,
   open,
-  photoAad,
   seal,
   unwrapForPasskey,
 } from '@/lib/diary/crypto.mjs';
@@ -553,14 +551,13 @@ async function entryFiles(
         : `Too many files: at most ${FILES_PER_HOUR} photos and audio files an hour. Try again later.`;
     }
   }
-  const aad = kind === 'photo' ? photoAad : audioAad;
   // Settled, not raced: every file a link stored is in `linked` before this
   // returns or throws, so none is left pending behind a refusal.
   const fetched = await Promise.allSettled(
     links.map(async ({ i, url }) => {
       const file = await download(kind, url);
       if (typeof file === 'string') return `${label} ${i + 1}: ${file}.`;
-      const saved = await savePhoto(storage, ctx.key, file, ctx.id, aad);
+      const saved = await savePhoto(storage, ctx.key, file, ctx.id);
       if (!saved.ok) return saveRefused(kind, saved.why);
       linked.push(saved.ref.id);
       refs[i] = refOf(saved.ref.id, saved.ref);
@@ -1263,8 +1260,7 @@ export async function agentUpload(
     if (!bytes) return diaryError(413, 'too large');
     const file = kind === 'photo' ? await photoUpload(bytes) : audioUpload(bytes);
     if (file instanceof NextResponse) return file;
-    const aad = kind === 'photo' ? photoAad : audioAad;
-    const saved = await savePhoto(storage, ctx.key, file, ctx.id, aad);
+    const saved = await savePhoto(storage, ctx.key, file, ctx.id);
     if (saved.ok) {
       return diaryJson(
         { [kind]: saved.ref.id, expires_in: PHOTO_PENDING_MS / 1000 },

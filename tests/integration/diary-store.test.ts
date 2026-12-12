@@ -708,7 +708,11 @@ describe(
       const voice = { b: 300, t: 'audio/ogg' as const, w: 0, h: 0, at: Date.now() };
       assert.equal(await store.addPendingPhoto(id('v'), voice, AGENT), 'added');
       assert.notDeepEqual(await state(), before);
+      const afterUpload = await state();
 
+      // Only the connection that uploaded it can drop it.
+      assert.equal(await store.dropPendingPhoto(id('v'), 'another agent'), false);
+      assert.deepEqual(await state(), afterUpload);
       assert.equal(await store.dropPendingPhoto(id('v'), AGENT), true);
       assert.deepEqual(await state(), before);
       assert.equal(await store.dropPendingPhoto(id('v'), AGENT), false);

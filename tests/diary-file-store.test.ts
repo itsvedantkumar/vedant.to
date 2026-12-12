@@ -102,13 +102,7 @@ function counted() {
 }
 
 async function saved(file: File) {
-  const got = await savePhoto(
-    storage(),
-    key,
-    file,
-    AGENT,
-    file.t === 'audio/ogg' ? audioAad : photoAad
-  );
+  const got = await savePhoto(storage(), key, file, AGENT);
   assert.ok(got.ok);
   return got.ref.id;
 }
@@ -121,9 +115,9 @@ async function claim(ids: string[]) {
   assert.equal(await store.addEntry(id, at, sealed, ids), 'added');
 }
 
-test('an audio file is stored byte for byte, sealed under the audio label', async () => {
+test('an audio file is stored byte for byte, sealed under the audio label its type picks', async () => {
   const file = audio();
-  const got = await savePhoto(storage(), key, file, AGENT, audioAad);
+  const got = await savePhoto(storage(), key, file, AGENT);
   assert.ok(got.ok);
   assert.deepEqual(got.ref, { id: got.ref.id, t: 'audio/ogg', w: 0, h: 0 });
   const body = r2.objects.get(`${BUCKET}/${photoObjectKey(got.ref.id)}`);
@@ -135,7 +129,7 @@ test('an audio file is stored byte for byte, sealed under the audio label', asyn
   assert.equal(record?.b, body.length);
 });
 
-test('a photo is still sealed under the photo label by default', async () => {
+test('a photo is still sealed under the photo label', async () => {
   const file = photo();
   const got = await savePhoto(storage(), key, file, AGENT);
   assert.ok(got.ok);
@@ -149,7 +143,7 @@ test('a failed R2 write leaves nothing: no record, no pending, no bytes, no budg
   const before = counted();
   const logged = mock.method(console, 'error', () => {});
   r2.putsFail = true;
-  const got = await savePhoto(storage(), key, audio(), AGENT, audioAad);
+  const got = await savePhoto(storage(), key, audio(), AGENT);
   assert.deepEqual(got, { ok: false, why: 'storage' });
   assert.deepEqual(counted(), before);
   assert.deepEqual([...r2.objects.keys()], [`${BUCKET}/${photoObjectKey(kept)}`]);
@@ -171,7 +165,7 @@ test('a failed cleanup after a failed write is swallowed; the purge has the rest
     if (script === store.DROP_PHOTO_LUA) throw new Error('redis down');
     return realEval(script, keys, args);
   });
-  const got = await savePhoto(storage(), key, audio(), AGENT, audioAad);
+  const got = await savePhoto(storage(), key, audio(), AGENT);
   assert.deepEqual(got, { ok: false, why: 'storage' });
   // The record stays pending, so the purge removes it after 65 minutes.
   assert.equal(Object.keys(counted().pending).length, 1);
@@ -183,7 +177,7 @@ test('a Redis failure while saving still throws', async () => {
     if (script === store.ADD_PHOTO_LUA) throw new Error('redis down');
     return realEval(script, keys, args);
   });
-  await assert.rejects(savePhoto(storage(), key, audio(), AGENT, audioAad), /redis down/);
+  await assert.rejects(savePhoto(storage(), key, audio(), AGENT), /redis down/);
   assert.equal(r2.puts.length, 0);
 });
 
@@ -194,6 +188,7 @@ test('dropPendingPhoto undoes a pending upload and never touches a claimed one',
   const afterClaimed = counted();
   await claim([claimed]);
   const withEntry = counted();
+  assert.equal(await store.dropPendingPhoto(dropped, 'another agent'), false);
   assert.equal(await store.dropPendingPhoto(dropped, AGENT), true);
   assert.equal(await store.dropPendingPhoto(dropped, AGENT), false);
   assert.equal(await store.dropPendingPhoto(claimed, AGENT), false);

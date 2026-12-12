@@ -44,8 +44,12 @@ import {
   type S3Client,
 } from '@aws-sdk/client-s3';
 import sharp from 'sharp';
-import { newEntryId, photoAad, sealBytes } from '@/lib/diary/crypto.mjs';
-import type { DiaryAudioType, DiaryPhotoType } from '@/lib/diary/schema';
+import { audioAad, newEntryId, photoAad, sealBytes } from '@/lib/diary/crypto.mjs';
+import {
+  type DiaryAudioType,
+  type DiaryPhotoType,
+  isAudioType,
+} from '@/lib/diary/schema';
 import {
   addPendingPhoto,
   dropPendingPhoto,
@@ -294,7 +298,8 @@ const PURGE_ON_SAVE = 20;
  * next save or the nightly backup, never in the way of this one), then its
  * record (which enforces the diary's cap and the connection's daily budget),
  * then its bytes. A file no entry claims within the hour is purged later,
- * bytes and all. `w` and `h` are 0 for audio.
+ * bytes and all. `w` and `h` are 0 for audio. The type picks the sealing
+ * label (audioAad or photoAad), so the two can never disagree.
  *
  * When the R2 write fails the record is dropped (dropPendingPhoto: pending
  * entry, byte count and budget go with it) and the object deleted in case
@@ -306,8 +311,7 @@ export async function savePhoto<T extends DiaryPhotoType | DiaryAudioType>(
   storage: PhotoStorage,
   key: CryptoKey,
   file: { bytes: Uint8Array<ArrayBuffer>; t: T; w: number; h: number },
-  agent: string,
-  aad: (id: string) => string = photoAad
+  agent: string
 ): Promise<
   | { ok: true; ref: { id: string; t: T; w: number; h: number } }
   | { ok: false; why: 'full' | 'budget' | 'uninitialized' | 'storage' }
@@ -318,7 +322,8 @@ export async function savePhoto<T extends DiaryPhotoType | DiaryAudioType>(
   }).catch(() => null);
   if (!cleanup || cleanup.failed > 0) console.error('[diary] photo cleanup failed');
   const id = newEntryId();
-  const body = await sealBytes(key, file.bytes, aad(id));
+  const aad = isAudioType(file.t) ? audioAad(id) : photoAad(id);
+  const body = await sealBytes(key, file.bytes, aad);
   const { t, w, h } = file;
   const added = await addPendingPhoto(id, { b: body.length, t, w, h, at: now }, agent);
   if (added === 'exists') throw new Error('photo id taken');
