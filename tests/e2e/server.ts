@@ -88,15 +88,16 @@ export async function startServer(
 
 /**
  * Google Chrome locally; in the Vercel build, the Chromium @sparticuz/chromium
- * ships. Chrome resolves diary.localhost to the loopback by itself.
+ * ships. Chrome resolves diary.localhost to the loopback by itself. `args`
+ * are extra command-line switches (a fake camera, say).
  */
-export async function launchBrowser(): Promise<Browser> {
-  if (!process.env.VERCEL) return playwright.launch({ channel: 'chrome' });
+export async function launchBrowser(args: string[] = []): Promise<Browser> {
+  if (!process.env.VERCEL) return playwright.launch({ channel: 'chrome', args });
   // Imported only in the Vercel build: loading it rewrites LD_LIBRARY_PATH and
   // HOME for the Amazon Linux build image, which a local run must not get.
   const { default: chromium } = await import('@sparticuz/chromium');
   return playwright.launch({
-    args: chromium.args,
+    args: [...chromium.args, ...args],
     executablePath: await chromium.executablePath(),
   });
 }

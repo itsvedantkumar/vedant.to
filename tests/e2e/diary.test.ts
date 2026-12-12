@@ -51,6 +51,7 @@ import {
   type Locator,
   type ElementHandle,
   type Page,
+  type Route,
 } from 'playwright-core';
 import { clock } from '@/components/diary/clock';
 import { NOT_AUDIO, sniffAudio } from '@/lib/diary/audio';
@@ -62,8 +63,19 @@ import {
   isoIn,
   wallToMs,
 } from '@/lib/diary/day';
+import {
+  entryAad,
+  importDataKey,
+  kekFromPrf,
+  open as openEntry,
+  openBytes,
+  unwrapForPasskey,
+  videoAad,
+} from '@/lib/diary/crypto.mjs';
 import { DIARY_DEV_HOST } from '@/lib/diary/headers.mjs';
-import type { DiaryAudioType } from '@/lib/diary/schema';
+import { diaryEntryPlainSchema, type DiaryAudioType } from '@/lib/diary/schema';
+import type { PhotoRecord } from '@/lib/diary/store';
+import { diaryPhotoRecordSchema } from '@/lib/validation';
 import { freePort, launchBrowser, startServer, type Server } from '@/tests/e2e/server';
 import {
   m4a,
@@ -2275,4 +2287,415 @@ test('a file the bucket cannot store is refused, and nothing of it is left', asy
   assert.deepEqual(await state(), before);
   assert.deepEqual(errors, []);
   await context.close();
+});
+
+// --- Video ---------------------------------------------------------------------
+
+/** Chrome with a fake camera and microphone, granted without asking. */
+let cameraChrome: Browser | undefined;
+const IDLE_NOTICE = 'locked after 15 minutes without activity.';
+const SAVE_FAILED = "couldn't save the video. it's still here.";
+
+/**
+ * Runs in a WebKit page before its scripts, which refuses getUserMedia under
+ * Playwright: a camera made of a portrait canvas whose colour keeps turning,
+ * and a quiet tone, as one stream; one camera listed.
+ */
+function cameraStandIn(): void {
+  const open = () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 360;
+    canvas.height = 640;
+    const g = canvas.getContext('2d');
+    if (!g) throw new Error('no 2d canvas');
+    let hue = 0;
+    const paint = () => {
+      hue = (hue + 9) % 360;
+      g.fillStyle = `hsl(${hue} 70% 50%)`;
+      g.fillRect(0, 0, canvas.width, canvas.height);
+    };
+    paint();
+    setInterval(paint, 40);
+    const audio = new AudioContext();
+    const tone = audio.createOscillator();
+    const gain = audio.createGain();
+    gain.gain.value = 0.01;
+    const out = audio.createMediaStreamDestination();
+    tone.connect(gain).connect(out);
+    tone.start();
+    return new MediaStream([
+      ...canvas.captureStream(25).getVideoTracks(),
+      ...out.stream.getAudioTracks(),
+    ]);
+  };
+  Object.defineProperty(MediaDevices.prototype, 'getUserMedia', {
+    configurable: true,
+    value: async () => open(),
+  });
+  Object.defineProperty(MediaDevices.prototype, 'enumerateDevices', {
+    configurable: true,
+    value: async () => [
+      { kind: 'videoinput', deviceId: 'e2e', groupId: 'e2e', label: 'e2e camera' },
+    ],
+  });
+}
+
+type Recorded = Window & { __recorded: Blob[]; __tracks: MediaStreamTrack[] };
+
+/**
+ * Runs in the page before its scripts: every chunk MediaRecorder hands the
+ * page is kept in `__recorded` too, and every track getUserMedia opens in
+ * `__tracks`, so the test can compare stored bytes and see the camera off.
+ */
+function recordingTap(): void {
+  const w = window as unknown as Recorded;
+  w.__recorded = [];
+  w.__tracks = [];
+  const ask = MediaDevices.prototype.getUserMedia;
+  Object.defineProperty(MediaDevices.prototype, 'getUserMedia', {
+    configurable: true,
+    value: async function (this: MediaDevices, c?: MediaStreamConstraints) {
+      const stream = await ask.call(this, c);
+      w.__tracks.push(...stream.getTracks());
+      return stream;
+    },
+  });
+  const Base = window.MediaRecorder;
+  if (!Base) return;
+  window.MediaRecorder = class extends Base {
+    constructor(stream: MediaStream, options?: MediaRecorderOptions) {
+      super(stream, options);
+      this.addEventListener('dataavailable', (e) => w.__recorded.push(e.data));
+    }
+  };
+}
+
+/** What the page's MediaRecorder made since `__recorded` was last emptied. */
+function recordedBytes(page: Page): Promise<Buffer> {
+  return page
+    .evaluate(async () => {
+      const blob = new Blob((window as unknown as Recorded).__recorded);
+      let s = '';
+      for (const b of new Uint8Array(await blob.arrayBuffer()))
+        s += String.fromCharCode(b);
+      return btoa(s);
+    })
+    .then((b64) => Buffer.from(b64, 'base64'));
+}
+
+/**
+ * An empty diary in `engine` with a camera (Chrome's fake device, or the
+ * WebKit stand-in), the recorder tapped and media muted, opened with a setup
+ * code: Chrome at a laptop's size, WebKit at an iPhone's.
+ */
+async function openVideoDiary(
+  engine: Engine
+): Promise<{ context: BrowserContext; page: Page; errors: string[] }> {
+  await local.raw.send(['FLUSHALL']);
+  bucket.objects.clear();
+  let context: BrowserContext;
+  if (engine === 'chrome') {
+    cameraChrome ??= await launchBrowser([
+      '--use-fake-device-for-media-stream',
+      '--use-fake-ui-for-media-stream',
+    ]);
+    context = await cameraChrome.newContext({
+      timezoneId: ZONE,
+      viewport: { width: 1280, height: 800 },
+    });
+  } else {
+    webkitBrowser ??= await webkit.launch();
+    context = await webkitBrowser.newContext({
+      timezoneId: ZONE,
+      viewport: PHONE,
+      deviceScaleFactor: 2,
+      isMobile: true,
+      hasTouch: true,
+    });
+    await passkeyStandIn(context);
+    await context.addInitScript(cameraStandIn);
+  }
+  await context.addInitScript(recordingTap);
+  await context.addInitScript(muteMedia);
+  const { page, errors } = await diaryPage(context);
+  if (engine === 'chrome') {
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('WebAuthn.enable');
+    await addAuthenticator(cdp, true);
+  }
+  await openWithSetupCode(page);
+  return { context, page, errors };
+}
+
+/** Every stored file record, parsed. */
+async function fileRecords(): Promise<Record<string, PhotoRecord>> {
+  const flat = (await local.raw.send(['HGETALL', 'diary:photos'])) as string[];
+  const out: Record<string, PhotoRecord> = {};
+  for (let i = 0; i < flat.length; i += 2) {
+    const parsed = diaryPhotoRecordSchema.safeParse(JSON.parse(flat[i + 1]));
+    assert.ok(parsed.success, `record ${flat[i]} does not parse: ${flat[i + 1]}`);
+    out[flat[i]] = parsed.data;
+  }
+  return out;
+}
+
+/** The newest entry's id and its place in the timeline (ms). */
+async function newestEntry(): Promise<{ id: string; score: number }> {
+  const [id, score] = (await local.raw.send([
+    'ZREVRANGE',
+    'diary:timeline',
+    '0',
+    '0',
+    'WITHSCORES',
+  ])) as string[];
+  assert.ok(id, 'the timeline is empty');
+  return { id, score: Number(score) };
+}
+
+const videoGroups = (page: Page) => page.getByRole('group', { name: /^video, / });
+const stopButton = (page: Page) => page.getByRole('button', { name: 'stop and save' });
+
+/** Waits until the camera's picture reaches the preview: srcObject works under the page's CSP. */
+async function previewLive(page: Page): Promise<void> {
+  await until(
+    () =>
+      page
+        .locator('video')
+        .first()
+        .evaluate((v: HTMLVideoElement) => v.videoWidth > 0),
+    'the preview shows no picture'
+  );
+}
+
+async function videoRun(engine: Engine): Promise<void> {
+  const name = (s: string) => `video-${engine}-${s}`;
+  const { context, page, errors } = await openVideoDiary(engine);
+  await unlock(page, errors, createButton(page));
+
+  // 1. Logged out, /record offers only the unlock, and never asks for the camera.
+  await page.goto(`${origin}/record`);
+  await unlockButton(page).waitFor();
+  assert.equal(await page.locator('video').count(), 0);
+  assert.equal(
+    await page.evaluate(() => (window as unknown as Recorded).__tracks.length),
+    0
+  );
+  await shot(page, name('locked'));
+
+  // Each part's upload is held back a little, so the progress shows. The
+  // recorder runs on the real clock, so the waits below are real too.
+  const slowParts = (route: Route) => sleep(700).then(() => route.continue());
+  await page.route('**/api/diary/files/**', slowParts);
+
+  // Unlock: the countdown runs, then it records.
+  await unlockButton(page).click();
+  await page.getByText(/^starts in [123]$/).waitFor({ timeout: 15_000 });
+  await shot(page, name('countdown'));
+  await stopButton(page).waitFor({ timeout: 10_000 });
+  const startedNear = Date.now();
+  await previewLive(page);
+  await sleep(1500);
+  await shot(page, name('recording'));
+  await sleep(1500);
+  await stopButton(page).click();
+  await page.getByRole('progressbar').waitFor();
+  await shot(page, name('saving'));
+  await page.waitForURL(`${origin}/`, { timeout: 30_000 });
+  await page.unroute('**/api/diary/files/**', slowParts);
+  const tile = videoGroups(page).first();
+  await tile.waitFor();
+  await entryShot(page, tile, name('tile'));
+  await shot(page, name('timeline'));
+
+  // Stored: ciphertext only, every record well-formed, timed at the start.
+  const objects = [...bucket.objects].filter(([key]) =>
+    key.startsWith(`${BUCKET}/diary/photos/`)
+  );
+  assert.ok(objects.length >= 2, `${objects.length} objects`);
+  for (const [key, body] of objects) {
+    assert.ok(!body.includes('ftyp'), `${key} holds an MP4 header`);
+    assert.ok(!body.includes('webm'), `${key} holds a WebM header`);
+  }
+  const records = await fileRecords();
+  assert.ok(Object.values(records).some((r) => r.k === 'v'));
+  assert.ok(
+    Object.values(records).every((r) => r.e !== null),
+    'a file left pending'
+  );
+  const first = await newestEntry();
+  assert.ok(
+    Math.abs(first.score - startedNear) < 2000,
+    `timed ${first.score - startedNear} ms from the start`
+  );
+
+  // 2. It plays to its end with its picture, from a blob: URL.
+  const opening = (route: Route) => sleep(1500).then(() => route.continue());
+  await page.route('**/api/diary/video/**', opening);
+  await tile.getByRole('button', { name: /^play video, / }).click();
+  await tile.getByRole('status').waitFor();
+  await entryShot(page, tile, name('opening'));
+  const video = tile.locator('video');
+  await video.waitFor({ timeout: 30_000 });
+  await page.unroute('**/api/diary/video/**', opening);
+  await video.evaluate((el: HTMLVideoElement) => {
+    const seen = { rose: false, ended: false, error: '' };
+    (el as Watched).e2eSeen = seen;
+    el.addEventListener('timeupdate', () => (seen.rose ||= el.currentTime > 0));
+    el.addEventListener('ended', () => (seen.ended = true));
+    el.addEventListener('error', () => (seen.error = String(el.error?.message)));
+  });
+  await until(
+    () => video.evaluate((el: HTMLVideoElement) => el.videoWidth > 0),
+    'the video shows no picture'
+  );
+  await entryShot(page, tile, name('playing'));
+  await until(
+    async () => (await video.evaluate((el: Watched) => el.e2eSeen?.ended)) === true,
+    'the video did not play to its end',
+    30_000
+  ).catch(async (err: unknown) => {
+    throw new Error(
+      `${String(err)}: ${JSON.stringify(await video.evaluate((el: Watched) => el.e2eSeen))}`
+    );
+  });
+  assert.equal(await video.evaluate((el: Watched) => el.e2eSeen?.rose), true);
+  const src = await video.evaluate((el: HTMLVideoElement) => el.src);
+  assert.match(src, /^blob:/);
+
+  // 3. The stored parts open to exactly what was recorded (WebKit: its
+  // stand-in passkey's PRF output is known, 32 bytes of 0x5a).
+  if (engine === 'webkit') {
+    const kek = await kekFromPrf(new Uint8Array(32).fill(0x5a));
+    const [cid, wrapJson] = (await local.raw.send(['HGETALL', 'diary:keys'])) as string[];
+    const key = await importDataKey(
+      await unwrapForPasskey(kek, JSON.parse(wrapJson), cid)
+    );
+    const stored = JSON.parse(
+      String(await local.raw.send(['HGET', 'diary:entries', first.id]))
+    ) as { iv: string; ct: string };
+    const plain = diaryEntryPlainSchema.parse(
+      JSON.parse(await openEntry(key, stored, entryAad(first.id)))
+    );
+    assert.equal(plain.via, 'record');
+    const [ref] = plain.video ?? [];
+    assert.ok(ref, 'the entry lists no video');
+    const parts: Uint8Array[] = [];
+    for (const id of ref.parts) {
+      const body = bucket.objects.get(`${BUCKET}/diary/photos/${id}`);
+      assert.ok(body, `part ${id} is not in the bucket`);
+      parts.push(await openBytes(key, new Uint8Array(body), videoAad(id)));
+    }
+    assert.ok(
+      Buffer.concat(parts).equals(await recordedBytes(page)),
+      'the stored video differs from what was recorded'
+    );
+  }
+
+  // Lock: the video is gone and its URL dead.
+  const seen = errors.length;
+  await page.getByRole('button', { name: 'lock', exact: true }).click();
+  await unlockButton(page).waitFor();
+  assert.equal(await page.locator('video').count(), 0);
+  assert.equal(
+    await stillOpens(page, src, 'audio'),
+    false,
+    'the video URL outlived the lock'
+  );
+  errors.splice(seen);
+
+  // 4. Storage down: the recording stays, nothing is counted, and it saves later.
+  await unlock(page, errors);
+  const state = async () => ({
+    objects: [...bucket.objects.keys()].sort(),
+    pending: await local.raw.send(['ZRANGE', 'diary:photo-pending', '0', '-1']),
+    bytes: await local.raw.send(['GET', 'diary:photo-bytes']),
+  });
+  const before = await state();
+  bucket.putsFail = true;
+  await page.getByRole('button', { name: 'record', exact: true }).click();
+  await stopButton(page).waitFor({ timeout: 15_000 });
+  await sleep(1500);
+  await stopButton(page).click();
+  await page.getByText(SAVE_FAILED).waitFor({ timeout: 30_000 });
+  await shot(page, name('failed'));
+  assert.deepEqual(await state(), before);
+  const copy = page.getByRole('link', { name: 'save a copy' });
+  assert.match((await copy.getAttribute('href')) ?? '', /^blob:/);
+  assert.match(
+    (await copy.getAttribute('download')) ?? '',
+    /^video-\d{4}-\d{2}-\d{2}\.(mp4|webm)$/
+  );
+  bucket.putsFail = false;
+  await page.getByRole('button', { name: 'try again' }).click();
+  await page.waitForURL(`${origin}/`, { timeout: 30_000 });
+  await until(async () => (await videoGroups(page).count()) === 2, 'the retried video');
+  errors.splice(seen);
+
+  // 5. Esc in the countdown cancels: the camera stays ready, nothing recorded.
+  await page.evaluate(() => ((window as unknown as Recorded).__recorded = []));
+  await page.getByRole('button', { name: 'record', exact: true }).click();
+  await page.getByText(/^starts in [123]$/).waitFor();
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'start recording' }).waitFor();
+  await sleep(4000);
+  assert.equal(await stopButton(page).count(), 0, 'it recorded after the cancel');
+  assert.equal(
+    await page.evaluate(() => (window as unknown as Recorded).__recorded.length),
+    0
+  );
+  await shot(page, name('ready'));
+
+  // 7. Locking from the ready camera turns every track off.
+  await page.getByRole('button', { name: 'lock', exact: true }).click();
+  await unlockButton(page).waitFor();
+  assert.deepEqual(
+    await page.evaluate(() => [
+      ...new Set((window as unknown as Recorded).__tracks.map((t) => t.readyState)),
+    ]),
+    ['ended']
+  );
+
+  // 6. Five minutes stop and save by themselves, and recording keeps the idle
+  // lock away; the page's clock now runs 14 minutes ahead of the server's.
+  await page.goto(`${origin}/`);
+  await unlock(page, errors);
+  await page.clock.fastForward('14:00');
+  await page.getByRole('button', { name: 'record', exact: true }).click();
+  await stopButton(page).waitFor({ timeout: 15_000 });
+  await sleep(1000);
+  await page.clock.fastForward('05:00');
+  await page.waitForURL(`${origin}/`, { timeout: 30_000 });
+  await until(
+    async () => (await videoGroups(page).count()) === 3,
+    'the five-minute video'
+  );
+  assert.equal(await page.getByText(IDLE_NOTICE).count(), 0);
+  const last = await newestEntry();
+  assert.ok(last.score <= Date.now(), 'an entry placed ahead of the server clock');
+  assert.ok(last.score > first.score);
+
+  // 8. Only the diary host may use the camera; the site and the bare path are not the recorder.
+  const policy = async (url: string) =>
+    (await fetch(url)).headers.get('permissions-policy') ?? '';
+  assert.match(await policy(`${origin}/record`), /camera=\(self\), microphone=\(self\)/);
+  assert.match(await policy(`${server.base}/`), /camera=\(\), microphone=\(\)/);
+  assert.equal((await fetch(`${server.base}/record`)).status, 404);
+  assert.equal((await fetch(`${origin}/diary/record`)).status, 404);
+
+  assert.deepEqual(
+    errors.filter((e) => !/\/api\/diary\/files\/|status of 50\d/.test(e)),
+    []
+  );
+  await context.close();
+}
+
+for (const engine of ['chrome', 'webkit'] as const)
+  test(
+    `a video recorded on /record saves, plays and survives a storage outage, in ${engine === 'chrome' ? 'Chrome' : 'WebKit'}`,
+    { skip: engine === 'webkit' && WEBKIT_MISSING, timeout: 300_000 },
+    () => videoRun(engine)
+  );
+
+after(async () => {
+  await cameraChrome?.close();
 });
