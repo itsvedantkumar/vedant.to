@@ -206,6 +206,8 @@ test('the diary page gets a nonce CSP that allows no third party', async () => {
   assert.match(csp, /connect-src 'self';/);
   assert.match(csp, /form-action 'none'/);
   assert.match(csp, /base-uri 'none'/);
+  // Audio plays from a blob: URL of the decrypted file, and nothing else.
+  assert.match(csp, /media-src blob:;/);
   assert.doesNotMatch(csp, /https:|\*/);
   assertOffRecord(res, '/');
 });
@@ -241,6 +243,8 @@ test('diary APIs pass through, still off the record', async () => {
   const res = await inProduction(() => proxy(onDiary('/api/diary/entries')));
   assert.equal(res.headers.get('x-middleware-next'), '1');
   assertOffRecord(res, 'api');
+  // Only the page plays audio; an API answer loads nothing at all.
+  assert.doesNotMatch(res.headers.get('content-security-policy') ?? '', /media-src/);
 });
 
 test('the site host never reaches the diary branch, even in production', async () => {
