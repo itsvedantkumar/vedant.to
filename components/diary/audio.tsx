@@ -9,7 +9,7 @@
 // outlives the lock.
 
 import { useEffect, useRef, useState } from 'react';
-import { playerTime, sliderTime } from '@/components/diary/clock';
+import { clock, playerTime, sliderTime } from '@/components/diary/clock';
 import { readSealed, useNear } from '@/components/diary/sealed';
 import { audioAad } from '@/lib/diary/crypto.mjs';
 import { DIARY_AUDIO_EXT, type DiaryAudioRef } from '@/lib/diary/schema';
@@ -30,6 +30,18 @@ const ROW = 'flex min-h-11 items-center gap-3';
 
 /** The track drawn while a file opens, and in place of the slider when its length is unknown. */
 const LINE = 'h-0.5 min-w-0 flex-1 bg-gray-200 dark:bg-zinc-800';
+
+/**
+ * The slider drawn by the page, not the engine: a 2 px track like LINE and a
+ * 12 px dot, the same in Chrome and Safari. The native one is a thin dot in
+ * Chrome and a wide pill in Safari, and Safari draws no focus ring
+ * (box-shadow) on a native range input; with appearance none it does.
+ */
+const SLIDER = [
+  'h-11 min-w-0 flex-1 cursor-pointer appearance-none bg-transparent',
+  '[&::-webkit-slider-runnable-track]:h-0.5 [&::-webkit-slider-runnable-track]:bg-gray-200 dark:[&::-webkit-slider-runnable-track]:bg-zinc-800',
+  '[&::-webkit-slider-thumb]:-mt-[5px] [&::-webkit-slider-thumb]:size-3 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-gray-800 dark:[&::-webkit-slider-thumb]:bg-zinc-200',
+].join(' ');
 
 export function EntryAudio({
   dataKey,
@@ -219,6 +231,9 @@ function Player({
         }}
         onEnded={(e) => {
           // Back to the start, so the row shows the total again and play starts over.
+          // The total as now known: WebKit refines an Ogg file's length once it
+          // has played to the end without saying so in a durationchange.
+          measure(e.currentTarget);
           e.currentTarget.currentTime = 0;
           setElapsed(0);
         }}
@@ -256,7 +271,7 @@ function Player({
           value={Math.min(elapsed, duration)}
           aria-label={`position, ${name}`}
           aria-valuetext={sliderTime(elapsed, duration)}
-          className={`h-11 min-w-0 flex-1 accent-gray-800 dark:accent-zinc-200 ${FOCUS_RING}`}
+          className={`${SLIDER} ${FOCUS_RING}`}
           onChange={(e) => {
             const at = Number(e.currentTarget.value);
             if (media.current) media.current.currentTime = at;
@@ -264,8 +279,18 @@ function Player({
           }}
         />
       )}
-      <span className="shrink-0 text-[13px] leading-5 tabular-nums tracking-tight text-gray-500 dark:text-zinc-400">
-        {playerTime(elapsed, duration, playing)}
+      {/* One grid cell holding the time and, unseen, its widest form ("total /
+          total", digits all one width), so the slider keeps its length as the
+          time grows from the total to "elapsed / total" when play starts. */}
+      <span className="grid shrink-0 justify-items-start text-[13px] leading-5 tabular-nums tracking-tight text-gray-500 dark:text-zinc-400">
+        <span className="col-start-1 row-start-1">
+          {playerTime(elapsed, duration, playing)}
+        </span>
+        {duration !== null && (
+          <span aria-hidden="true" className="invisible col-start-1 row-start-1">
+            {`${clock(duration)} / ${clock(duration)}`}
+          </span>
+        )}
       </span>
     </div>
   );
