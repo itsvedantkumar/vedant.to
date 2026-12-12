@@ -5,11 +5,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createCipheriv, randomBytes } from 'node:crypto';
 import {
+  audioAad,
   importDataKey,
   newDataKeyBytes,
   openBytes,
   photoAad,
   sealBytes,
+  videoAad,
 } from '@/lib/diary/crypto.mjs';
 
 const PHOTO = 'UGhvdG8tZm9yLXRl';
@@ -56,4 +58,15 @@ test('a photo opens only as the id it was sealed for, under its own key', async 
   flipped[20] ^= 1;
   await assert.rejects(openBytes(key, flipped, photoAad(PHOTO)));
   await assert.rejects(openBytes(key, sealed.subarray(0, 27), photoAad(PHOTO)));
+});
+
+test('video parts are sealed under their own label, never a photo or audio one', async () => {
+  assert.equal(videoAad('x'), 'diary/video/v1|x');
+  const key = await importDataKey(newDataKeyBytes());
+  const plain = bytes();
+  const sealed = await sealBytes(key, plain, videoAad(PHOTO));
+  await assert.rejects(openBytes(key, sealed, audioAad(PHOTO)));
+  await assert.rejects(openBytes(key, sealed, photoAad(PHOTO)));
+  await assert.rejects(openBytes(key, sealed, videoAad('A'.repeat(16))));
+  assert.deepEqual(await openBytes(key, sealed, videoAad(PHOTO)), plain);
 });
