@@ -14,7 +14,7 @@ import { setR2 } from '@/tests/fakes/r2';
 import { setRedis } from '@/tests/fakes/redis';
 import { FakeR2 } from '@/tests/helpers/fake-r2';
 import { FakeRedis } from '@/tests/helpers/fake-upstash';
-import { oggOpus, oggVorbis } from '@/tests/helpers/audio-fixtures';
+import { m4a, oggOpus, oggVorbis, webm } from '@/tests/helpers/audio-fixtures';
 import {
   agentSecretHash,
   agentWrapId,
@@ -31,6 +31,7 @@ import {
   newEntryId,
   photoAad,
   seal,
+  videoAad,
   wrapForPasskey,
   wrapForRecovery,
 } from '@/lib/diary/crypto.mjs';
@@ -38,9 +39,10 @@ import {
   DIARY_AGENT_BODY_MAX,
   DIARY_AUDIO_UPLOAD_MAX,
   DIARY_PHOTO_UPLOAD_MAX,
+  DIARY_VIDEO_URL_MAX,
 } from '@/lib/validation';
 import { isoIn } from '@/lib/diary/day';
-import { NOT_AUDIO } from '@/lib/diary/audio';
+import { NOT_AUDIO, NOT_VIDEO } from '@/lib/diary/audio';
 
 const fake = new FakeRedis();
 const r2 = new FakeR2();
@@ -199,6 +201,7 @@ type Entry = {
   unreadable?: boolean;
   photos?: number;
   audio?: number;
+  video?: number;
 };
 const entriesOf = (r: ToolResult) => r.structuredContent?.entries as Entry[];
 
@@ -1130,7 +1133,7 @@ test('upload refusals: not an image, too large, wrong type, bad token, rate', as
   assert.equal(linked.isError, true);
   assert.equal(
     linked.content[0].text,
-    'Too many files: at most 60 photos and audio files an hour. Try again later. Nothing was saved.'
+    'Too many files: at most 60 photos, audio files and videos an hour. Try again later. Nothing was saved.'
   );
   resetLimiter();
 
@@ -1238,7 +1241,10 @@ test('one connection stores at most 1 GiB of photos in 24 hours', async () => {
     photos: [{ url: 'https://photos.example/a.jpg' }],
   });
   assert.equal(linked.isError, true);
-  assert.match(linked.content[0].text, /1 GiB of photos and audio in the last 24 hours/);
+  assert.match(
+    linked.content[0].text,
+    /1 GiB of photos, audio and video in the last 24 hours/
+  );
   assert.equal(r2.puts.length, 0);
 
   // A day after that upload, its bytes no longer count.
@@ -1618,7 +1624,7 @@ test('photos and audio share the hourly limit and the daily budget', async () =>
   assert.equal(linked.isError, true);
   assert.equal(
     linked.content[0].text,
-    'Too many files: at most 60 photos and audio files an hour. Try again later. Nothing was saved.'
+    'Too many files: at most 60 photos, audio files and videos an hour. Try again later. Nothing was saved.'
   );
   resetLimiter();
 
@@ -1637,7 +1643,7 @@ test('photos and audio share the hourly limit and the daily budget', async () =>
   assert.equal(byLink.isError, true);
   assert.equal(
     byLink.content[0].text,
-    'This connection has stored 1 GiB of photos and audio in the last 24 hours. Try again tomorrow. Nothing was saved.'
+    'This connection has stored 1 GiB of photos, audio and video in the last 24 hours. Try again tomorrow. Nothing was saved.'
   );
   assert.equal(r2.puts.length, 0);
 });
@@ -1770,4 +1776,266 @@ test('the instructions and add_entry ask for the audio file itself, never a tran
   assert.match(text.description, /Never a transcript of an audio file\.$/);
   assert.match(audio.description, /Never a transcript instead\.$/);
   assert.equal(audio.maxItems, 4);
+});
+
+// --- video ----------------------------------------------------------------------
+
+test('a video link is stored byte for byte, sealed as video, and listed as one part', async () => {
+  const input = m4a({ video: true });
+  serveByUrl({ 'https://files.example/walk.mp4': input });
+  const added = await tool('add_entry', {
+    text: 'the walk',
+    video: [{ url: 'https://files.example/walk.mp4' }],
+  });
+  assert.equal(added.isError, undefined, added.content[0].text);
+  assert.match(added.content[0].text, /^Saved for .* with 1 video \(id /);
+  assert.equal(added.structuredContent?.video, 1);
+  assert.equal(added.structuredContent?.audio, 0);
+
+  const plain = await onlyEntryPlain();
+  assert.equal(r2.puts.length, 1);
+  const id = r2.puts[0].Key.replace('diary/photos/', '');
+  assert.deepEqual(plain.video, [{ t: 'video/mp4', parts: [id], ms: 0, w: 0, h: 0 }]);
+  assert.equal(plain.audio, undefined);
+  assert.equal(plain.photos, undefined);
+
+  // R2 holds ciphertext that opens, under the video label only, to the file.
+  const body = Buffer.from(storedObject(id));
+  assert.ok(!body.includes('ftyp') && !body.includes('moov'));
+  assert.deepEqual(
+    Buffer.from(await openBytes(diary.key, body, videoAad(id))),
+    Buffer.from(input)
+  );
+  await assert.rejects(openBytes(diary.key, body, audioAad(id)));
+  await assert.rejects(openBytes(diary.key, body, photoAad(id)));
+  const record = await store.livePhoto(id);
+  assert.equal(record?.k, 'v');
+  assert.equal(record?.t, 'video/mp4');
+  assert.equal(record?.e, (await store.allEntries())[0].id);
+  assert.equal(await store.pendingPhoto(id), null);
+});
+
+test('a link that is not a video is refused, and nothing stays pending', async () => {
+  serveByUrl({
+    'https://files.example/voice.m4a': m4a(),
+    'https://files.example/a.jpg': await jpeg(),
+  });
+  for (const url of ['https://files.example/voice.m4a', 'https://files.example/a.jpg']) {
+    const r = await tool('add_entry', { text: 'look', video: [{ url }] });
+    assert.equal(r.isError, true, url);
+    assert.equal(
+      r.content[0].text,
+      `Video 1: the link is ${NOT_VIDEO}. Nothing was saved.`
+    );
+  }
+  assert.deepEqual(fileState(), NOTHING_STORED);
+  assert.equal(r2.objects.size, 0);
+  assert.deepEqual(await store.allEntries(), []);
+});
+
+test('a video stored from a link is discarded when the entry is refused', async () => {
+  serveByUrl({
+    'https://files.example/walk.webm': webm({ video: true }),
+    'https://files.example/voice.ogg': oggOpus(),
+  });
+  fake.strings.set('diary:bytes', String(store.DIARY_BYTES_MAX));
+  const full = await tool('add_entry', {
+    audio: [{ url: 'https://files.example/voice.ogg' }],
+    video: [{ url: 'https://files.example/walk.webm' }],
+  });
+  assert.equal(full.isError, true);
+  assert.equal(full.content[0].text, 'The diary is full; nothing was saved.');
+  assert.deepEqual(fileState(), NOTHING_STORED);
+  assert.equal(r2.objects.size, 0);
+});
+
+test('a video link to a private address is refused before connecting, and nothing stays pending', async () => {
+  mock.method(photoTransport, 'resolve', async () => [
+    { address: '10.0.0.7', family: 4 },
+  ]);
+  const get = mock.method(photoTransport, 'get', async () => {
+    throw new Error('must not connect');
+  });
+  const r = await tool('add_entry', {
+    text: 'look',
+    video: [{ url: 'https://inside.example/a.mp4' }],
+  });
+  assert.equal(r.isError, true);
+  assert.equal(
+    r.content[0].text,
+    'Video 1: the link does not point to a public address. Nothing was saved.'
+  );
+  assert.equal(get.mock.callCount(), 0);
+  assert.deepEqual(fileState(), NOTHING_STORED);
+  assert.equal(r2.puts.length, 0);
+  assert.deepEqual(await store.allEntries(), []);
+});
+
+test('a video over 25 MB is refused, declared or streamed, and nothing stays pending', async () => {
+  const chunk = new Uint8Array(1024 * 1024);
+  const chunks = Math.ceil(DIARY_VIDEO_URL_MAX / chunk.length) + 1;
+  for (const declared of [DIARY_VIDEO_URL_MAX + 1, null]) {
+    let cancelled = 0;
+    mock.method(photoTransport, 'resolve', async () => [
+      { address: '93.184.215.14', family: 4 },
+    ]);
+    mock.method(photoTransport, 'get', async () => ({
+      status: 200,
+      location: null,
+      length: declared,
+      body: (async function* () {
+        for (let i = 0; i < chunks; i++) yield chunk;
+      })(),
+      cancel: () => void cancelled++,
+    }));
+    const r = await tool('add_entry', {
+      video: [{ url: 'https://files.example/long.mp4' }],
+    });
+    assert.equal(r.isError, true, String(declared));
+    assert.equal(
+      r.content[0].text,
+      'Video 1: the video is larger than 25 MB. Nothing was saved.'
+    );
+    assert.equal(cancelled, 1, String(declared));
+    assert.deepEqual(fileState(), NOTHING_STORED);
+    assert.equal(r2.puts.length, 0);
+    assert.deepEqual(await store.allEntries(), []);
+  }
+});
+
+test('a pending part of the owner’s recording cannot be attached as an agent’s upload', async () => {
+  const part = newEntryId();
+  fake.hsetRaw(
+    'diary:photos',
+    part,
+    JSON.stringify({ v: 1, e: null, b: 100, t: 'video/mp4', w: 0, h: 0, at: NOW, k: 'v' })
+  );
+  fake.zsets.set('diary:photo-pending', new Map([[part, NOW]]));
+  assert.ok(await store.pendingPhoto(part), 'the stand-in record is pending');
+  for (const args of [{ audio: [{ upload: part }] }, { photos: [{ upload: part }] }]) {
+    const r = await tool('add_entry', args);
+    assert.equal(r.isError, true, JSON.stringify(args));
+    assert.ok(
+      r.content[0].text.includes(`no upload ${part} is waiting`),
+      r.content[0].text
+    );
+  }
+  assert.deepEqual(await store.allEntries(), []);
+  assert.ok(await store.pendingPhoto(part));
+});
+
+test('a video upload id, or two videos, fail the schema before any work', async () => {
+  const get = mock.method(photoTransport, 'get', async () => {
+    throw new Error('must not connect');
+  });
+  for (const args of [
+    { video: [{ upload: newEntryId() }] },
+    {
+      video: [
+        { url: 'https://files.example/a.mp4' },
+        { url: 'https://files.example/b.mp4' },
+      ],
+    },
+    { video: [] },
+  ]) {
+    const r = await tool('add_entry', args);
+    assert.equal(r.isError, true, JSON.stringify(args));
+    assert.match(r.content[0].text, /^Invalid arguments/);
+  }
+  assert.equal(get.mock.callCount(), 0);
+  assert.equal(r2.puts.length, 0);
+});
+
+test('reads count a video, never carry it', async () => {
+  serveByUrl({
+    'https://files.example/walk.webm': webm({ video: true }),
+    'https://files.example/voice.ogg': oggOpus(),
+  });
+  const added = await tool('add_entry', {
+    text: 'by the river',
+    audio: [{ url: 'https://files.example/voice.ogg' }],
+    video: [{ url: 'https://files.example/walk.webm' }],
+  });
+  assert.equal(added.isError, undefined, added.content[0].text);
+  assert.match(added.content[0].text, / with 1 audio file and 1 video \(id /);
+  mock.timers.setTime(NOW + 60_000);
+  const alone = await tool('add_entry', {
+    video: [{ url: 'https://files.example/walk.webm' }],
+  });
+  assert.equal(alone.isError, undefined, alone.content[0].text);
+
+  const ids = [...(fake.hashes.get('diary:photos')?.keys() ?? [])];
+  assert.equal(ids.length, 3);
+  for (const read of [
+    await tool('read_entries'),
+    await tool('search_entries', { query: 'river' }),
+  ]) {
+    assert.match(
+      read.content[0].text,
+      /via instinct \(1 audio file, 1 video\)\n {2}by the river/
+    );
+    assert.equal(entriesOf(read)[0].video, 1);
+    const all = JSON.stringify(read);
+    for (const id of ids) assert.ok(!all.includes(id), 'a read names no file');
+    assert.ok(all.length < 2_000, 'a read carries no bytes');
+  }
+  assert.match(
+    (await tool('read_entries')).content[0].text,
+    /via instinct \(1 video\)$/m
+  );
+});
+
+test('delete_entry moves the entry’s video to the trash', async () => {
+  serveByUrl({ 'https://files.example/walk.mp4': m4a({ video: true }) });
+  const { id } = (
+    await tool('add_entry', { video: [{ url: 'https://files.example/walk.mp4' }] })
+  ).structuredContent as Entry;
+  const [part] = (await onlyEntryPlain()).video[0].parts;
+  const stored = Number(fake.strings.get('diary:photo-bytes'));
+  assert.ok(stored > 0);
+  assert.equal((await tool('delete_entry', { id })).isError, undefined);
+  assert.equal(await store.livePhoto(part), null);
+  assert.equal(fake.zsets.get('diary:photo-trash')?.get(part), NOW);
+  assert.equal(Number(fake.strings.get('diary:photo-bytes')), 0);
+  assert.equal(Number(fake.strings.get('diary:photo-trash-bytes')), stored);
+  assert.ok(r2.objects.has(`${BUCKET}/diary/photos/${part}`));
+});
+
+test('without R2 an entry with video is refused before any download', async () => {
+  delete process.env.R2_BACKUP_BUCKET_NAME;
+  const get = mock.method(photoTransport, 'get', async () => {
+    throw new Error('must not connect');
+  });
+  const r = await tool('add_entry', {
+    video: [{ url: 'https://files.example/a.mp4' }],
+  });
+  assert.equal(r.isError, true);
+  assert.equal(
+    r.content[0].text,
+    'This diary cannot store video right now; nothing was saved.'
+  );
+  assert.equal(get.mock.callCount(), 0);
+});
+
+test('the instructions and add_entry explain video: a link to the file, only the owner watches', async () => {
+  const get = await send({ method: 'GET' });
+  assert.match(get.body, /\nVideo\n/);
+  assert.match(get.body, /MP4 with AAC sound or WebM with Opus sound/);
+  assert.match(get.body, /reads tell you an entry has a video, never the video/);
+  assert.match(
+    get.body,
+    /video passed in "audio" is still kept whole and played as sound/
+  );
+  const list = await rpc('tools/list');
+  const add = list.json.result.tools.find(
+    (t: { name: string }) => t.name === 'add_entry'
+  );
+  assert.match(add.description, /"video"/);
+  const { text, video } = add.inputSchema.properties;
+  assert.match(text.description, /photos, audio or video/);
+  assert.equal(
+    video.description,
+    'One video, the original file: {"url": "https://…"}, a public https link, up to 25 MB; MP4 with AAC sound or WebM with Opus sound. Never a description instead.'
+  );
+  assert.equal(video.maxItems, 1);
 });

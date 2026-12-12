@@ -42,6 +42,7 @@ import {
   seal,
   sealBytes,
   unwrapForPasskey,
+  videoAad,
   wrapForPasskey,
   wrapForRecovery,
 } from '@/lib/diary/crypto.mjs';
@@ -67,6 +68,9 @@ const entriesRoute = await import('@/app/api/diary/entries/route');
 const entryRoute = await import('@/app/api/diary/entries/[id]/route');
 const photoRoute = await import('@/app/api/diary/photos/[id]/route');
 const audioRoute = await import('@/app/api/diary/audio/[id]/route');
+const videoRoute = await import('@/app/api/diary/video/[id]/route');
+const filesRoute = await import('@/app/api/diary/files/[id]/route');
+const roomRoute = await import('@/app/api/diary/room/route');
 const agentsRoute = await import('@/app/api/diary/agents/route');
 const agentRoute = await import('@/app/api/diary/agents/[id]/route');
 const lockRoute = await import('@/app/api/diary/lock/route');
@@ -129,6 +133,8 @@ type Call = {
   body?: unknown;
   /** Raw body text; overrides `body`. */
   raw?: string;
+  /** Raw body bytes, sent as application/octet-stream; overrides `raw` and `body`. */
+  bytes?: Uint8Array<ArrayBuffer>;
   cookies?: Record<string, string>;
   host?: string;
   /** null sends no Origin header. */
@@ -154,13 +160,19 @@ function call(path: string, c: Call = {}) {
   const proof = c.proof === undefined ? diaryProof : c.proof;
   if (proof) headers.set('x-diary-proof', proof);
   const method =
-    c.method ?? (c.body !== undefined || c.raw !== undefined ? 'POST' : 'GET');
+    c.method ??
+    (c.body !== undefined || c.raw !== undefined || c.bytes !== undefined
+      ? 'POST'
+      : 'GET');
   const text = c.raw ?? (c.body !== undefined ? JSON.stringify(c.body) : undefined);
-  if (text !== undefined) {
-    if (c.contentType !== null)
-      headers.set('content-type', c.contentType ?? 'application/json');
+  const payload = c.bytes ?? text;
+  if (payload !== undefined) {
+    if (c.contentType !== null) {
+      const fallback = c.bytes ? 'application/octet-stream' : 'application/json';
+      headers.set('content-type', c.contentType ?? fallback);
+    }
     if (c.length !== false)
-      headers.set('content-length', String(Buffer.byteLength(text)));
+      headers.set('content-length', String(Buffer.byteLength(payload)));
   }
   if (c.cookies) {
     headers.set(
@@ -171,7 +183,11 @@ function call(path: string, c: Call = {}) {
     );
   }
   const scheme = host === DIARY_HOST || host === SITE_HOST ? 'https' : 'http';
-  return new NextRequest(`${scheme}://${host}${path}`, { method, headers, body: text });
+  return new NextRequest(`${scheme}://${host}${path}`, {
+    method,
+    headers,
+    body: payload,
+  });
 }
 
 const idParams = (id: string) => ({ params: Promise.resolve({ id }) });
@@ -497,6 +513,27 @@ function everyDataRoute(c: Call) {
     [
       'GET audio',
       () => audioRoute.GET(call(`/api/diary/audio/${SOME_ID}`, c), idParams(SOME_ID)),
+    ],
+    [
+      'GET video',
+      () => videoRoute.GET(call(`/api/diary/video/${SOME_ID}`, c), idParams(SOME_ID)),
+    ],
+    ['GET room', () => roomRoute.GET(call('/api/diary/room', c))],
+    [
+      'PUT file',
+      () =>
+        filesRoute.PUT(
+          call(`/api/diary/files/${SOME_ID}?t=video/mp4`, {
+            method: 'PUT',
+            bytes: new Uint8Array(64),
+            ...c,
+          }),
+          idParams(SOME_ID)
+        ),
+    ],
+    [
+      'POST entry',
+      () => entriesRoute.POST(call('/api/diary/entries', { body: {}, ...c })),
     ],
     [
       'DELETE entry',
@@ -1596,21 +1633,414 @@ test('a photo id on the audio route and an audio id on the photo route are 404',
   assert.deepEqual(await audioAsPhoto.json(), { error: 'no photo' });
 });
 
-test('an agent link’s token opens neither a photo nor an audio file', async () => {
+test('an agent link’s token opens no photo, audio file or video, nor the room', async () => {
   const device = dev.newAuthenticator(0);
   const { session, key, raw } = await setUp(device);
   const agent = await agentBody(raw);
   assert.equal((await connect(agent.body, session)).status, 201);
   const { photo } = await storePhotoEntry(key, 1_000, 'a photo');
   const { audio } = await storeAudioEntry(key, 2_000);
+  const { parts } = await recordVideo(session, key, 1);
   const bearer = { headers: { authorization: `Bearer ${agent.token}` }, origin: null };
   for (const res of [
     await photoRoute.GET(call(`/api/diary/photos/${photo}`, bearer), idParams(photo)),
     await audioRoute.GET(call(`/api/diary/audio/${audio}`, bearer), idParams(audio)),
+    await videoRoute.GET(
+      call(`/api/diary/video/${parts[0]}`, bearer),
+      idParams(parts[0])
+    ),
+    await roomRoute.GET(call('/api/diary/room', bearer)),
   ]) {
     assert.equal(res.status, 401);
     assert.equal(res.headers.get('cache-control'), 'no-store');
   }
+});
+
+// --- video: the owner's own sealed uploads ---------------------------------------------
+
+const MiB = 1024 * 1024;
+const PART_BYTES = Uint8Array.from({ length: 5000 }, (_, i) => (i * 17 + 3) & 0xff);
+
+function putFile(
+  id: string,
+  bytes: Uint8Array<ArrayBuffer>,
+  session: string,
+  { query = 't=video/mp4', ...c }: Call & { query?: string } = {}
+) {
+  return filesRoute.PUT(
+    call(`/api/diary/files/${id}?${query}`, {
+      method: 'PUT',
+      bytes,
+      cookies: { diary_session: session },
+      ...c,
+    }),
+    idParams(id)
+  );
+}
+
+/** A part sealed the way /record seals one: under the video label, bound to a fresh id. */
+async function sealedPart(key: CryptoKey, plain = PART_BYTES) {
+  const id = newEntryId();
+  return { id, body: await sealBytes(key, plain, videoAad(id)) };
+}
+
+function postEntry(body: unknown, session: string, c: Call = {}) {
+  return entriesRoute.POST(
+    call('/api/diary/entries', { body, cookies: { diary_session: session }, ...c })
+  );
+}
+
+/** The body /record posts: its sealed entry, naming the parts in order. */
+async function entryBody(key: CryptoKey, files: string[], a = Date.now()) {
+  const id = newEntryId();
+  const plain = JSON.stringify({
+    v: 1,
+    text: '',
+    at: new Date(a).toISOString(),
+    via: 'record',
+    video: [{ t: 'video/mp4', parts: files, ms: 3000, w: 1280, h: 720 }],
+  });
+  return { id, ...(await seal(key, plain, entryAad(id))), a, files };
+}
+
+/** Uploads `n` sealed parts and posts their entry, as /record does on stop. */
+async function recordVideo(session: string, key: CryptoKey, n = 2) {
+  process.env.R2_BACKUP_BUCKET_NAME = PHOTO_BUCKET;
+  const parts: string[] = [];
+  for (let i = 0; i < n; i++) {
+    const { id, body } = await sealedPart(key);
+    assert.equal((await putFile(id, body, session)).status, 201);
+    parts.push(id);
+  }
+  const body = await entryBody(key, parts);
+  assert.equal((await postEntry(body, session)).status, 201);
+  return { id: body.id, parts };
+}
+
+function getVideo(id: string, session: string, c: Call = {}) {
+  return videoRoute.GET(
+    call(`/api/diary/video/${id}`, { cookies: { diary_session: session }, ...c }),
+    idParams(id)
+  );
+}
+
+/** Everything an upload counts against, for "nothing changed" checks. */
+function photoState() {
+  return {
+    records: Object.fromEntries(fake.hashes.get('diary:photos') ?? []),
+    pending: Object.fromEntries(fake.zsets.get('diary:photo-pending') ?? []),
+    bytes: Number(fake.strings.get('diary:photo-bytes') ?? 0),
+    budget: Object.fromEntries(fake.zsets.get('diary:photo-budget:owner') ?? []),
+    objects: [...r2.objects.keys()],
+  };
+}
+
+test('only the open diary page can upload a file: session, origin, type, length, proof', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key } = await setUp(device);
+  process.env.R2_BACKUP_BUCKET_NAME = PHOTO_BUCKET;
+  const { id, body } = await sealedPart(key);
+  const before = photoState();
+  const cms = await signSession({ m: 'passkey', cid: 'x', ep: 0 }, SECRET);
+  const refused: [string, Call, number, string][] = [
+    ['no session', { cookies: {} }, 401, 'locked'],
+    ['a CMS session', { cookies: { ks_session: cms } }, 401, 'locked'],
+    ['the site host', { host: SITE_HOST, origin: SITE_URL }, 404, 'not found'],
+    ['another origin', { origin: 'https://evil.example' }, 403, 'bad origin'],
+    ['no origin', { origin: null }, 403, 'bad origin'],
+    [
+      'JSON',
+      { contentType: 'application/json' },
+      415,
+      'expected application/octet-stream',
+    ],
+    ['a form', { contentType: 'text/plain' }, 415, 'expected application/octet-stream'],
+    ['no length', { length: false }, 411, 'length required'],
+    ['no proof', { proof: null }, 401, 'proof required'],
+    ['a wrong proof', { proof: await manageProof(newDataKeyBytes()) }, 403, 'bad proof'],
+  ];
+  for (const [name, c, status, error] of refused) {
+    const res = await putFile(id, body, session, c);
+    assert.equal(res.status, status, name);
+    assert.deepEqual(await res.json(), { error }, name);
+    assert.equal(res.headers.get('cache-control'), 'no-store', name);
+  }
+  const huge = await putFile(id, new Uint8Array(4 * MiB + 1), session);
+  assert.equal(huge.status, 413);
+  assert.deepEqual(await huge.json(), { error: 'too large' });
+  assert.deepEqual(photoState(), before);
+  assert.equal(r2.puts.length, 0);
+});
+
+test('a file id, type and size are checked before anything is stored', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key } = await setUp(device);
+  process.env.R2_BACKUP_BUCKET_NAME = PHOTO_BUCKET;
+  const { id, body } = await sealedPart(key);
+  for (const bad of ['not-an-id', 'A'.repeat(17), 'AAAAAAAA/AAAAAAA']) {
+    assert.equal((await putFile(bad, body, session)).status, 400, bad);
+  }
+  for (const query of ['t=audio/ogg', 't=image/png', '', 't=video/mp4&w=-1', 't=x']) {
+    assert.equal((await putFile(id, body, session, { query })).status, 400, query);
+  }
+  const small = await putFile(id, new Uint8Array(28), session);
+  assert.equal(small.status, 400);
+  assert.deepEqual(await small.json(), { error: 'too small' });
+  assert.equal(r2.puts.length, 0);
+  assert.equal(fake.hashes.has('diary:photos'), false);
+});
+
+test('an uploaded part is stored as sent, pending for the owner and marked as video', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key } = await setUp(device);
+  process.env.R2_BACKUP_BUCKET_NAME = PHOTO_BUCKET;
+  const part = await sealedPart(key);
+  const res = await putFile(part.id, part.body, session, {
+    query: 't=video/mp4&w=9&h=9',
+  });
+  assert.equal(res.status, 201);
+  assert.deepEqual(await res.json(), { ok: true });
+  assert.deepEqual(r2.objects.get(`${PHOTO_BUCKET}/diary/photos/${part.id}`), part.body);
+  const record = JSON.parse(fake.hashes.get('diary:photos')?.get(part.id) ?? 'null');
+  assert.deepEqual(record, {
+    v: 1,
+    e: null,
+    b: part.body.length,
+    t: 'video/mp4',
+    w: 0,
+    h: 0,
+    at: record.at,
+    k: 'v',
+  });
+  assert.ok(await diaryStore.pendingPhoto(part.id));
+
+  // The first frame is an ordinary photo: no kind marker, its size kept.
+  const posterId = newEntryId();
+  const poster = await sealBytes(key, new Uint8Array(300).fill(4), photoAad(posterId));
+  const posted = await putFile(posterId, poster, session, {
+    query: 't=image/jpeg&w=640&h=360',
+  });
+  assert.equal(posted.status, 201);
+  const posterRecord = JSON.parse(fake.hashes.get('diary:photos')?.get(posterId) ?? '');
+  assert.equal(posterRecord.t, 'image/jpeg');
+  assert.equal(posterRecord.k, undefined);
+  assert.deepEqual([posterRecord.w, posterRecord.h], [640, 360]);
+
+  const state = photoState();
+  assert.equal(state.bytes, part.body.length + poster.length);
+  assert.deepEqual(
+    Object.keys(state.budget).sort(),
+    [`${part.id}:${part.body.length}`, `${posterId}:${poster.length}`].sort()
+  );
+
+  // The same id again never overwrites what is stored.
+  const again = await putFile(part.id, new Uint8Array(500).fill(1), session);
+  assert.equal(again.status, 409);
+  assert.deepEqual(await again.json(), { error: 'exists' });
+  assert.deepEqual(r2.objects.get(`${PHOTO_BUCKET}/diary/photos/${part.id}`), part.body);
+  assert.deepEqual(photoState(), state);
+});
+
+test('a full diary, a spent daily budget or R2 down refuses an upload and counts nothing', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key } = await setUp(device);
+  process.env.R2_BACKUP_BUCKET_NAME = PHOTO_BUCKET;
+  const { id, body } = await sealedPart(key);
+
+  fake.strings.set('diary:photo-bytes', String(diaryStore.DIARY_PHOTO_BYTES_MAX));
+  const full = await putFile(id, body, session);
+  assert.equal(full.status, 409);
+  assert.deepEqual(await full.json(), { error: 'no room' });
+  fake.strings.set('diary:photo-bytes', '0');
+
+  fake.zsets.set(
+    'diary:photo-budget:owner',
+    new Map([[`${SOME_ID}:${1024 ** 3}`, Date.now() - 1_000]])
+  );
+  const spent = await putFile(id, body, session);
+  assert.equal(spent.status, 429);
+  assert.deepEqual(await spent.json(), { error: 'daily storage budget used up' });
+  fake.zsets.delete('diary:photo-budget:owner');
+
+  const before = photoState();
+  mock.method(console, 'error', () => {});
+  r2.putsFail = true;
+  const down = await putFile(id, body, session);
+  assert.equal(down.status, 503);
+  assert.deepEqual(await down.json(), { error: 'could not store the file' });
+  assert.deepEqual(photoState(), before);
+  assert.equal(fake.hashes.get('diary:photos')?.has(id) ?? false, false);
+  r2.putsFail = false;
+
+  delete process.env.R2_BACKUP_BUCKET_NAME;
+  const unset = await putFile(id, body, session);
+  assert.equal(unset.status, 503);
+  assert.deepEqual(await unset.json(), { error: 'video unavailable' });
+  assert.deepEqual(photoState(), before);
+});
+
+test('the page posts a sealed entry that claims its parts in order', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key } = await setUp(device);
+  const { id, parts } = await recordVideo(session, key, 3);
+  const listed = (await (await listEntries(session)).json()) as {
+    entries: { id: string; iv: string; ct: string }[];
+  };
+  assert.deepEqual(
+    listed.entries.map((e) => e.id),
+    [id]
+  );
+  const plain = JSON.parse(await open(key, listed.entries[0], entryAad(id)));
+  assert.deepEqual(plain.video[0].parts, parts);
+  for (const part of parts) {
+    const record = await diaryStore.livePhoto(part);
+    assert.equal(record?.e, id, part);
+    assert.equal(record?.k, 'v', part);
+  }
+  assert.equal(fake.hashes.get('diary:entry-photos')?.get(id), parts.join(' '));
+  assert.deepEqual(photoState().pending, {});
+
+  // The same entry again is refused, and changes nothing.
+  const again = await postEntry({ ...(await entryBody(key, parts)), id }, session);
+  assert.equal(again.status, 409);
+  assert.deepEqual(await again.json(), { error: 'exists' });
+
+  // Deleting it sends every part to the trash; none is served any more.
+  assert.equal((await getVideo(parts[1], session)).status, 200);
+  assert.equal((await deleteEntry(id, session)).status, 200);
+  for (const part of parts) {
+    assert.ok(fake.zsets.get('diary:photo-trash')?.has(part), part);
+    assert.equal((await getVideo(part, session)).status, 404, part);
+  }
+});
+
+test('an entry post is checked like every write: origin, proof, size and shape', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key } = await setUp(device);
+  process.env.R2_BACKUP_BUCKET_NAME = PHOTO_BUCKET;
+  const part = await sealedPart(key);
+  assert.equal((await putFile(part.id, part.body, session)).status, 201);
+  const body = await entryBody(key, [part.id]);
+  const refused: [string, Call, number][] = [
+    ['another origin', { origin: 'https://evil.example' }, 403],
+    ['no origin', { origin: null }, 403],
+    ['a form', { contentType: 'text/plain' }, 415],
+    ['no length', { length: false }, 411],
+    ['no proof', { proof: null }, 401],
+    ['a wrong proof', { proof: await manageProof(newDataKeyBytes()) }, 403],
+    ['8 001 bytes', { raw: `"${'x'.repeat(7_999)}"` }, 413],
+    ['not JSON', { raw: '{"id":' }, 400],
+  ];
+  for (const [name, c, status] of refused) {
+    assert.equal((await postEntry(body, session, c)).status, status, name);
+  }
+  for (const [name, bad] of [
+    ['a part twice', { ...body, files: [part.id, part.id] }],
+    ['no files', { ...body, files: [] }],
+    ['42 files', { ...body, files: Array.from({ length: 42 }, () => newEntryId()) }],
+    ['an extra field', { ...body, via: 'record' }],
+    ['a bad id', { ...body, id: 'short' }],
+    ['no time', { ...body, a: undefined }],
+  ] as const) {
+    assert.equal((await postEntry(bad, session)).status, 400, name);
+  }
+  // A file that is not waiting for an entry: refused, nothing stored.
+  const gone = await postEntry({ ...body, files: [part.id, SOME_ID] }, session);
+  assert.equal(gone.status, 409);
+  assert.deepEqual(await gone.json(), { error: 'files expired' });
+  assert.deepEqual((await diaryStore.listTimeline({ limit: 10 })).entries, []);
+  assert.ok(await diaryStore.pendingPhoto(part.id));
+
+  // A full diary refuses it and leaves the part waiting.
+  fake.strings.set('diary:bytes', String(diaryStore.DIARY_BYTES_MAX));
+  const full = await postEntry(body, session);
+  assert.equal(full.status, 409);
+  assert.deepEqual(await full.json(), { error: 'diary full' });
+  assert.ok(await diaryStore.pendingPhoto(part.id));
+});
+
+test('an entry never sits later than the server’s clock; an old one keeps its time', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key } = await setUp(device);
+  process.env.R2_BACKUP_BUCKET_NAME = PHOTO_BUCKET;
+  const score = (id: string) => fake.zsets.get('diary:timeline')?.get(id);
+
+  const ahead = await sealedPart(key);
+  assert.equal((await putFile(ahead.id, ahead.body, session)).status, 201);
+  const future = await entryBody(key, [ahead.id], Date.now() + 3_600_000);
+  assert.equal((await postEntry(future, session)).status, 201);
+  const stored = score(future.id);
+  assert.ok(stored !== undefined && stored <= Date.now(), String(stored));
+
+  const late = await sealedPart(key);
+  assert.equal((await putFile(late.id, late.body, session)).status, 201);
+  const old = await entryBody(key, [late.id], Date.now() - 30 * DAY_MS);
+  assert.equal((await postEntry(old, session)).status, 201);
+  assert.equal(score(old.id), old.a);
+});
+
+test('a video part is served to the session as ciphertext that opens under the video label', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key } = await setUp(device);
+  const { parts } = await recordVideo(session, key, 1);
+  const [part] = parts;
+  const res = await getVideo(part, session, { origin: null });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-type'), 'application/octet-stream');
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+  const body = new Uint8Array(await res.arrayBuffer());
+  assert.deepEqual(body, r2.objects.get(`${PHOTO_BUCKET}/diary/photos/${part}`));
+  assert.deepEqual(await openBytes(key, body, videoAad(part)), PART_BYTES);
+  await assert.rejects(openBytes(key, body, audioAad(part)));
+  await assert.rejects(openBytes(key, body, photoAad(part)));
+
+  assert.equal((await getVideo(part, session, { cookies: {} })).status, 401);
+  assert.equal(
+    (await getVideo(part, session, { origin: 'https://evil.example' })).status,
+    403
+  );
+  assert.equal((await getVideo('not-an-id', session)).status, 400);
+});
+
+test('each kind has its own route: photo, audio and video ids never cross; pending is 404', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key } = await setUp(device);
+  const { photo } = await storePhotoEntry(key, 1_000, 'a photo');
+  const { audio } = await storeAudioEntry(key, 2_000);
+  const { parts } = await recordVideo(session, key, 1);
+  const pending = await sealedPart(key);
+  assert.equal((await putFile(pending.id, pending.body, session)).status, 201);
+
+  for (const id of [photo, audio, pending.id, SOME_ID]) {
+    const res = await getVideo(id, session);
+    assert.equal(res.status, 404, id);
+    assert.deepEqual(await res.json(), { error: 'no video' });
+  }
+  const asPhoto = await getPhoto(parts[0], session);
+  assert.equal(asPhoto.status, 404);
+  assert.deepEqual(await asPhoto.json(), { error: 'no photo' });
+  const asAudio = await getAudio(parts[0], session);
+  assert.equal(asAudio.status, 404);
+  assert.deepEqual(await asAudio.json(), { error: 'no audio' });
+});
+
+test('the room says how much of the 8 GiB the files use', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key } = await setUp(device);
+  const room = (c: Call = {}) =>
+    roomRoute.GET(call('/api/diary/room', { cookies: { diary_session: session }, ...c }));
+  const empty = await room({ origin: null });
+  assert.equal(empty.status, 200);
+  assert.equal(empty.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await empty.json(), { used: 0, max: 8 * 1024 ** 3 });
+  await recordVideo(session, key, 2);
+  assert.deepEqual(await (await room()).json(), {
+    used: photoState().bytes,
+    max: 8 * 1024 ** 3,
+  });
+  assert.equal((await room({ cookies: {} })).status, 401);
+  assert.equal((await room({ origin: 'https://evil.example' })).status, 403);
 });
 
 test('the backup lists audio records and purges audio trashed 31 days ago', async () => {

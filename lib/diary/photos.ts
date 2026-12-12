@@ -46,10 +46,17 @@ import {
   type S3Client,
 } from '@aws-sdk/client-s3';
 import sharp from 'sharp';
-import { audioAad, newEntryId, photoAad, sealBytes } from '@/lib/diary/crypto.mjs';
+import {
+  audioAad,
+  newEntryId,
+  photoAad,
+  sealBytes,
+  videoAad,
+} from '@/lib/diary/crypto.mjs';
 import {
   type DiaryAudioType,
   type DiaryPhotoType,
+  type DiaryVideoType,
   isAudioType,
 } from '@/lib/diary/schema';
 import {
@@ -57,6 +64,7 @@ import {
   dropPendingPhoto,
   purgePhotos,
   stalePhotos,
+  type PhotoRecord,
 } from '@/lib/diary/store';
 import { r2Env } from '@/lib/env';
 import { r2 } from '@/lib/r2';
@@ -293,15 +301,46 @@ export const photoObjectKey = (id: string) => `diary/photos/${id}`;
 const PURGE_ON_SAVE = 20;
 
 /**
- * Encrypts a photo or audio file under the data key, bound to its id, and
- * stores it as pending for connection `agent`: first a bounded batch of
- * expired uploads is purged (so they stop
- * counting toward the cap; a cleanup that fails is logged and left for the
- * next save or the nightly backup, never in the way of this one), then its
- * record (which enforces the diary's cap and the connection's daily budget),
- * then its bytes. A file no entry claims within the hour is purged later,
- * bytes and all. `w` and `h` are 0 for audio. The type picks the sealing
- * label (audioAad or photoAad), so the two can never disagree.
+ * Encrypts a photo, audio file or video part under the data key, bound to
+ * its id, and stores it as pending for connection `agent` (storeSealed).
+ * `w` and `h` are 0 for audio and video. The kind picks the sealing label
+ * (videoAad when `k` marks a video part, else audioAad or photoAad by type),
+ * so the label and the record can never disagree. Throws when Redis fails
+ * before the write.
+ */
+export async function savePhoto<
+  T extends DiaryPhotoType | DiaryAudioType | DiaryVideoType,
+>(
+  storage: PhotoStorage,
+  key: CryptoKey,
+  file: { bytes: Uint8Array<ArrayBuffer>; t: T; w: number; h: number; k?: 'v' },
+  agent: string
+): Promise<
+  | { ok: true; ref: { id: string; t: T; w: number; h: number } }
+  | { ok: false; why: 'full' | 'budget' | 'uninitialized' | 'storage' }
+> {
+  const id = newEntryId();
+  const aad =
+    file.k === 'v' ? videoAad(id) : isAudioType(file.t) ? audioAad(id) : photoAad(id);
+  const body = await sealBytes(key, file.bytes, aad);
+  const { t, w, h, k } = file;
+  const stored = await storeSealed(storage, { id, body, t, w, h, k }, agent);
+  if (!stored.ok) {
+    if (stored.why === 'exists') throw new Error('photo id taken');
+    return { ok: false, why: stored.why };
+  }
+  return { ok: true, ref: { id, t, w, h } };
+}
+
+/**
+ * Stores a file already sealed (by savePhoto, or by the owner's page) as
+ * pending for uploader `agent`: first a bounded batch of expired uploads is
+ * purged (so they stop counting toward the cap; a cleanup that fails is
+ * logged and left for the next save or the nightly backup, never in the way
+ * of this one), then its record (which enforces the diary's cap and the
+ * uploader's daily budget, and refuses a taken id before anything is
+ * written, so a stored object is never overwritten), then its bytes. A file
+ * no entry claims within the hour is purged later, bytes and all.
  *
  * When the R2 write fails the answer is `storage`: the record is dropped
  * (dropPendingPhoto: pending entry, byte count and budget go with it), then
@@ -310,26 +349,28 @@ const PURGE_ON_SAVE = 20;
  * PHOTO_PENDING_MS plus 5 minutes, deletes the object before it forgets the
  * record. Throws when Redis fails before the write.
  */
-export async function savePhoto<T extends DiaryPhotoType | DiaryAudioType>(
+export async function storeSealed(
   storage: PhotoStorage,
-  key: CryptoKey,
-  file: { bytes: Uint8Array<ArrayBuffer>; t: T; w: number; h: number },
+  file: {
+    id: string;
+    body: Uint8Array<ArrayBuffer>;
+    t: PhotoRecord['t'];
+    w: number;
+    h: number;
+    k?: 'v';
+  },
   agent: string
 ): Promise<
-  | { ok: true; ref: { id: string; t: T; w: number; h: number } }
-  | { ok: false; why: 'full' | 'budget' | 'uninitialized' | 'storage' }
+  | { ok: true }
+  | { ok: false; why: 'exists' | 'full' | 'budget' | 'uninitialized' | 'storage' }
 > {
   const now = Date.now();
   const cleanup = await purgeStalePhotos(storage, now, PURGE_ON_SAVE, {
     trash: false,
   }).catch(() => null);
   if (!cleanup || cleanup.failed > 0) console.error('[diary] photo cleanup failed');
-  const id = newEntryId();
-  const aad = isAudioType(file.t) ? audioAad(id) : photoAad(id);
-  const body = await sealBytes(key, file.bytes, aad);
-  const { t, w, h } = file;
-  const added = await addPendingPhoto(id, { b: body.length, t, w, h, at: now }, agent);
-  if (added === 'exists') throw new Error('photo id taken');
+  const { id, body, t, w, h, k } = file;
+  const added = await addPendingPhoto(id, { b: body.length, t, w, h, at: now, k }, agent);
   if (added !== 'added') return { ok: false, why: added };
   const object = { Bucket: storage.bucket, Key: photoObjectKey(id) };
   try {
@@ -354,7 +395,7 @@ export async function savePhoto<T extends DiaryPhotoType | DiaryAudioType>(
     );
     return { ok: false, why: 'storage' };
   }
-  return { ok: true, ref: { id, t, w, h } };
+  return { ok: true };
 }
 
 /**

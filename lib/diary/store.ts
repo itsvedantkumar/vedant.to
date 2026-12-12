@@ -15,11 +15,13 @@
  *                             restarts its idle expiry (lib/diary/agent.ts)
  *   diary:manage      string  SHA-256 of the manage proof (lib/diary/crypto.mjs),
  *                             which the page sends to change or delete anything
- *   diary:photos       hash  id of a photo or audio file → { v: 1, e: entry id
- *                             | null, b: stored bytes, t: type, w, h (0 for
- *                             audio), at: upload ms }; the bytes are the R2
- *                             object diary/photos/<id> (lib/diary/photos.ts).
- *                             The photo-* keys below hold audio files too.
+ *   diary:photos       hash  id of a photo, audio file or video part → { v: 1,
+ *                             e: entry id | null, b: stored bytes, t: type,
+ *                             w, h (0 for audio and video parts), at: upload
+ *                             ms, k: "v" on a video part only }; the bytes are
+ *                             the R2 object diary/photos/<id>
+ *                             (lib/diary/photos.ts). The photo-* keys below
+ *                             hold audio files and video parts too.
  *   diary:photo-pending zset photo ids uploaded and not yet attached, by upload ms
  *   diary:photo-trash  zset  photo ids whose entry was deleted, by deletion ms
  *   diary:photo-bytes  string bytes of photos pending or attached, for the cap
@@ -77,13 +79,22 @@ export const DIARY_ENTRIES_MAX = 100_000;
  */
 export const DIARY_BYTES_MAX = 64 * 1024 * 1024;
 /**
- * Encrypted bytes of photos and audio files the diary may hold in R2
- * together, pending or attached: years of them, not an unbounded bill for a
- * leaked link. Trashed files do not count, so deleting junk frees room at once.
+ * Encrypted bytes of photos, audio files and video parts the diary may hold
+ * in R2 together, pending or attached: years of them, inside R2's free 10 GB,
+ * not an unbounded bill for a leaked link. Trashed files do not count, so
+ * deleting junk frees room at once.
  */
-export const DIARY_PHOTO_BYTES_MAX = 5 * 1024 ** 3;
-/** Encrypted bytes of photos and audio files one connection may store in any 24 hours. */
+export const DIARY_PHOTO_BYTES_MAX = 8 * 1024 ** 3;
+/**
+ * Encrypted bytes of photos, audio files and video parts one uploader (a
+ * connection, or the owner) may store in any 24 hours.
+ */
 export const PHOTO_AGENT_BYTES_PER_DAY = 1024 ** 3;
+/**
+ * The uploader the owner's own page stores files as (its budget is
+ * diary:photo-budget:owner). Agent ids are 16 characters, so none is this.
+ */
+export const OWNER_UPLOADER = 'owner';
 const DAY_MS = 86_400_000;
 /** Days without use or a keep after which a link stops working for good. */
 export const AGENT_IDLE_DAYS = 90;
@@ -523,13 +534,14 @@ export async function deleteEntry(id: string): Promise<boolean> {
 }
 
 /**
- * Records a photo or audio file connection `agent` uploaded as pending; its
- * bytes go to R2 right after. The record is serialised here, `v` and `e`
- * first, as ADD_ENTRY_LUA and DROP_PHOTO_LUA expect.
+ * Records a photo, audio file or video part uploader `agent` (a connection,
+ * or OWNER_UPLOADER) uploaded as pending; its bytes go to R2 right after.
+ * The record is serialised here, `v` and `e` first and `b` before `k`, as
+ * ADD_ENTRY_LUA and DROP_PHOTO_LUA expect; `k` is only written for a video part.
  */
 export async function addPendingPhoto(
   id: string,
-  { b, t, w, h, at }: Omit<PhotoRecord, 'v' | 'e'>,
+  { b, t, w, h, at, k }: Omit<PhotoRecord, 'v' | 'e'>,
   agent: string
 ): Promise<'added' | 'exists' | 'full' | 'budget' | 'uninitialized'> {
   const result = await db().eval(
@@ -537,7 +549,7 @@ export async function addPendingPhoto(
     [RECOVERY, PHOTOS, PHOTO_PENDING, PHOTO_BYTES, photoBudget(agent)],
     [
       id,
-      JSON.stringify({ v: 1, e: null, b, t, w, h, at }),
+      JSON.stringify({ v: 1, e: null, b, t, w, h, at, ...(k && { k }) }),
       String(at),
       String(b),
       String(DIARY_PHOTO_BYTES_MAX),
@@ -565,6 +577,14 @@ export async function dropPendingPhoto(id: string, agent: string): Promise<boole
     [id]
   );
   return result === 1;
+}
+
+/** The bytes counted toward DIARY_PHOTO_BYTES_MAX, and that cap: what the record page shows. */
+export async function photoRoom(): Promise<{ used: number; max: number }> {
+  return {
+    used: Number((await db().get(PHOTO_BYTES)) ?? 0),
+    max: DIARY_PHOTO_BYTES_MAX,
+  };
 }
 
 /** A photo or audio file's record, or null when there is none or it is malformed. */

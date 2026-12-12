@@ -1,6 +1,6 @@
 /**
- * Downloads a photo or audio file an agent names by link (add_entry
- * `photos: [{url}]`, `audio: [{url}]`), without letting the link reach
+ * Downloads a photo, audio file or video an agent names by link (add_entry
+ * `photos: [{url}]`, `audio: [{url}]`, `video: [{url}]`), without letting the link reach
  * anything but the public internet. Node runtime only.
  *
  * - https only, on the default or an explicit port; no cookies, no auth.
@@ -15,10 +15,10 @@
  *   certificate for the host.
  * - At most PHOTO_REDIRECTS_MAX redirects, each checked the same way.
  * - photoTransport.timeoutMs (15 s) for everything, DNS lookups included;
- *   DIARY_PHOTO_URL_MAX (DIARY_AUDIO_URL_MAX) bytes at most, by the declared
- *   length and while streaming.
- * - The body must sniff as an allowed image (lib/diary/photos.ts) or audio
- *   file (lib/diary/audio.ts).
+ *   DIARY_PHOTO_URL_MAX (DIARY_AUDIO_URL_MAX, DIARY_VIDEO_URL_MAX) bytes at
+ *   most, by the declared length and while streaming.
+ * - The body must sniff as an allowed image (lib/diary/photos.ts), audio
+ *   file or video (lib/diary/audio.ts).
  *
  * The transport (`photoTransport`) is an object so tests can stand in for
  * DNS and HTTP without the network, and shorten the time limit.
@@ -27,10 +27,14 @@
 import { Resolver } from 'node:dns/promises';
 import { request } from 'node:https';
 import { BlockList, isIP, type LookupFunction } from 'node:net';
-import { NOT_AUDIO, sniffAudio } from '@/lib/diary/audio';
+import { NOT_AUDIO, NOT_VIDEO, sniffAudio, sniffVideo } from '@/lib/diary/audio';
 import { readCapped, sniffPhoto } from '@/lib/diary/photos';
-import type { DiaryAudioType, DiaryPhotoType } from '@/lib/diary/schema';
-import { DIARY_AUDIO_URL_MAX, DIARY_PHOTO_URL_MAX } from '@/lib/validation';
+import type { DiaryAudioType, DiaryPhotoType, DiaryVideoType } from '@/lib/diary/schema';
+import {
+  DIARY_AUDIO_URL_MAX,
+  DIARY_PHOTO_URL_MAX,
+  DIARY_VIDEO_URL_MAX,
+} from '@/lib/validation';
 
 export const PHOTO_REDIRECTS_MAX = 3;
 /** Per DNS query: how long one try waits, and how many tries. */
@@ -254,6 +258,19 @@ export const fetchAudio = (link: string): Promise<LinkFetch<DiaryAudioType>> =>
     tooLarge: 'the audio file is larger than 25 MB',
     notWanted: `the link is ${NOT_AUDIO}`,
     sniff: sniffAudio,
+  });
+
+/**
+ * Downloads the video at `link`, byte for byte; a refusal says why, in words
+ * an agent can relay.
+ */
+export const fetchVideo = (link: string): Promise<LinkFetch<DiaryVideoType>> =>
+  fetchLink(link, {
+    accept: 'video/mp4, video/webm, application/octet-stream;q=0.9, */*;q=0.5',
+    max: DIARY_VIDEO_URL_MAX,
+    tooLarge: 'the video is larger than 25 MB',
+    notWanted: `the link is ${NOT_VIDEO}`,
+    sniff: sniffVideo,
   });
 
 /**

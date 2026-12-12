@@ -25,6 +25,9 @@ import {
   DIARY_PHOTO_TYPES,
   DIARY_PHOTOS_PER_ENTRY,
   DIARY_TEXT_MAX,
+  DIARY_VIDEO_PARTS_MAX,
+  DIARY_VIDEO_PER_ENTRY,
+  DIARY_VIDEO_TYPES,
 } from '@/lib/diary/schema';
 
 // --- result type -------------------------------------------------------------
@@ -298,6 +301,8 @@ export const DIARY_PHOTO_URL_MAX = 25 * 1024 * 1024;
 export const DIARY_AUDIO_UPLOAD_MAX = DIARY_PHOTO_UPLOAD_MAX;
 /** Bytes the server downloads for one audio link: the photo cap, on purpose. */
 export const DIARY_AUDIO_URL_MAX = DIARY_PHOTO_URL_MAX;
+/** Bytes the server downloads for one video link: the photo cap, on purpose. */
+export const DIARY_VIDEO_URL_MAX = DIARY_PHOTO_URL_MAX;
 
 export const diaryKeyWrapSchema = z.object({
   v: z.literal(1),
@@ -359,6 +364,36 @@ export const diaryAgentCreateBodySchema = z.object({
   tz: timeZone,
 });
 
+/**
+ * `PUT /api/diary/files/[id]?t=&w=&h=`: one file the open page sealed, a
+ * video part or a video's first frame.
+ */
+export const diaryOwnerFileQuerySchema = z.object({
+  t: z.enum([...DIARY_VIDEO_TYPES, 'image/jpeg']),
+  w: z.coerce.number().int().min(0).max(100_000).default(0),
+  h: z.coerce.number().int().min(0).max(100_000).default(0),
+});
+
+/**
+ * `POST /api/diary/entries`: an entry the open page sealed, with the files it
+ * claims (a video's parts and its first frame).
+ */
+export const diaryEntryCreateBodySchema = z
+  .strictObject({
+    id: diaryIdSchema,
+    iv: b64uExact(16),
+    ct: b64uUpTo(DIARY_ENTRY_CT_MAX),
+    a: epochMs,
+    files: z
+      .array(diaryIdSchema)
+      .min(1)
+      .max(DIARY_VIDEO_PARTS_MAX + 1),
+  })
+  .refine((b) => new Set(b.files).size === b.files.length, {
+    message: 'each file once',
+    path: ['files'],
+  });
+
 /** `POST /api/diary/agents/[id]`: keep a connection, restarting its 90 idle days. */
 export const diaryAgentActionBodySchema = z.strictObject({ action: z.literal('keep') });
 
@@ -398,10 +433,22 @@ export const diaryAddEntryArgsSchema = z
     at: wallOrOffset.optional(),
     photos: z.array(diaryPhotoArgSchema).min(1).max(DIARY_PHOTOS_PER_ENTRY).optional(),
     audio: z.array(diaryPhotoArgSchema).min(1).max(DIARY_AUDIO_PER_ENTRY).optional(),
+    video: z
+      .array(z.strictObject({ url: z.string().min(1).max(2048) }))
+      .min(1)
+      .max(DIARY_VIDEO_PER_ENTRY)
+      .optional(),
   })
   .refine(
-    (a) => (a.text ?? '').length > 0 || a.photos !== undefined || a.audio !== undefined,
-    { message: 'text is required unless photos or audio are given', path: ['text'] }
+    (a) =>
+      (a.text ?? '').length > 0 ||
+      a.photos !== undefined ||
+      a.audio !== undefined ||
+      a.video !== undefined,
+    {
+      message: 'text is required unless photos, audio or video are given',
+      path: ['text'],
+    }
   )
   .superRefine((a, ctx) => {
     // Named in the list it was repeated in; a repeat across both lists is
@@ -425,10 +472,11 @@ export const diaryAddEntryArgsSchema = z
   });
 
 /**
- * A stored photo or audio file's record in `diary:photos` (lib/diary/store.ts):
- * the entry it belongs to (null while pending), its stored (encrypted) size,
- * type (which tells the kind), pixel size (0 for audio) and upload time. The
- * bytes are in R2.
+ * A stored photo, audio file or video part's record in `diary:photos`
+ * (lib/diary/store.ts): the entry it belongs to (null while pending), its
+ * stored (encrypted) size, type, pixel size (0 for audio and video parts),
+ * upload time and, for a video part, `k: 'v'` (else the type tells photo
+ * from audio). The bytes are in R2.
  */
 export const diaryPhotoRecordSchema = z.object({
   v: z.literal(1),
@@ -442,6 +490,7 @@ export const diaryPhotoRecordSchema = z.object({
   w: z.number().int().min(0).max(100_000),
   h: z.number().int().min(0).max(100_000),
   at: epochMs,
+  k: z.literal('v').optional(),
 });
 
 export const diaryReadEntriesArgsSchema = z.object({

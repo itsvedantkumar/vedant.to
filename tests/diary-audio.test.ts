@@ -4,7 +4,7 @@
 // Also pins the Ogg Opus writer the e2e test plays (tests/helpers/audio-fixtures.ts).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { NOT_AUDIO, sniffAudio } from '@/lib/diary/audio';
+import { NOT_AUDIO, NOT_VIDEO, sniffAudio, sniffVideo } from '@/lib/diary/audio';
 import { DIARY_AUDIO_TYPES } from '@/lib/diary/schema';
 import {
   adts,
@@ -287,6 +287,38 @@ for (const [name, bytes] of REFUSED) {
     assert.equal(sniff(bytes), null);
   });
 }
+
+// --- video ------------------------------------------------------------------------
+
+test('sniffVideo names MP4 with AAC and WebM with Opus when they have a picture', () => {
+  assert.equal(sniffVideo(m4a({ video: true })), 'video/mp4');
+  assert.equal(sniffVideo(webm({ video: true })), 'video/webm');
+});
+
+test('sniffVideo refuses sound alone, a silent video and everything else', () => {
+  for (const [name, bytes] of [
+    ['M4A (AAC)', m4a()],
+    ['WebM Opus', webm()],
+    ['Ogg Opus', oggOpus()],
+    ['MP3', mp3()],
+    ['WAV', wav()],
+    ['FLAC', flac()],
+    ['MP4 with video only', m4a({ video: true, sound: false })],
+    ['WebM with video and Vorbis', webm({ video: true, codec: 'A_VORBIS' })],
+    ['Matroska with video', webm({ video: true, docType: 'matroska' })],
+    ['HEIC', heic()],
+    ['empty input', new Uint8Array(0)],
+  ] as const) {
+    assert.equal(sniffVideo(bytes), null, name);
+  }
+});
+
+test('the video refusal names what the diary plays', () => {
+  assert.equal(
+    NOT_VIDEO,
+    'not a video the diary can play (send MP4 with AAC sound, or WebM with Opus sound)'
+  );
+});
 
 test('a fragmented MP4 (moov, then 6 000 moof and mdat fragments) is audio: the walk stops at moov', () => {
   // MediaRecorder writes one moof+mdat per 100 ms: 6 000 fragments is ten

@@ -2,11 +2,11 @@
 // Opens the diary without a passkey (docs/diary.md, "Recovery"): decrypts a
 // backup (export v2) with the recovery private key alone and writes one
 // Markdown file per day, each entry under its time and "via" label, its
-// audio files and photos written next to the day files and linked from their
-// entry (audio first, as the page shows them).
+// video, audio files and photos written next to the day files and linked from
+// their entry (in that order, as the page shows them).
 //
 //   node scripts/diary-recover.mjs <export.json> <out-dir> [--tz <IANA zone>]
-//     [--photos <dir of photo and audio objects>]
+//     [--photos <dir of photo, audio and video objects>]
 //
 // Days and times are in --tz, by default this machine's zone. Plain `node`
 // (24.x, engines) strips the types of the lib/diary .ts modules it imports.
@@ -15,15 +15,18 @@
 // CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID injected by `secrets run`:
 //   npx --yes wrangler@4.169.1 r2 object get <backup bucket>/backups/diary-<date>.json \
 //     --remote --file /tmp/diary.json
-// Photos and audio files are separate objects in the same bucket, still
-// encrypted, both under diary/photos/. For each `id` in the export's `photos`
-// records (a record of an audio type is an audio file), fetch it into one dir
-// under its id:
+// Photos, audio files and video parts are separate objects in the same
+// bucket, still encrypted, all under diary/photos/. For each `id` in the
+// export's `photos` records (a record of an audio type is an audio file, one
+// with `k: "v"` a part of a video), fetch it into one dir under its id:
 //   npx --yes wrangler@4.169.1 r2 object get <backup bucket>/diary/photos/<id> \
 //     --remote --file /tmp/diary-photos/<id>
-// and pass that dir as --photos. A photo or audio file absent from it is
-// counted, not fatal; without --photos the entries still come back, each photo
-// or audio file noted by id. Audio comes back byte for byte as uploaded.
+// and pass that dir as --photos. A photo, audio file or video with an object
+// absent from it is counted, not fatal; without --photos the entries still
+// come back, each file noted by id (a video by its first part's). Audio comes
+// back byte for byte as uploaded, and a video as recorded: its parts opened
+// and joined in the order its entry lists them. A video's poster (its first
+// frame, an ordinary photo object) is not written.
 //
 // Run it only through the secrets catalog, so the private key never reaches a
 // terminal, a file or a log: `secrets run` with env
@@ -56,14 +59,19 @@ import {
   openBytes,
   photoAad,
   unwrapWithRecovery,
+  videoAad,
 } from '../lib/diary/crypto.mjs';
 import { DAY_RE, dayIn, formatDay, formatTime, isTimeZone } from '../lib/diary/day.ts';
-import { DIARY_AUDIO_EXT, diaryEntryPlainSchema } from '../lib/diary/schema.ts';
+import {
+  DIARY_AUDIO_EXT,
+  DIARY_VIDEO_EXT,
+  diaryEntryPlainSchema,
+} from '../lib/diary/schema.ts';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 const USAGE =
-  'usage: node scripts/diary-recover.mjs <export.json> <out-dir> [--tz <zone>] [--photos <dir of photo and audio objects>]';
+  'usage: node scripts/diary-recover.mjs <export.json> <out-dir> [--tz <zone>] [--photos <dir of photo, audio and video objects>]';
 
 /** @type {Record<import('../lib/diary/schema.ts').DiaryPhotoType, string>} stored type → file extension */
 const PHOTO_EXT = {
@@ -80,10 +88,17 @@ const PHOTO_EXT = {
  *   read: (id: string) => Uint8Array<ArrayBuffer> | null,
  *   write: (file: string, bytes: Uint8Array) => void,
  * }} PhotoStore
- *   `read` gives a photo or audio file's encrypted object, or null when it is
- *   not there; `write` saves a decrypted one under a file name next to the day
- *   files
+ *   `read` gives a photo, audio file or video part's encrypted object, or null
+ *   when it is not there; `write` saves a decrypted file under a file name
+ *   next to the day files
  */
+
+/** Each kind of file: the label its objects are sealed under, and its link. */
+const KINDS = {
+  photo: { aad: photoAad, link: (/** @type {string} */ file) => `![photo](${file})` },
+  audio: { aad: audioAad, link: (/** @type {string} */ file) => `[audio](${file})` },
+  video: { aad: videoAad, link: (/** @type {string} */ file) => `[video](${file})` },
+};
 
 /**
  * @param {{
@@ -93,8 +108,8 @@ const PHOTO_EXT = {
  * }} exportObj
  * @param {JsonWebKey} privateJwk
  * @param {string} tz IANA zone the days and times are in
- * @param {PhotoStore} [store] where the photos and audio files come from and
- *   go; without it every one is counted as missing
+ * @param {PhotoStore} [store] where the photos, audio files and videos come
+ *   from and go; without it every one is counted as missing
  * @returns {Promise<{
  *   pages: { day: string, markdown: string }[],
  *   entries: number,
@@ -105,12 +120,17 @@ const PHOTO_EXT = {
  *   audio: number,
  *   missingAudio: number,
  *   failedAudio: string[],
+ *   videos: number,
+ *   missingVideos: number,
+ *   failedVideos: string[],
  * }>}
  *   one page per day, oldest first, each the whole file's text; `entries`
  *   counts the entries opened, `failed` names the ids that would not open;
  *   `photos` counts the photos written, `missingPhotos` those with no object,
  *   `failedPhotos` names those whose object would not open; `audio`,
- *   `missingAudio` and `failedAudio` say the same of the audio files
+ *   `missingAudio` and `failedAudio` say the same of the audio files, and
+ *   `videos`, `missingVideos` and `failedVideos` of the videos, each named by
+ *   its first part's id and missing or failed when any one part is
  */
 export async function recoverDiary(exportObj, privateJwk, tz, store) {
   if (exportObj.v !== 2) {
@@ -137,29 +157,41 @@ export async function recoverDiary(exportObj, privateJwk, tz, store) {
   const tally = {
     photo: { written: 0, missing: 0, /** @type {string[]} */ failed: [] },
     audio: { written: 0, missing: 0, /** @type {string[]} */ failed: [] },
+    video: { written: 0, missing: 0, /** @type {string[]} */ failed: [] },
   };
   /**
-   * Writes one photo or audio file and gives its line in the entry: a link,
-   * or a note that it was not recovered.
-   * @param {'photo' | 'audio'} kind
-   * @param {string} id
+   * Writes one photo, audio file or video and gives its line in the entry: a
+   * link, or a note that it was not recovered. Every part is read before any
+   * is opened, so a video with a part missing counts once, as missing.
+   * @param {keyof typeof KINDS} kind
+   * @param {string[]} ids the file's objects in order: one, or a video's parts
    * @param {string} ext
    */
-  const recoverFile = async (kind, id, ext) => {
+  const recoverFile = async (kind, ids, ext) => {
+    const [id] = ids;
     const note = `_${kind} ${id} not recovered_`;
     try {
-      const body = store ? store.read(id) : null;
-      if (!store || !body) {
+      const bodies = store ? ids.map((part) => store.read(part)) : [];
+      if (!store || bodies.some((body) => !body)) {
         tally[kind].missing++;
         return note;
       }
-      // The schema holds id to 16 base64url chars and t to the extension
+      const opened = [];
+      for (const [i, body] of bodies.entries()) {
+        opened.push(
+          await openBytes(
+            key,
+            /** @type {Uint8Array<ArrayBuffer>} */ (body),
+            KINDS[kind].aad(ids[i])
+          )
+        );
+      }
+      // The schema holds ids to 16 base64url chars and t to the extension
       // tables' keys, so this is a plain file name.
       const file = `${id}.${ext}`;
-      const aad = kind === 'audio' ? audioAad(id) : photoAad(id);
-      store.write(file, await openBytes(key, body, aad));
+      store.write(file, opened.length === 1 ? opened[0] : Buffer.concat(opened));
       tally[kind].written++;
-      return kind === 'audio' ? `[audio](${file})` : `![photo](${file})`;
+      return KINDS[kind].link(file);
     } catch {
       tally[kind].failed.push(String(id));
       return note;
@@ -176,11 +208,14 @@ export async function recoverDiary(exportObj, privateJwk, tz, store) {
       );
       /** @type {string[]} */
       const lines = [];
+      for (const { parts, t } of plain.video ?? []) {
+        lines.push(await recoverFile('video', parts, DIARY_VIDEO_EXT[t]));
+      }
       for (const { id, t } of plain.audio ?? []) {
-        lines.push(await recoverFile('audio', id, DIARY_AUDIO_EXT[t]));
+        lines.push(await recoverFile('audio', [id], DIARY_AUDIO_EXT[t]));
       }
       for (const { id, t } of plain.photos ?? []) {
-        lines.push(await recoverFile('photo', id, PHOTO_EXT[t]));
+        lines.push(await recoverFile('photo', [id], PHOTO_EXT[t]));
       }
       const blocks = [plain.text, lines.join('\n'), `_via ${plain.via}_`].filter(Boolean);
       const section = `\n## ${formatTime(entry.a, tz)}\n\n${blocks.join('\n\n')}\n`;
@@ -204,6 +239,9 @@ export async function recoverDiary(exportObj, privateJwk, tz, store) {
     audio: tally.audio.written,
     missingAudio: tally.audio.missing,
     failedAudio: tally.audio.failed,
+    videos: tally.video.written,
+    missingVideos: tally.video.missing,
+    failedVideos: tally.video.failed,
   };
 }
 
@@ -330,6 +368,14 @@ async function main(args) {
         : `${result.missingAudio} audio files missing from ${photosDir}`
     );
   }
+  if (result.videos > 0) console.log(`recovered ${result.videos} videos`);
+  if (result.missingVideos > 0) {
+    console.log(
+      photosDir === undefined
+        ? `${result.missingVideos} videos not recovered; add them with --photos <dir>`
+        : `${result.missingVideos} videos missing from ${photosDir}`
+    );
+  }
   let code = 0;
   if (result.failed.length > 0) {
     console.error(`${result.failed.length} entries failed: ${result.failed.join(', ')}`);
@@ -344,6 +390,12 @@ async function main(args) {
   if (result.failedAudio.length > 0) {
     console.error(
       `${result.failedAudio.length} audio files failed: ${result.failedAudio.join(', ')}`
+    );
+    code = 1;
+  }
+  if (result.failedVideos.length > 0) {
+    console.error(
+      `${result.failedVideos.length} videos failed: ${result.failedVideos.join(', ')}`
     );
     code = 1;
   }

@@ -7,11 +7,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { EntryAudio } from '@/components/diary/audio';
 import { EntryPhotos } from '@/components/diary/photo';
+import { EntryVideo } from '@/components/diary/video';
 import { DIARY_PROOF_HEADER, entryAad, open } from '@/lib/diary/crypto.mjs';
 import { dayIn, formatTime, headingDay, isoIn } from '@/lib/diary/day';
 import {
   type DiaryAudioRef,
   type DiaryPhotoRef,
+  type DiaryVideoRef,
   diaryEntryPlainSchema,
 } from '@/lib/diary/schema';
 import type { ListedEntry } from '@/lib/diary/store';
@@ -31,13 +33,14 @@ export const DANGER_ACTION = `text-sm font-medium text-red-600 underline-offset-
 
 export const browserZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 
-/** An entry once opened; `text` is null when it could not be read, '' when it is photos or audio only. */
+/** An entry once opened; `text` is null when it could not be read, '' when it is files only. */
 type Shown = {
   id: string;
   a: number;
   text: string | null;
   photos: DiaryPhotoRef[];
   audio: DiaryAudioRef[];
+  video: DiaryVideoRef[];
 };
 
 type EntriesPage = { entries: ListedEntry[]; next: number | null };
@@ -70,9 +73,10 @@ async function readEntry(key: CryptoKey, entry: ListedEntry): Promise<Shown> {
       text: plain.text,
       photos: plain.photos ?? [],
       audio: plain.audio ?? [],
+      video: plain.video ?? [],
     };
   } catch {
-    return { id: entry.id, a: entry.a, text: null, photos: [], audio: [] };
+    return { id: entry.id, a: entry.a, text: null, photos: [], audio: [], video: [] };
   }
 }
 
@@ -378,6 +382,15 @@ function EntryRow({
             </p>
           )
         )}
+        {entry.video.map((video) => (
+          <EntryVideo
+            key={video.parts[0]}
+            dataKey={dataKey}
+            video={video}
+            label={time}
+            onExpired={onExpired}
+          />
+        ))}
         {entry.audio.length > 0 && (
           <EntryAudio
             dataKey={dataKey}

@@ -84,10 +84,49 @@ export const diaryAudioRefSchema = z.object({
 
 export type DiaryAudioRef = z.output<typeof diaryAudioRefSchema>;
 
+/** The video types the diary stores: what MediaRecorder makes in Chrome and WebKit. */
+export const DIARY_VIDEO_TYPES = ['video/mp4', 'video/webm'] as const;
+
+export type DiaryVideoType = (typeof DIARY_VIDEO_TYPES)[number];
+
+/** The file extension a video is downloaded and recovered under. */
+export const DIARY_VIDEO_EXT: Record<DiaryVideoType, string> = {
+  'video/mp4': 'mp4',
+  'video/webm': 'webm',
+};
+
+/** Videos one entry may carry. */
+export const DIARY_VIDEO_PER_ENTRY = 1;
+
+/** Sealed parts one video may have: 40 × 4 MiB. */
+export const DIARY_VIDEO_PARTS_MAX = 40;
+
+/** The longest recording the page makes. */
+export const DIARY_VIDEO_MS_MAX = 5 * 60_000;
+
 /**
- * An entry's plaintext, once opened. Text may be empty when a photo or audio
- * is attached. Audio has its own field so code that predates it still reads
- * the text and photos.
+ * A video as its entry lists it: its file cut into sealed parts, in order,
+ * each an ordinary file in the photo store; its length and pixel size (0 when
+ * unknown, as for an agent's video) and its first frame as a JPEG photo.
+ */
+export const diaryVideoRefSchema = z.object({
+  t: z.enum(DIARY_VIDEO_TYPES),
+  parts: z
+    .array(z.string().regex(/^[A-Za-z0-9_-]{16}$/))
+    .min(1)
+    .max(DIARY_VIDEO_PARTS_MAX),
+  ms: z.number().int().min(0).max(86_400_000),
+  w: z.number().int().min(0).max(100_000),
+  h: z.number().int().min(0).max(100_000),
+  poster: diaryPhotoRefSchema.optional(),
+});
+
+export type DiaryVideoRef = z.output<typeof diaryVideoRefSchema>;
+
+/**
+ * An entry's plaintext, once opened. Text may be empty when a photo, audio or
+ * video is attached. Audio and video have their own fields so code that
+ * predates them still reads the text and photos.
  */
 export const diaryEntryPlainSchema = z
   .object({
@@ -97,8 +136,13 @@ export const diaryEntryPlainSchema = z
     via: z.string().max(40),
     photos: z.array(diaryPhotoRefSchema).min(1).max(DIARY_PHOTOS_PER_ENTRY).optional(),
     audio: z.array(diaryAudioRefSchema).min(1).max(DIARY_AUDIO_PER_ENTRY).optional(),
+    video: z.array(diaryVideoRefSchema).min(1).max(DIARY_VIDEO_PER_ENTRY).optional(),
   })
-  .refine((p) => p.text.length > 0 || p.photos !== undefined || p.audio !== undefined, {
-    message: 'an entry needs text, a photo or audio',
-    path: ['text'],
-  });
+  .refine(
+    (p) =>
+      p.text.length > 0 ||
+      p.photos !== undefined ||
+      p.audio !== undefined ||
+      p.video !== undefined,
+    { message: 'an entry needs text, a photo, audio or video', path: ['text'] }
+  );

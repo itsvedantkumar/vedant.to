@@ -5,6 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -28,6 +29,7 @@ import {
   photoAad,
   seal,
   sealBytes,
+  videoAad,
   wrapForRecovery,
 } from '@/lib/diary/crypto.mjs';
 import { isoIn, wallToMs } from '@/lib/diary/day';
@@ -203,6 +205,9 @@ test('recoverDiary groups entries by day in the zone, oldest first', async () =>
     audio: 0,
     missingAudio: 0,
     failedAudio: [],
+    videos: 0,
+    missingVideos: 0,
+    failedVideos: [],
   });
   const utc = await recoverDiary(exportObj, privateJwk, 'UTC');
   assert.deepEqual(
@@ -785,8 +790,228 @@ test('without --photos the audio files are counted as not recovered', async (t) 
   assert.equal(out[AUDIO_DAY], audioPage(files, []));
 });
 
-test('the usage text says --photos holds photos and audio', () => {
+// On 2026-12-14 (Kolkata): a recording, a video in three sealed parts with a
+// poster and no text, and a text entry beside it. The parts are the sizes the
+// page cuts: two full ones and a short tail.
+const VIDEO_DAY = '2026-12-14.md';
+const PART_PLAIN = 4 * 1024 * 1024 - 28;
+const sha256 = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+
+/** makeDiary plus a recorded video and a text entry, exported the way the server does. */
+async function makeVideoDiary() {
+  const diary = await makeDiary();
+  const { exportObj, key } = diary;
+  const plain = new Uint8Array(2 * PART_PLAIN + 1000);
+  // getRandomValues fills at most 65 536 bytes a call.
+  for (let at = 0; at < plain.length; at += 65_536) {
+    crypto.getRandomValues(plain.subarray(at, at + 65_536));
+  }
+  const parts = [0, 1, 2].map((i) => ({
+    id: newEntryId(),
+    plain: plain.slice(i * PART_PLAIN, (i + 1) * PART_PLAIN),
+  }));
+  assert.deepEqual(
+    parts.map((p) => p.plain.length),
+    [PART_PLAIN, PART_PLAIN, 1000]
+  );
+  const poster = { id: newEntryId(), plain: crypto.getRandomValues(new Uint8Array(900)) };
+  const objects: Record<string, Uint8Array<ArrayBuffer>> = {};
+  for (const p of parts) objects[p.id] = await sealBytes(key, p.plain, videoAad(p.id));
+  objects[poster.id] = await sealBytes(key, poster.plain, photoAad(poster.id));
+
+  const id = newEntryId();
+  const a = wallToMs('2026-12-14T10:00', KOLKATA);
+  const entry = JSON.stringify({
+    v: 1,
+    text: '',
+    at: isoIn(a, KOLKATA),
+    via: 'record',
+    video: [
+      {
+        t: 'video/mp4',
+        parts: parts.map((p) => p.id),
+        ms: 65_000,
+        w: 1280,
+        h: 720,
+        poster: { id: poster.id, t: 'image/jpeg', w: 640, h: 360 },
+      },
+    ],
+  });
+  exportObj.entries.push({ id, v: 1, a, ...(await seal(key, entry, entryAad(id))) });
+  const textId = newEntryId();
+  const textAt = wallToMs('2026-12-14T11:30', KOLKATA);
+  const text = JSON.stringify({
+    v: 1,
+    text: 'after the take',
+    at: isoIn(textAt, KOLKATA),
+    via: 'instinct',
+  });
+  exportObj.entries.push({
+    id: textId,
+    v: 1,
+    a: textAt,
+    ...(await seal(key, text, entryAad(textId))),
+  });
+  const record = (fileId: string, t: string, extra: object) => ({
+    id: fileId,
+    v: 1,
+    e: id,
+    b: objects[fileId].length,
+    t,
+    at: a,
+    ...extra,
+  });
+  const records = [
+    ...parts.map((p) => record(p.id, 'video/mp4', { w: 0, h: 0, k: 'v' })),
+    record(poster.id, 'image/jpeg', { w: 640, h: 360 }),
+  ];
+  return {
+    ...diary,
+    exportObj: { ...exportObj, photos: records },
+    parts,
+    poster,
+    objects,
+    sha: sha256(plain),
+  };
+}
+
+/** The 2026-12-14 page, the video linked or noted as not recovered. */
+function videoPage(first: string, recovered: boolean) {
+  return [
+    '# monday, december 14, 2026',
+    '',
+    '## 10:00 am',
+    '',
+    recovered ? `[video](${first}.mp4)` : `_video ${first} not recovered_`,
+    '',
+    '_via record_',
+    '',
+    '## 11:30 am',
+    '',
+    'after the take',
+    '',
+    '_via instinct_',
+    '',
+  ].join('\n');
+}
+
+test('recoverDiary joins a video’s parts in order into one file and writes no poster', async () => {
+  const { exportObj, privateJwk, parts, objects, sha } = await makeVideoDiary();
+  const written = new Map<string, Uint8Array>();
+  const result = await recoverDiary(exportObj, privateJwk, KOLKATA, {
+    read: (id) => objects[id] ?? null,
+    write: (file, bytes) => written.set(file, bytes),
+  });
+  assert.equal(result.entries, 6);
+  assert.deepEqual(result.failed, []);
+  assert.equal(result.videos, 1);
+  assert.equal(result.missingVideos, 0);
+  assert.deepEqual(result.failedVideos, []);
+  assert.equal(result.photos, 0);
+  assert.equal(
+    result.pages.find((p) => p.day === '2026-12-14')?.markdown,
+    videoPage(parts[0].id, true)
+  );
+  assert.deepEqual([...written.keys()], [`${parts[0].id}.mp4`]);
+  assert.equal(sha256(written.get(`${parts[0].id}.mp4`) ?? new Uint8Array()), sha);
+});
+
+test('a video part sealed under the photo or audio label does not open as video', async () => {
+  const { exportObj, privateJwk, key, parts, objects } = await makeVideoDiary();
+  for (const aad of [photoAad, audioAad]) {
+    const wrong = await sealBytes(key, parts[1].plain, aad(parts[1].id));
+    const written = new Map<string, Uint8Array>();
+    const result = await recoverDiary(exportObj, privateJwk, KOLKATA, {
+      read: (id) => (id === parts[1].id ? wrong : (objects[id] ?? null)),
+      write: (file, bytes) => written.set(file, bytes),
+    });
+    assert.deepEqual(result.failedVideos, [parts[0].id]);
+    assert.equal(result.videos, 0);
+    assert.equal(written.size, 0);
+  }
+});
+
+test('the CLI with --photos writes a video next to its day, private, with the same SHA-256', async (t) => {
+  const { exportObj, privateJwk, parts, objects, sha } = await makeVideoDiary();
+  const { exportPath, outDir } = await setup(t, exportObj);
+  const photosDir = await setupPhotos(t, objects);
+
+  const run = runCli(
+    [exportPath, outDir, '--tz', KOLKATA, '--photos', photosDir],
+    privateJwk
+  );
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /recovered 6 entries in 3 days to /);
+  assert.match(run.stdout, /recovered 1 videos/);
+  assert.doesNotMatch(run.stdout, /photos/);
+  assert.doesNotMatch(run.stdout + run.stderr, /after the take|record/);
+
+  const out = join(outDir, `${parts[0].id}.mp4`);
+  assert.equal(sha256(readFileSync(out)), sha);
+  assert.equal(statSync(out).mode & 0o777, 0o600);
+  assert.deepEqual(readdirSync(outDir).sort(), [
+    '2026-12-10.md',
+    '2026-12-11.md',
+    VIDEO_DAY,
+    `${parts[0].id}.mp4`,
+  ]);
+  assert.equal(
+    readFileSync(join(outDir, VIDEO_DAY), 'utf8'),
+    videoPage(parts[0].id, true)
+  );
+});
+
+test('a video with a part missing from --photos is counted once and the run still succeeds', async (t) => {
+  const { exportObj, privateJwk, parts, objects } = await makeVideoDiary();
+  const { exportPath, outDir } = await setup(t, exportObj);
+  const rest = { ...objects };
+  delete rest[parts[1].id];
+  const photosDir = await setupPhotos(t, rest);
+
+  const run = runCli(
+    [exportPath, outDir, '--tz', KOLKATA, '--photos', photosDir],
+    privateJwk
+  );
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /recovered 6 entries in 3 days to /);
+  assert.match(run.stdout, /1 videos missing from /);
+  assert.doesNotMatch(run.stdout, /recovered \d+ videos/);
+  const files = readAll(outDir);
+  assert.deepEqual(Object.keys(files), ['2026-12-10.md', '2026-12-11.md', VIDEO_DAY]);
+  assert.equal(files[VIDEO_DAY], videoPage(parts[0].id, false));
+  assert.equal(files['2026-12-10.md'], KOLKATA_FILES['2026-12-10.md']);
+});
+
+test('a tampered video part fails the video alone: its first part id is listed', async (t) => {
+  const { exportObj, privateJwk, parts, objects } = await makeVideoDiary();
+  const { exportPath, outDir } = await setup(t, exportObj);
+  const bad = objects[parts[2].id].slice();
+  bad[40] ^= 1;
+  const photosDir = await setupPhotos(t, { ...objects, [parts[2].id]: bad });
+
+  const run = runCli(
+    [exportPath, outDir, '--tz', KOLKATA, '--photos', photosDir],
+    privateJwk
+  );
+  assert.equal(run.status, 1);
+  assert.match(run.stdout, /recovered 6 entries in 3 days to /);
+  assert.match(run.stderr, new RegExp(`1 videos failed: ${parts[0].id}`));
+  assert.equal(readAll(outDir)[VIDEO_DAY], videoPage(parts[0].id, false));
+  assert.equal(existsSync(join(outDir, `${parts[0].id}.mp4`)), false);
+});
+
+test('without --photos a video is counted as not recovered', async (t) => {
+  const { exportObj, privateJwk, parts } = await makeVideoDiary();
+  const { exportPath, outDir } = await setup(t, exportObj);
+
+  const run = runCli([exportPath, outDir, '--tz', KOLKATA], privateJwk);
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /1 videos not recovered; add them with --photos <dir>/);
+  assert.equal(readAll(outDir)[VIDEO_DAY], videoPage(parts[0].id, false));
+});
+
+test('the usage text says --photos holds photo, audio and video objects', () => {
   const run = runCli([]);
   assert.equal(run.status, 2);
-  assert.match(run.stderr, /--photos <dir of photo and audio objects>/);
+  assert.match(run.stderr, /--photos <dir of photo, audio and video objects>/);
 });

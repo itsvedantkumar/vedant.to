@@ -191,8 +191,14 @@ test('matcher runs on every diary-host path except build output', () => {
   assert.equal(matches('/blog', SITE_HOST), false);
 });
 
-test('the diary page gets a nonce CSP that allows no third party', async () => {
-  const res = await inProduction(() => proxy(onDiary('/')));
+test('the diary pages get a nonce CSP that allows no third party', async () => {
+  for (const path of ['/', '/record']) {
+    await assertDiaryPage(path);
+  }
+});
+
+async function assertDiaryPage(path: string) {
+  const res = await inProduction(() => proxy(onDiary(path)));
   // The page is reached by next.config's rewrite, not a proxy rewrite (which
   // Next can treat as external); the nonce rides on the request headers.
   assert.equal(res.headers.get('x-middleware-rewrite'), null);
@@ -209,8 +215,8 @@ test('the diary page gets a nonce CSP that allows no third party', async () => {
   // Audio plays from a blob: URL of the decrypted file, and nothing else.
   assert.match(csp, /media-src blob:;/);
   assert.doesNotMatch(csp, /https:|\*/);
-  assertOffRecord(res, '/');
-});
+  assertOffRecord(res, path);
+}
 
 test('the diary host answers 404 for everything that is not the diary', async () => {
   for (const path of [
@@ -219,6 +225,8 @@ test('the diary host answers 404 for everything that is not the diary', async ()
     '/keystatic',
     '/blog',
     '/diary',
+    '/diary/record',
+    '/record/x',
   ]) {
     const res = await inProduction(() => proxy(onDiary(path, 'GET', NAVIGATE)));
     assert.equal(res.status, 404, path);
@@ -233,10 +241,12 @@ test('the diary host disallows every crawler', async () => {
   assertOffRecord(res, 'robots');
 });
 
-test('the diary page takes GET only', async () => {
-  const res = await inProduction(() => proxy(onDiary('/', 'POST')));
-  assert.equal(res.status, 405);
-  assert.equal(res.headers.get('allow'), 'GET, HEAD');
+test('the diary pages take GET only', async () => {
+  for (const path of ['/', '/record']) {
+    const res = await inProduction(() => proxy(onDiary(path, 'POST')));
+    assert.equal(res.status, 405, path);
+    assert.equal(res.headers.get('allow'), 'GET, HEAD', path);
+  }
 });
 
 test('diary APIs pass through, still off the record', async () => {
