@@ -2118,7 +2118,7 @@ test('an entry post is checked like every write: origin, proof, size and shape',
   for (const [name, bad] of [
     ['a part twice', { ...body, files: [part.id, part.id] }],
     ['no files', { ...body, files: [] }],
-    ['42 files', { ...body, files: Array.from({ length: 42 }, () => newEntryId()) }],
+    ['82 files', { ...body, files: Array.from({ length: 82 }, () => newEntryId()) }],
     ['an extra field', { ...body, via: 'record' }],
     ['a bad id', { ...body, id: 'short' }],
     ['no time', { ...body, a: undefined }],
