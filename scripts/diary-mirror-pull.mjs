@@ -10,8 +10,7 @@
 //
 // Run it through the secrets catalog with DIARY_MIRROR_ENDPOINT, _REGION and
 // _BUCKET set and DIARY_MIRROR_KEY_ID / _APPLICATION_KEY mapped to the
-// read-only key (vedant-to-diary-mirror-read-key-id and -read-application-key
-// in the catalog; docs/diary.md names them). <dest-dir> must be absent or
+// read-only key (its catalog entries are named in docs/diary.md). <dest-dir> must be absent or
 // empty; dirs are made 0700 and files 0600. Prints the export key and counts;
 // exits 1 when an object is missing, 2 on bad usage or an --entry with no
 // files in the export.
