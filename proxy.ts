@@ -80,15 +80,18 @@ function buildDiaryCSP(nonce?: string): string {
   ].join('; ');
 }
 
-/** Paths on the diary host that go through untouched (besides the page itself). */
+/** Paths on the diary host that go through untouched (besides the pages themselves). */
 const DIARY_PASSTHROUGH = /^\/(?:api\/diary\/|_next\/|icon\.png$|apple-icon\.png$)/;
 
+/** The diary's pages: the timeline and the record screen. Keys start with `/`, so no prototype name can match. */
+const DIARY_PAGES: Record<string, true> = { '/': true, '/record': true };
+
 /**
- * Everything the diary host serves. The page lives at the internal route
- * /diary, which next.config.mjs maps `/` to on this host (a direct /diary is
- * a 404 here); the diary API passes through; every other path, the public
- * site and the PostHog proxy included, is a 404 here. Every response is off
- * the record.
+ * Everything the diary host serves. The pages live at the internal routes
+ * /diary and /diary/record, which next.config.mjs maps `/` and `/record` to
+ * on this host (a direct /diary or /diary/record is a 404 here); the diary
+ * API passes through; every other path, the public site and the PostHog
+ * proxy included, is a 404 here. Every response is off the record.
  */
 function diaryProxy(req: NextRequest): NextResponse {
   const { pathname } = req.nextUrl;
@@ -96,14 +99,14 @@ function diaryProxy(req: NextRequest): NextResponse {
   let res: NextResponse;
   let csp = buildDiaryCSP();
 
-  if (pathname === '/' && isRead) {
+  if (DIARY_PAGES[pathname] && isRead) {
     const nonce = makeNonce();
     csp = buildDiaryCSP(nonce);
     const requestHeaders = new Headers(req.headers);
     requestHeaders.set('x-nonce', nonce);
     requestHeaders.set('Content-Security-Policy', csp);
     res = NextResponse.next({ request: { headers: requestHeaders } });
-  } else if (pathname === '/') {
+  } else if (DIARY_PAGES[pathname]) {
     res = new NextResponse('method not allowed', {
       status: 405,
       headers: { Allow: 'GET, HEAD' },

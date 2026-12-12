@@ -23,6 +23,7 @@ import {
   openBytes,
   photoAad,
   seal,
+  videoAad,
   wrapForPasskey,
   wrapForRecovery,
 } from '@/lib/diary/crypto.mjs';
@@ -36,7 +37,7 @@ setR2(r2);
 
 // Dynamic, not static: the stubs above have to be in place first.
 const store = await import('@/lib/diary/store');
-const { discardPending, photoObjectKey, photoStorage, savePhoto } =
+const { discardPending, photoObjectKey, photoStorage, savePhoto, storeSealed } =
   await import('@/lib/diary/photos');
 
 const BUCKET = 'diary-backups';
@@ -138,6 +139,90 @@ test('a photo is still sealed under the photo label', async () => {
   const body = r2.objects.get(`${BUCKET}/${photoObjectKey(got.ref.id)}`);
   assert.ok(body);
   assert.deepEqual(await openBytes(key, body, photoAad(got.ref.id)), file.bytes);
+});
+
+test('a video part is sealed under the video label and its record marked `k: "v"`', async () => {
+  const bytes = new Uint8Array(500).fill(5);
+  const got = await savePhoto(
+    storage(),
+    key,
+    { bytes, t: 'video/mp4', w: 0, h: 0, k: 'v' },
+    AGENT
+  );
+  assert.ok(got.ok);
+  const { id } = got.ref;
+  const body = r2.objects.get(`${BUCKET}/${photoObjectKey(id)}`);
+  assert.ok(body);
+  assert.deepEqual(await openBytes(key, body, videoAad(id)), bytes);
+  await assert.rejects(openBytes(key, body, audioAad(id)));
+  await assert.rejects(openBytes(key, body, photoAad(id)));
+  assert.match(counted().records[id], /,"k":"v"}$/);
+  assert.equal((await store.pendingPhoto(id))?.k, 'v');
+  // A photo or an audio file carries no kind marker at all.
+  const plain = await saved(photo());
+  const sound = await saved(audio());
+  assert.doesNotMatch(counted().records[plain], /"k"/);
+  assert.doesNotMatch(counted().records[sound], /"k"/);
+});
+
+test('storeSealed stores the sealed body as given, pending for its uploader', async () => {
+  const id = newEntryId();
+  const body = new Uint8Array(4096).fill(3);
+  const got = await storeSealed(
+    storage(),
+    { id, body, t: 'video/webm', w: 0, h: 0, k: 'v' },
+    store.OWNER_UPLOADER
+  );
+  assert.deepEqual(got, { ok: true });
+  assert.deepEqual(r2.objects.get(`${BUCKET}/${photoObjectKey(id)}`), body);
+  const record = await store.pendingPhoto(id);
+  assert.deepEqual(
+    { b: record?.b, t: record?.t, k: record?.k },
+    { b: 4096, t: 'video/webm', k: 'v' }
+  );
+  // Counted against the owner's own daily budget, not an agent's.
+  const budget = fake.zsets.get('diary:photo-budget:owner');
+  assert.deepEqual([...(budget?.keys() ?? [])], [`${id}:4096`]);
+});
+
+test('storeSealed never overwrites a stored file: a taken id answers before any write', async () => {
+  const id = newEntryId();
+  const first = new Uint8Array(100).fill(1);
+  const file = { id, t: 'image/jpeg' as const, w: 4, h: 3 };
+  assert.deepEqual(
+    await storeSealed(storage(), { ...file, body: first }, store.OWNER_UPLOADER),
+    { ok: true }
+  );
+  const before = counted();
+  const puts = r2.puts.length;
+  assert.deepEqual(
+    await storeSealed(
+      storage(),
+      { ...file, body: new Uint8Array(200).fill(2) },
+      store.OWNER_UPLOADER
+    ),
+    { ok: false, why: 'exists' }
+  );
+  assert.equal(r2.puts.length, puts);
+  assert.deepEqual(r2.objects.get(`${BUCKET}/${photoObjectKey(id)}`), first);
+  assert.deepEqual(counted().records, before.records);
+  assert.equal(counted().bytes, before.bytes);
+});
+
+test('storeSealed whose R2 write fails leaves no record, pending entry, bytes or budget', async () => {
+  mock.method(console, 'error', () => {});
+  const before = counted();
+  r2.putsFail = true;
+  const id = newEntryId();
+  const got = await storeSealed(
+    storage(),
+    { id, body: new Uint8Array(64), t: 'video/mp4', w: 0, h: 0, k: 'v' },
+    store.OWNER_UPLOADER
+  );
+  assert.deepEqual(got, { ok: false, why: 'storage' });
+  assert.deepEqual(counted(), before);
+  assert.equal(fake.zsets.get('diary:photo-budget:owner')?.size ?? 0, 0);
+  assert.equal(r2.objects.size, 0);
 });
 
 test('a failed R2 write leaves nothing: no record, no pending, no bytes, no budget', async () => {

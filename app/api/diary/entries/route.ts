@@ -1,7 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { diaryJson, diaryUnavailable, requireDiaryAccess } from '@/lib/diary/guard';
-import { listTimeline } from '@/lib/diary/store';
-import { diaryTimelineQuerySchema, parseSearchParams } from '@/lib/validation';
+import { addEntry, listTimeline } from '@/lib/diary/store';
+import {
+  DIARY_BODY_MAX,
+  diaryEntryCreateBodySchema,
+  diaryTimelineQuerySchema,
+  parseJson,
+  parseSearchParams,
+} from '@/lib/validation';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -22,6 +28,43 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   try {
     const { entries, next } = await listTimeline(query.data);
     return diaryJson({ entries, next }, 200, auth.refresh);
+  } catch (err) {
+    return diaryUnavailable(err);
+  }
+}
+
+/** Each refusal addEntry gives, as the page is told it. */
+const REFUSED = {
+  exists: [409, 'exists'],
+  'photo-gone': [409, 'files expired'],
+  full: [409, 'diary full'],
+  busy: [409, 'busy'],
+  'too-long': [413, 'too large'],
+  uninitialized: [409, 'not set up'],
+} as const;
+
+/**
+ * The owner's sealed entry, made in the browser (the record page): its
+ * ciphertext, bound to its id, and the files it claims in order, each
+ * uploaded pending through PUT /api/diary/files/<id>. Needs the manage
+ * proof. Its instant is the time it names, or the server's now when it names
+ * a later one: a fast device clock never pins an entry above the rest, and a
+ * recording saved days after a failed upload keeps its real time.
+ */
+export async function POST(req: NextRequest): Promise<NextResponse> {
+  const auth = await requireDiaryAccess(req, { body: DIARY_BODY_MAX, manage: true });
+  if (!auth.ok) return auth.response;
+  const parsed = await parseJson(req, diaryEntryCreateBodySchema, {
+    invalid: { includeIssues: false },
+  });
+  if (!parsed.ok) return parsed.response;
+
+  const { id, iv, ct, a, files } = parsed.data;
+  try {
+    const result = await addEntry(id, Math.min(a, Date.now()), { iv, ct }, files);
+    if (result === 'added') return diaryJson({ ok: true }, 201, auth.refresh);
+    const [status, error] = REFUSED[result];
+    return diaryJson({ error }, status, auth.refresh);
   } catch (err) {
     return diaryUnavailable(err);
   }

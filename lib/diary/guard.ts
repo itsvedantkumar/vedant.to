@@ -1,7 +1,8 @@
 /**
  * Shared checks for the /api/diary/* route handlers (docs/diary.md). Node
  * runtime only. Order in a data route: host (404) → session (401/503) →
- * origin (403) → JSON content type (415) → length (411/413) → manage proof,
+ * origin (403) → JSON (or, for a sealed upload, octet-stream) content type
+ * (415) → length (411/413) → manage proof,
  * on routes that change who can open the diary or delete (401/403) →
  * schema (400).
  *
@@ -58,10 +59,15 @@ export function checkDiaryOrigin(req: HeaderBag, { allowAbsent = false } = {}): 
   return origin === diaryOrigin(req);
 }
 
+/** Whether the request's content type (its MIME essence) is `type`. */
+function hasContentType(req: HeaderBag, type: string): boolean {
+  const essence = (req.headers.get('content-type') ?? '').split(';')[0];
+  return essence.trim().toLowerCase() === type;
+}
+
 /** Forces a CORS preflight, which blocks cross-site form posts (MIME essence). */
 export function isJsonRequest(req: HeaderBag): boolean {
-  const essence = (req.headers.get('content-type') ?? '').split(';')[0];
-  return essence.trim().toLowerCase() === 'application/json';
+  return hasContentType(req, 'application/json');
 }
 
 /**
@@ -166,16 +172,19 @@ export async function requireDiaryProof(req: HeaderBag): Promise<NextResponse | 
 /**
  * The checks every data route runs, in order: diary host (404), session
  * (401/503), origin (403; absent allowed on reads). Body routes add
- * `body: max` for the content type (415) and length (411/413) checks;
- * `manage` adds the manage proof (401/403).
+ * `body: max` for the content type (415) and length (411/413) checks: JSON,
+ * or with `bytes` application/octet-stream (a sealed upload; no form can
+ * send either, so both force a CORS preflight); `manage` adds the manage
+ * proof (401/403).
  */
 export async function requireDiaryAccess(
   req: HeaderBag & CookieBag,
   {
     read = false,
     body,
+    bytes = false,
     manage = false,
-  }: { read?: boolean; body?: number; manage?: boolean } = {}
+  }: { read?: boolean; body?: number; bytes?: boolean; manage?: boolean } = {}
 ): Promise<DiaryAuth> {
   const offHost = requireDiaryHost(req);
   if (offHost) return { ok: false, response: offHost };
@@ -185,8 +194,9 @@ export async function requireDiaryAccess(
     return { ok: false, response: diaryError(403, 'bad origin') };
   }
   if (body !== undefined) {
-    if (!isJsonRequest(req)) {
-      return { ok: false, response: diaryError(415, 'expected application/json') };
+    const type = bytes ? 'application/octet-stream' : 'application/json';
+    if (!hasContentType(req, type)) {
+      return { ok: false, response: diaryError(415, `expected ${type}`) };
     }
     const tooBig = requireBodyLength(req, body);
     if (tooBig) return { ok: false, response: tooBig };

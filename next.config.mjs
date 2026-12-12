@@ -39,6 +39,10 @@ const PUBLIC_CSP = [
 const PERMISSIONS_POLICY =
   'camera=(), microphone=(), geolocation=(), interest-cohort=(), browsing-topics=(), payment=(), usb=()';
 
+// The diary host alone: its /record page records video from this origin.
+const DIARY_PERMISSIONS_POLICY =
+  'camera=(self), microphone=(self), geolocation=(), interest-cohort=(), browsing-topics=(), payment=(), usb=()';
+
 // Production only: a local `next start` over http must not pin localhost to https.
 const HSTS = isProd
   ? [
@@ -98,12 +102,16 @@ export default {
   skipTrailingSlashRedirect: true,
   async rewrites() {
     return {
-      // The diary page lives at the internal route /diary; on its host, `/`
-      // is that page. A config rewrite, not one from proxy.ts: Next treats a
+      // The diary's pages live at the internal routes /diary and
+      // /diary/record; on its host, `/` and `/record` are those pages. A
+      // config rewrite, not one from proxy.ts: Next treats a
       // proxy rewrite as external whenever the URL the proxy sees differs
       // from the one the server resolves against (on Vercel builds it trusts
       // the Host header and https), and an external rewrite loses the host.
-      beforeFiles: [{ source: '/', has: DIARY_HOSTS, destination: '/diary' }],
+      beforeFiles: [
+        { source: '/', has: DIARY_HOSTS, destination: '/diary' },
+        { source: '/record', has: DIARY_HOSTS, destination: '/diary/record' },
+      ],
       afterFiles: [
         {
           source: '/ingest/static/:path*',
@@ -173,7 +181,7 @@ export default {
           { key: 'X-Frame-Options', value: 'DENY' },
           { key: 'Cross-Origin-Opener-Policy', value: 'same-origin' },
           { key: 'Cross-Origin-Resource-Policy', value: 'same-origin' },
-          { key: 'Permissions-Policy', value: PERMISSIONS_POLICY },
+          { key: 'Permissions-Policy', value: DIARY_PERMISSIONS_POLICY },
           ...HSTS,
         ],
       },

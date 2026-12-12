@@ -57,6 +57,32 @@ test('the CMS carries the same Permissions-Policy as the public site', async () 
   }
 });
 
+const SITE_PERMISSIONS =
+  'camera=(), microphone=(), geolocation=(), interest-cohort=(), browsing-topics=(), payment=(), usb=()';
+const DIARY_PERMISSIONS =
+  'camera=(self), microphone=(self), geolocation=(), interest-cohort=(), browsing-topics=(), payment=(), usb=()';
+
+test('the camera and microphone open on the diary host alone', async () => {
+  for (const host of [SITE_HOST, 'example.test']) {
+    for (const path of ['/', '/record', '/keystatic']) {
+      assert.equal(
+        (await headersFor(path, host)).get('permissions-policy'),
+        SITE_PERMISSIONS,
+        `${host}${path}`
+      );
+    }
+  }
+  for (const host of [DIARY_HOST, 'diary.localhost:3000']) {
+    for (const path of ['/', '/record', '/api/diary/files/x']) {
+      assert.equal(
+        (await headersFor(path, host)).get('permissions-policy'),
+        DIARY_PERMISSIONS,
+        `${host}${path}`
+      );
+    }
+  }
+});
+
 test('every page isolates its browsing context from cross-origin openers', async () => {
   for (const path of ['/', '/blog/x', '/whisper', '/keystatic', '/auth/keystatic']) {
     assert.equal(
@@ -142,4 +168,29 @@ test('on the diary host, and only there, `/` is the diary page before any file r
   }
   assert.equal(applies(diary[0], '/', SITE_HOST), false);
   assert.equal(applies(diary[0], '/', `x${DIARY_HOST}`), false);
+});
+
+test('on the diary host, and only there, `/record` is the record page', async () => {
+  const { rewrites } = await loadCustomRoutes({ ...nextConfig });
+  const all: RewriteRoute[] = [
+    ...rewrites.beforeFiles,
+    ...rewrites.afterFiles,
+    ...rewrites.fallback,
+  ].map((r: object) => buildCustomRoute('rewrite', r, '', false));
+  const record = rewrites.beforeFiles
+    .map((r: object) => buildCustomRoute('rewrite', r, '', false) as RewriteRoute)
+    .filter((r: RewriteRoute) => r.destination === '/diary/record');
+  assert.equal(record.length, 1);
+  for (const host of [DIARY_HOST, 'diary.localhost:3000']) {
+    assert.equal(applies(record[0], '/record', host), true, host);
+    assert.equal(applies(record[0], '/record/x', host), false, host);
+    assert.equal(applies(record[0], '/', host), false, host);
+  }
+  for (const host of [SITE_HOST, `x${DIARY_HOST}`]) {
+    assert.equal(
+      all.some((r) => applies(r, '/record', host)),
+      false,
+      `${host}/record is rewritten`
+    );
+  }
 });

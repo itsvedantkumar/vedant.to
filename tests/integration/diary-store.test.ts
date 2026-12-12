@@ -767,5 +767,85 @@ describe(
         ].sort()
       );
     });
+
+    test('a video part keeps its kind through claim, drop, trash and purge, bytes exact', async () => {
+      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
+      const now = Date.now();
+      for (const [c, b] of [
+        ['p', 100],
+        ['q', 200],
+        ['d', 400],
+      ] as const) {
+        const part = { b, t: 'video/mp4' as const, w: 0, h: 0, at: now, k: 'v' as const };
+        assert.equal(await store.addPendingPhoto(id(c), part, AGENT), 'added');
+      }
+      // `k` goes last, so the scripts still see `{"v":1,"e":null` and `"b":`.
+      assert.equal(
+        await local.raw.send(['HGET', 'diary:photos', id('p')]),
+        `{"v":1,"e":null,"b":100,"t":"video/mp4","w":0,"h":0,"at":${now},"k":"v"}`
+      );
+      assert.equal(await bytesAt('diary:photo-bytes'), 700);
+
+      // Dropped: gone in full, its bytes and budget with it.
+      assert.equal(await store.dropPendingPhoto(id('d'), AGENT), true);
+      assert.equal(await local.raw.send(['HEXISTS', 'diary:photos', id('d')]), 0);
+      assert.equal(await bytesAt('diary:photo-bytes'), 300);
+      assert.deepEqual(
+        (
+          (await local.raw.send([
+            'ZRANGE',
+            `diary:photo-budget:${AGENT}`,
+            '0',
+            '-1',
+          ])) as string[]
+        ).sort(),
+        [`${id('p')}:100`, `${id('q')}:200`]
+      );
+
+      // Claimed, in order: `e` set, `k` kept.
+      assert.equal(
+        await store.addEntry(id('a'), 1_000, sealed('a'), [id('q'), id('p')]),
+        'added'
+      );
+      assert.equal(
+        await local.raw.send(['HGET', 'diary:photos', id('p')]),
+        `{"v":1,"e":"${id('a')}","b":100,"t":"video/mp4","w":0,"h":0,"at":${now},"k":"v"}`
+      );
+      assert.equal((await store.livePhoto(id('q')))?.k, 'v');
+      assert.equal(
+        await local.raw.send(['HGET', 'diary:entry-photos', id('a')]),
+        `${id('q')} ${id('p')}`
+      );
+
+      // Trashed: both parts' bytes move from the cap to the trash.
+      assert.equal(await store.deleteEntry(id('a')), true);
+      assert.equal(await bytesAt('diary:photo-bytes'), 0);
+      assert.equal(await bytesAt('diary:photo-trash-bytes'), 300);
+      assert.equal((await record(id('p'))).k, 'v');
+
+      // Purged 31 days on: forgotten, the trash count back to 0.
+      const longAgo = String(now - 31 * 24 * HOUR);
+      await local.raw.send([
+        'ZADD',
+        'diary:photo-trash',
+        longAgo,
+        id('p'),
+        longAgo,
+        id('q'),
+      ]);
+      const stale = await store.stalePhotos(now, 100, { trash: true });
+      assert.deepEqual(stale.sort(), [id('p'), id('q')].sort());
+      assert.equal(await store.purgePhotos(stale, now), 2);
+      assert.equal(await local.raw.send(['HLEN', 'diary:photos']), 0);
+      assert.equal(await bytesAt('diary:photo-bytes'), 0);
+      assert.equal(await bytesAt('diary:photo-trash-bytes'), 0);
+    });
+
+    test('the room is the bytes counted toward the 8 GiB cap', async () => {
+      assert.deepEqual(await store.photoRoom(), { used: 0, max: 8 * 1024 ** 3 });
+      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
+      await store.addPendingPhoto(id('p'), photo(123), AGENT);
+      assert.deepEqual(await store.photoRoom(), { used: 123, max: 8 * 1024 ** 3 });
+    });
   }
 );
