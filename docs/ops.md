@@ -21,7 +21,10 @@ The diary ([docs/diary.md](diary.md)) rides on the same Worker. The backup run, 
 tarball, calls `POST <DIARY_URL>/api/diary/backup` with `DIARY_BACKUP_TOKEN`; the app writes
 the encrypted export to `backups/diary-YYYY-MM-DD.json` and the Worker prunes those by the
 same rule (newest 7 always kept). A non-200 is a failure line (`diary: HTTP <status>`) and
-one alert. The health run fetches the diary host's `/` without following redirects and fails
+one alert. When the backup was stored and `DIARY_MIRROR` is `1` (from `diaryMirror` in
+`site.config.mjs`), the run then calls `POST <DIARY_URL>/api/diary/mirror` to copy the export
+and every entry file to Backblaze B2, repeating while files are pending and some were copied,
+at most 5 calls of 70 s (see [Second copy](diary.md#second-copy)). The health run fetches the diary host's `/` without following redirects and fails
 unless it is 200 with an `x-robots-tag` containing `noindex`. Unset `DIARY_URL` skips both;
 an unset token skips only the backup.
 
@@ -86,6 +89,14 @@ other URL in the payload is left out), and what to do (forward the mail to a cod
 CMS change and save again). A failed deploy together with a failing route keeps the
 `health check failing` wording with every line listed.
 
+The mirror adds these failure lines, each with the one backup-failed mail: `diary mirror: HTTP <status>`
+(the body is never read), `diary mirror: bad response` (counts that are not non-negative
+integers), `diary mirror: <error name>` (the call itself threw, for example a timeout) and
+`diary mirror: <n> files not copied (<error>)` (pending or failed files after the last call;
+the bracket holds an error name only when it is a plain name). With `DIARY_MIRROR=1` a missing
+or broken mirror config is a failure line, never silence; a fork without Backblaze sets
+`diaryMirror: false`.
+
 Pruning never runs on a day the snapshot failed, so a fetch that keeps failing cannot age every
 copy out; the backup-failed email fires instead.
 
@@ -145,7 +156,9 @@ npx --yes wrangler@4.169.1 tail --config ops/worker/wrangler.generated.jsonc
 Each run logs one JSON line, `{"job": "backup", ...}`, `{"job": "health", ...}` or, per
 accepted webhook delivery, `{"job": "deploy-webhook", ...}`, with enough in it to see what
 happened without re-running the job: bytes written, objects pruned, mirrored and still
-pending, which checks failed, or which deploy state arrived.
+pending, which checks failed, or which deploy state arrived. The backup line's `diaryMirror`
+is `"not configured"` when the switch is off, else `{ files, copied, bytes, pending, failed,
+calls }`; a clean night shows `"pending":0` and an empty `failures`.
 
 ## Secrets
 
@@ -164,6 +177,14 @@ A sensitive value cannot be read back from Vercel; keep any value you will need 
 whisper quiz, the redacted-lines map) in a password manager. The ops Worker's secrets are
 `RESEND_API_KEY`, `GITHUB_WEBHOOK_SECRET` and `DIARY_BACKUP_TOKEN` (see [Deploy](#deploy)).
 `DIARY_BACKUP_TOKEN` must equal the Vercel Production value of the same name.
+
+The diary's second copy adds five Vercel Production variables: `DIARY_MIRROR_ENDPOINT`,
+`DIARY_MIRROR_REGION`, `DIARY_MIRROR_BUCKET`, `DIARY_MIRROR_KEY_ID` and
+`DIARY_MIRROR_APPLICATION_KEY` (the last two are the add-only key, catalog entries
+`vedant-to-diary-mirror-key-id` and `vedant-to-diary-mirror-application-key`). The Mac's read
+key is `vedant-to-diary-mirror-read-key-id` and `vedant-to-diary-mirror-read-application-key`.
+`scripts/diary-mirror-setup.mjs` makes both keys. Rotate the site's key like any app secret
+above.
 
 ## Redacted lines (/sidequests)
 

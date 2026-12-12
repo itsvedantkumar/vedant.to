@@ -165,6 +165,11 @@ openssl rand -hex 32
 | `R2_BACKUP_BUCKET_NAME`                 | Production          | Diary photos, audio and nightly diary export; also `ops:deploy`      | `<backup-bucket>`                                                  |
 | `R2_ENDPOINT`                           | Never               | Tests only: the diary e2e's local fake                               | Unset.                                                             |
 | `DIARY_BACKUP_TOKEN`                    | Production          | Nightly diary backup (the backup route answers 503 without it)       | `openssl rand -hex 32`. Same value as the ops Worker secret.       |
+| `DIARY_MIRROR_ENDPOINT`                 | Production          | Optional: the diary's second copy on Backblaze B2 (step 9)           | The bucket's S3 endpoint, from `diary-mirror-setup.mjs`.           |
+| `DIARY_MIRROR_REGION`                   | Production          | As above                                                             | The region the script prints.                                      |
+| `DIARY_MIRROR_BUCKET`                   | Production          | As above                                                             | The bucket name.                                                   |
+| `DIARY_MIRROR_KEY_ID`                   | Production          | As above                                                             | The add-only key's ID (`diary-mirror-write`).                      |
+| `DIARY_MIRROR_APPLICATION_KEY`          | Production          | As above                                                             | That key's secret.                                                 |
 | `WHISPER_TOKEN_SECRET`                  | Production          | `/whisper`                                                           | `openssl rand -hex 32`                                             |
 | `WHISPER_QUIZ`                          | Production          | `/whisper` (503 if unset or malformed)                               | JSON, format in `.env.example`. Keep a copy in a password manager. |
 | `WHISPER_BUCKET_NAME`                   | Production          | `/whisper` (503 without it). Not backed up.                          | `<whisper-bucket>`                                                 |
@@ -277,6 +282,14 @@ whisper bucket is not backed up. Restore steps are in `README.md`, "Recovery".
 
 - `/whisper`: set its variables (step 4), redeploy.
 - `/sidequests`: add lines with the runbook in `docs/ops.md` ("Redacted lines").
+- The diary's second copy on Backblaze B2: create a Backblaze account, generate its master
+  application key, then run `node scripts/diary-mirror-setup.mjs <bucket-name> <out.env>` with
+  `B2_MASTER_KEY_ID` and `B2_MASTER_APPLICATION_KEY` set. It makes the bucket and two keys (one
+  adds files, one reads) and writes them to a new file outside any git checkout. Set the five
+  `DIARY_MIRROR_*` variables (step 4) with the add-only key, redeploy, and keep the read key in
+  your password manager. A fork that skips this sets `diaryMirror: false` in
+  `site.config.mjs`, or the Worker mails a failure every night. Details: `docs/diary.md`,
+  "Second copy".
 - Branch protection on `main` requiring the `Vercel` check. The CMS commits straight to
   `main`, so leave admins out of enforcement.
 

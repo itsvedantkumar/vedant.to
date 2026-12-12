@@ -141,32 +141,33 @@ flowchart TD
 
 ## What is stored
 
-| Key                          | Holds                                                                                                                                     | Readable by the server            |
-| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------- |
-| `diary:entries`              | entry id → `{iv, ct, a}`                                                                                                                  | ciphertext; instant `a`           |
-| `diary:timeline`             | entry ids scored by instant                                                                                                               | instants                          |
-| `diary:bytes`                | total ciphertext bytes, for the size cap                                                                                                  | a number                          |
-| `diary:keys`                 | passkey credential hash → wrapped data key                                                                                                | wraps only                        |
-| `diary:recovery`             | data key wrapped to the recovery public key                                                                                               | wrap only                         |
-| `diary:manage`               | SHA-256 of the manage proof                                                                                                               | a hash                            |
-| `diary:creds`                | diary passkeys: credential id, public key, label, created                                                                                 | yes (no secrets)                  |
-| `diary:cred-state`           | per passkey: signature counter, last use, suspended                                                                                       | yes                               |
-| `diary:cred-cids`            | credential hash → id of each current passkey                                                                                              | yes                               |
-| `diary:setup:<hash>`         | a setup code's expiry, 10 minutes                                                                                                         | a hash of the code                |
-| `diary:agents`               | agent id → secret hash, wrapped data key, name, time zone, at                                                                             | name and time zone; wrap and hash |
-| `diary:agent-used`           | agent id → last use                                                                                                                       | yes                               |
-| `diary:agent-kept`           | agent id → when the owner last chose `keep`                                                                                               | yes                               |
-| `diary:photos`               | photo, audio or video-part id → entry id, stored bytes, type, width, height (0 for audio and video), at, `k` (`"v"` on a video part only) | yes (no image, sound or picture)  |
-| `diary:entry-photos`         | entry id → its photo, audio and video-part ids, so a delete finds them                                                                    | yes                               |
-| `diary:photo-pending`        | uploaded files not yet in an entry; purged after 65 minutes by the next save or the nightly run                                           | yes                               |
-| `diary:photo-trash`          | files of deleted entries (purged after 30 days)                                                                                           | yes                               |
-| `diary:photo-bytes`          | stored photo, audio and video bytes, for the size cap (trash not counted)                                                                 | a number                          |
-| `diary:photo-trash-bytes`    | bytes of trashed files                                                                                                                    | a number                          |
-| `diary:photo-budget:<agent>` | files a connection stored in the last 24 hours, with sizes                                                                                | ids and sizes                     |
-| `diary:photo-budget:owner`   | the same for the owner's own page (video parts and first frames); agent ids are 16 characters, so none collides                           | ids and sizes                     |
-| R2 `diary/photos/<id>`       | the photo, `iv ‖ AES-GCM ciphertext`, bound to `diary/photo/v1\|<id>`                                                                     | ciphertext only                   |
-| R2 `diary/photos/<id>`       | an audio file, `iv ‖ AES-GCM ciphertext`, bound to `diary/audio/v1\|<id>`                                                                 | ciphertext only                   |
-| R2 `diary/photos/<id>`       | one part of a video, `iv ‖ AES-GCM ciphertext`, bound to `diary/video/v1\|<id>`                                                           | ciphertext only                   |
+| Key                                                 | Holds                                                                                                                                     | Readable by the server            |
+| --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------- |
+| `diary:entries`                                     | entry id → `{iv, ct, a}`                                                                                                                  | ciphertext; instant `a`           |
+| `diary:timeline`                                    | entry ids scored by instant                                                                                                               | instants                          |
+| `diary:bytes`                                       | total ciphertext bytes, for the size cap                                                                                                  | a number                          |
+| `diary:keys`                                        | passkey credential hash → wrapped data key                                                                                                | wraps only                        |
+| `diary:recovery`                                    | data key wrapped to the recovery public key                                                                                               | wrap only                         |
+| `diary:manage`                                      | SHA-256 of the manage proof                                                                                                               | a hash                            |
+| `diary:creds`                                       | diary passkeys: credential id, public key, label, created                                                                                 | yes (no secrets)                  |
+| `diary:cred-state`                                  | per passkey: signature counter, last use, suspended                                                                                       | yes                               |
+| `diary:cred-cids`                                   | credential hash → id of each current passkey                                                                                              | yes                               |
+| `diary:setup:<hash>`                                | a setup code's expiry, 10 minutes                                                                                                         | a hash of the code                |
+| `diary:agents`                                      | agent id → secret hash, wrapped data key, name, time zone, at                                                                             | name and time zone; wrap and hash |
+| `diary:agent-used`                                  | agent id → last use                                                                                                                       | yes                               |
+| `diary:agent-kept`                                  | agent id → when the owner last chose `keep`                                                                                               | yes                               |
+| `diary:photos`                                      | photo, audio or video-part id → entry id, stored bytes, type, width, height (0 for audio and video), at, `k` (`"v"` on a video part only) | yes (no image, sound or picture)  |
+| `diary:entry-photos`                                | entry id → its photo, audio and video-part ids, so a delete finds them                                                                    | yes                               |
+| `diary:photo-pending`                               | uploaded files not yet in an entry; purged after 65 minutes by the next save or the nightly run                                           | yes                               |
+| `diary:photo-trash`                                 | files of deleted entries (purged after 30 days)                                                                                           | yes                               |
+| `diary:photo-bytes`                                 | stored photo, audio and video bytes, for the size cap (trash not counted)                                                                 | a number                          |
+| `diary:photo-trash-bytes`                           | bytes of trashed files                                                                                                                    | a number                          |
+| `diary:photo-budget:<agent>`                        | files a connection stored in the last 24 hours, with sizes                                                                                | ids and sizes                     |
+| `diary:photo-budget:owner`                          | the same for the owner's own page (video parts and first frames); agent ids are 16 characters, so none collides                           | ids and sizes                     |
+| R2 `diary/photos/<id>`                              | the photo, `iv ‖ AES-GCM ciphertext`, bound to `diary/photo/v1\|<id>`                                                                     | ciphertext only                   |
+| R2 `diary/photos/<id>`                              | an audio file, `iv ‖ AES-GCM ciphertext`, bound to `diary/audio/v1\|<id>`                                                                 | ciphertext only                   |
+| R2 `diary/photos/<id>`                              | one part of a video, `iv ‖ AES-GCM ciphertext`, bound to `diary/video/v1\|<id>`                                                           | ciphertext only                   |
+| B2 `backups/diary-<date>.json`, `diary/photos/<id>` | the second copy: the same objects under the same keys, byte for byte (see Second copy)                                                    | ciphertext only                   |
 
 The server can see how many entries exist, when each is dated and how long each is, how
 many photos, audio files and video parts each has with their type and size (and a photo's dimensions; no duration, no file name), the passkeys' metadata and the
@@ -177,18 +178,20 @@ one request that stores it. The owner's own recordings are sealed in the browser
 
 ## Threat model
 
-| Who                                         | What they get                                                                                                      |
-| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| Someone who copies the database or a backup | ciphertext, dates and sizes; no text, no photos, no audio, no video, no photo locations                            |
-| Someone watching the network                | nothing (HTTPS only, HSTS)                                                                                         |
-| A script on the main site or a subdomain    | nothing: the diary's passkeys answer only the diary host                                                           |
-| A stolen diary session cookie               | the ciphertext list, for up to 12 hours; cannot delete, add passkeys or agents                                     |
-| A stolen CMS login, after setup             | nothing in the diary                                                                                               |
-| A leaked agent link                         | read and write of the last 30 days' text (never photos, audio or video), within the limits below, until turned off |
-| Someone who can read Vercel request logs    | the URL form of an agent link (see below)                                                                          |
-| Someone who can deploy code to the site     | everything a browser or agent request decrypts afterwards: not protected against                                   |
-| The host of a photo, audio or video link    | that our server downloaded it, and from which address                                                              |
-| A page on the main site                     | no camera or microphone: the permission is granted on the diary host only                                          |
+| Who                                                | What they get                                                                                                      |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Someone who copies the database or a backup        | ciphertext, dates and sizes; no text, no photos, no audio, no video, no photo locations                            |
+| Someone watching the network                       | nothing (HTTPS only, HSTS)                                                                                         |
+| A script on the main site or a subdomain           | nothing: the diary's passkeys answer only the diary host                                                           |
+| A stolen diary session cookie                      | the ciphertext list, for up to 12 hours; cannot delete, add passkeys or agents                                     |
+| A stolen CMS login, after setup                    | nothing in the diary                                                                                               |
+| A leaked agent link                                | read and write of the last 30 days' text (never photos, audio or video), within the limits below, until turned off |
+| Someone who can read Vercel request logs           | the URL form of an agent link (see below)                                                                          |
+| Someone who can deploy code to the site            | everything a browser or agent request decrypts afterwards: not protected against                                   |
+| The host of a photo, audio or video link           | that our server downloaded it, and from which address                                                              |
+| A page on the main site                            | no camera or microphone: the permission is granted on the diary host only                                          |
+| Someone with the site's B2 key (a Vercel env leak) | nothing to read, nothing to delete: the key can only list and add files                                            |
+| Someone with the Mac's B2 read key                 | the ciphertext of the second copy; cannot write or delete                                                          |
 
 The URL form of an agent link (`/api/diary/mcp/<id>.<secret>`) is in Vercel's request logs
 for as long as the plan keeps them; today only the owner can read them and no log drain
@@ -401,56 +404,63 @@ current passkey that holds a wrap of the data key.
 Two code reviews and three security audits attacked the diary. Each of these is covered by a
 test (unit, real-Redis integration, or browser e2e):
 
-| Attack                                                                                   | Result                                                                                                                                                             |
-| ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| A blog page asks the passkey for the diary's PRF output                                  | impossible: rpID is the diary host                                                                                                                                 |
-| Stolen session adds its own passkey, links a fake key, removes the owner's               | 401 `proof required` at step one                                                                                                                                   |
-| Removed passkey's session keeps working                                                  | 401 `locked`                                                                                                                                                       |
-| Stale or ownerless wrap lets the last real passkey be removed                            | 409 `last linked`                                                                                                                                                  |
-| CMS-login holder plants a second passkey before setup, or fills the slots                | each setup replaces the last                                                                                                                                       |
-| Setup code reused, expired or used after creation                                        | refused                                                                                                                                                            |
-| Wrong, short, long or lowercase backup token                                             | 401, no Redis call                                                                                                                                                 |
-| Unknown, wrong or turned-off agent link                                                  | the same 404, constant time                                                                                                                                        |
-| Agent link from a browser page (any Origin)                                              | 403                                                                                                                                                                |
-| One oversized entry to break reads and backups                                           | refused before storage                                                                                                                                             |
-| Entries at the same instant to burn Redis commands                                       | one script call each                                                                                                                                               |
-| `/diary`, `/keystatic`, `/ingest`, encoded-slash paths on the diary host                 | 404                                                                                                                                                                |
-| Diary paths on the main site                                                             | 404                                                                                                                                                                |
-| A photo link to a private address, or one that redirects there                           | refused before connecting                                                                                                                                          |
-| A photo link that swaps its DNS answer between check and connect                         | connects only to the checked address                                                                                                                               |
-| Oversized, endless or non-image photo downloads and uploads                              | refused (25 MB, 15 s, 4 MB, type sniffed)                                                                                                                          |
-| An agent asks for a photo's bytes                                                        | impossible: reads give a count                                                                                                                                     |
-| A deleted entry's photo through the photo route                                          | 404                                                                                                                                                                |
-| A 34-byte image that decodes to 16000 × 16000 pixels                                     | refused before decoding                                                                                                                                            |
-| A stranger, a CMS session or an agent token fetches audio                                | the audio route answers 401 without the diary session                                                                                                              |
-| An agent asks for audio back                                                             | impossible: reads give a count; GET on the upload path is 405                                                                                                      |
-| Non-audio bytes sent as audio; oversized or endless audio                                | refused (415 by sniffed type; 25 MB, 15 s, 4 MB)                                                                                                                   |
-| An audio link to a private address, or one that redirects there                          | the same checks as a photo link                                                                                                                                    |
-| One link fills storage with audio to lock the owner out                                  | audio counts in the 60 an hour, the 1 GiB a day and the 8 GiB cap                                                                                                  |
-| A deleted entry's audio through the audio route                                          | 404 at once; purged after 30 days like photos                                                                                                                      |
-| Plain audio at rest                                                                      | R2 holds ciphertext bound to `diary/audio/v1\|<id>`                                                                                                                |
-| Decrypted audio outliving the lock                                                       | playback stopped and blob URLs revoked on lock                                                                                                                     |
-| A photo id used as audio, or the reverse                                                 | refused by record type; the two bound labels differ                                                                                                                |
-| A crafted container that hangs or crashes the sniffer                                    | bounded, never throws; no decoder runs on the server                                                                                                               |
-| HTML or script disguised as audio                                                        | must sniff as a known container; served only as ciphertext                                                                                                         |
-| A failed store leaving bytes that count against the owner                                | record, pending entry, byte count and budget rolled back, even with R2 down                                                                                        |
-| One link fills photo storage to lock the owner out                                       | 1 GiB a day per link; deleted and stale photos free space at once                                                                                                  |
-| A stranger, a CMS session, an agent link or a stolen cookie writes a video part or entry | 404 off host, 401 `locked`, 401 `proof required`, 403 `bad proof` (`tests/diary-routes.test.ts`)                                                                   |
-| Another site posts a recording through the owner's browser                               | exact `Origin`, an `application/octet-stream` body no form can send, a custom header (`tests/diary-routes.test.ts`)                                                |
-| An oversized or endless upload body                                                      | 411 without a length, 413 at 4 MiB, reading stops at the cap (`tests/diary-routes.test.ts`)                                                                        |
-| Filling storage with recordings, or a runaway page                                       | 8 GiB cap, 1 GiB a day for the owner, unclaimed parts purged after 65 minutes (`tests/diary-routes.test.ts`, `tests/integration/diary-store.test.ts`)              |
-| Overwriting a stored part by reusing its id                                              | 409 `exists` before any R2 write; the object is unchanged (`tests/diary-routes.test.ts`, `tests/diary-file-store.test.ts`)                                         |
-| An oversized entry, or a time in the future that pins it to the top                      | 8 000-byte body; a later time is stored as the server's now (`tests/diary-routes.test.ts`)                                                                         |
-| Claiming files that are not waiting, or one twice                                        | 409 `files expired`; a repeated id is a 400 (`tests/diary-routes.test.ts`)                                                                                         |
-| An agent or stranger reads video                                                         | video route needs the diary session; agents get `(1 video)` (`tests/diary-routes.test.ts`, `tests/diary-mcp.test.ts`)                                              |
-| A photo or audio id through the video route, or the reverse                              | 404 by the record's kind; three different bound labels (`tests/diary-routes.test.ts`, `tests/diary-photo-crypto.test.ts`)                                          |
-| A deleted or unclaimed video part through the video route                                | 404 (`tests/diary-routes.test.ts`)                                                                                                                                 |
-| A video link to a private address, a huge or endless file, a non-video                   | the photo link checks, 25 MB, 15 s, sniffed type (`tests/diary-mcp.test.ts`, `tests/diary-audio.test.ts`)                                                          |
-| One link fills storage with video                                                        | 60 files an hour, 1 GiB a day, the 8 GiB cap (`tests/diary-mcp.test.ts`)                                                                                           |
-| The public site gains camera access, or the diary gains analytics                        | `camera=(self), microphone=(self)` on the diary host only; the site's header is unchanged; CSP unchanged (`tests/security-headers.test.ts`, `tests/proxy.test.ts`) |
-| Camera or decrypted video outliving a lock                                               | tracks stopped and blob URLs revoked on lock (`tests/e2e/diary.test.ts`)                                                                                           |
-| Plain video at rest or in a log                                                          | sealed in the browser (owner) or in the request (agent); R2 and Redis hold ciphertext (`tests/e2e/diary.test.ts`)                                                  |
-| Impossible dates (`2026-02-30`), far-future ranges                                       | refused or handled                                                                                                                                                 |
+| Attack                                                                                   | Result                                                                                                                                                                                                                |
+| ---------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A blog page asks the passkey for the diary's PRF output                                  | impossible: rpID is the diary host                                                                                                                                                                                    |
+| Stolen session adds its own passkey, links a fake key, removes the owner's               | 401 `proof required` at step one                                                                                                                                                                                      |
+| Removed passkey's session keeps working                                                  | 401 `locked`                                                                                                                                                                                                          |
+| Stale or ownerless wrap lets the last real passkey be removed                            | 409 `last linked`                                                                                                                                                                                                     |
+| CMS-login holder plants a second passkey before setup, or fills the slots                | each setup replaces the last                                                                                                                                                                                          |
+| Setup code reused, expired or used after creation                                        | refused                                                                                                                                                                                                               |
+| Wrong, short, long or lowercase backup token                                             | 401, no Redis call                                                                                                                                                                                                    |
+| Unknown, wrong or turned-off agent link                                                  | the same 404, constant time                                                                                                                                                                                           |
+| Agent link from a browser page (any Origin)                                              | 403                                                                                                                                                                                                                   |
+| One oversized entry to break reads and backups                                           | refused before storage                                                                                                                                                                                                |
+| Entries at the same instant to burn Redis commands                                       | one script call each                                                                                                                                                                                                  |
+| `/diary`, `/keystatic`, `/ingest`, encoded-slash paths on the diary host                 | 404                                                                                                                                                                                                                   |
+| Diary paths on the main site                                                             | 404                                                                                                                                                                                                                   |
+| A photo link to a private address, or one that redirects there                           | refused before connecting                                                                                                                                                                                             |
+| A photo link that swaps its DNS answer between check and connect                         | connects only to the checked address                                                                                                                                                                                  |
+| Oversized, endless or non-image photo downloads and uploads                              | refused (25 MB, 15 s, 4 MB, type sniffed)                                                                                                                                                                             |
+| An agent asks for a photo's bytes                                                        | impossible: reads give a count                                                                                                                                                                                        |
+| A deleted entry's photo through the photo route                                          | 404                                                                                                                                                                                                                   |
+| A 34-byte image that decodes to 16000 × 16000 pixels                                     | refused before decoding                                                                                                                                                                                               |
+| A stranger, a CMS session or an agent token fetches audio                                | the audio route answers 401 without the diary session                                                                                                                                                                 |
+| An agent asks for audio back                                                             | impossible: reads give a count; GET on the upload path is 405                                                                                                                                                         |
+| Non-audio bytes sent as audio; oversized or endless audio                                | refused (415 by sniffed type; 25 MB, 15 s, 4 MB)                                                                                                                                                                      |
+| An audio link to a private address, or one that redirects there                          | the same checks as a photo link                                                                                                                                                                                       |
+| One link fills storage with audio to lock the owner out                                  | audio counts in the 60 an hour, the 1 GiB a day and the 8 GiB cap                                                                                                                                                     |
+| A deleted entry's audio through the audio route                                          | 404 at once; purged after 30 days like photos                                                                                                                                                                         |
+| Plain audio at rest                                                                      | R2 holds ciphertext bound to `diary/audio/v1\|<id>`                                                                                                                                                                   |
+| Decrypted audio outliving the lock                                                       | playback stopped and blob URLs revoked on lock                                                                                                                                                                        |
+| A photo id used as audio, or the reverse                                                 | refused by record type; the two bound labels differ                                                                                                                                                                   |
+| A crafted container that hangs or crashes the sniffer                                    | bounded, never throws; no decoder runs on the server                                                                                                                                                                  |
+| HTML or script disguised as audio                                                        | must sniff as a known container; served only as ciphertext                                                                                                                                                            |
+| A failed store leaving bytes that count against the owner                                | record, pending entry, byte count and budget rolled back, even with R2 down                                                                                                                                           |
+| One link fills photo storage to lock the owner out                                       | 1 GiB a day per link; deleted and stale photos free space at once                                                                                                                                                     |
+| A stranger, a CMS session, an agent link or a stolen cookie writes a video part or entry | 404 off host, 401 `locked`, 401 `proof required`, 403 `bad proof` (`tests/diary-routes.test.ts`)                                                                                                                      |
+| Another site posts a recording through the owner's browser                               | exact `Origin`, an `application/octet-stream` body no form can send, a custom header (`tests/diary-routes.test.ts`)                                                                                                   |
+| An oversized or endless upload body                                                      | 411 without a length, 413 at 4 MiB, reading stops at the cap (`tests/diary-routes.test.ts`)                                                                                                                           |
+| Filling storage with recordings, or a runaway page                                       | 8 GiB cap, 1 GiB a day for the owner, unclaimed parts purged after 65 minutes (`tests/diary-routes.test.ts`, `tests/integration/diary-store.test.ts`)                                                                 |
+| Overwriting a stored part by reusing its id                                              | 409 `exists` before any R2 write; the object is unchanged (`tests/diary-routes.test.ts`, `tests/diary-file-store.test.ts`)                                                                                            |
+| An oversized entry, or a time in the future that pins it to the top                      | 8 000-byte body; a later time is stored as the server's now (`tests/diary-routes.test.ts`)                                                                                                                            |
+| Claiming files that are not waiting, or one twice                                        | 409 `files expired`; a repeated id is a 400 (`tests/diary-routes.test.ts`)                                                                                                                                            |
+| An agent or stranger reads video                                                         | video route needs the diary session; agents get `(1 video)` (`tests/diary-routes.test.ts`, `tests/diary-mcp.test.ts`)                                                                                                 |
+| A photo or audio id through the video route, or the reverse                              | 404 by the record's kind; three different bound labels (`tests/diary-routes.test.ts`, `tests/diary-photo-crypto.test.ts`)                                                                                             |
+| A deleted or unclaimed video part through the video route                                | 404 (`tests/diary-routes.test.ts`)                                                                                                                                                                                    |
+| A video link to a private address, a huge or endless file, a non-video                   | the photo link checks, 25 MB, 15 s, sniffed type (`tests/diary-mcp.test.ts`, `tests/diary-audio.test.ts`)                                                                                                             |
+| One link fills storage with video                                                        | 60 files an hour, 1 GiB a day, the 8 GiB cap (`tests/diary-mcp.test.ts`)                                                                                                                                              |
+| The public site gains camera access, or the diary gains analytics                        | `camera=(self), microphone=(self)` on the diary host only; the site's header is unchanged; CSP unchanged (`tests/security-headers.test.ts`, `tests/proxy.test.ts`)                                                    |
+| Camera or decrypted video outliving a lock                                               | tracks stopped and blob URLs revoked on lock (`tests/e2e/diary.test.ts`)                                                                                                                                              |
+| Plain video at rest or in a log                                                          | sealed in the browser (owner) or in the request (agent); R2 and Redis hold ciphertext (`tests/e2e/diary.test.ts`)                                                                                                     |
+| Impossible dates (`2026-02-30`), far-future ranges                                       | refused or handled                                                                                                                                                                                                    |
+| The site's B2 key leaks and is used to read, delete or corrupt the second copy           | the key has no read or delete capability; an overwrite or hide makes a new version, the old one stays, and the next run copies the true bytes back (`tests/diary-mirror-setup.test.ts`, `tests/diary-mirror.test.ts`) |
+| The Mac's B2 read key leaks                                                              | ciphertext only; the key cannot write or delete (`tests/diary-mirror-setup.test.ts`)                                                                                                                                  |
+| A token holder loops `POST /api/diary/mirror` to burn quota                              | each call is capped at 60 s and costs one Redis command; the same token already triggers the heavier backup (`tests/diary-routes.test.ts`)                                                                            |
+| The mirror's config is removed or broken so the copy stops silently                      | with `diaryMirror` on, the route answers 503 and the Worker mails `diary mirror: HTTP 503` (`tests/ops-worker.test.ts`)                                                                                               |
+| Error text from B2 reaches a mail or log                                                 | only a counts body and an error name matching a fixed pattern travel; bodies are never read (`tests/ops-worker.test.ts`)                                                                                              |
+| A leaked agent link fills the second copy                                                | the 60 files an hour and 1 GiB a day caps hold; with no card, copying stops at the free 10 GB and the failure mail fires                                                                                              |
+| A stranger calls `POST /api/diary/mirror`                                                | 404 off the diary host; 401 before any store call; 503 when not configured; the body is counts only (`tests/diary-routes.test.ts`)                                                                                    |
 
 Passive checks of the live host: Mozilla Observatory A+ (130, 12 of 12), TLS 1.2 and 1.3
 only, zero third-party or analytics requests from the page.
@@ -469,14 +479,50 @@ only, zero third-party or analytics requests from the page.
 | Audio                                          | `lib/diary/audio.ts` (sniffer), `app/api/diary/audio/`, `app/api/diary/mcp/**/audio/`, `components/diary/audio.tsx`                                                                                                                                      |
 | Video                                          | `app/diary/record/`, `components/diary/recorder.tsx` (record screen), `lib/diary/video.ts` (cut, seal, upload), `components/diary/video.tsx` (timeline), `app/api/diary/{files,video,room}/`, `POST app/api/diary/entries/`, `lib/diary/agent.ts` (link) |
 | Nightly backup                                 | `app/api/diary/backup`, called by the ops Worker (`docs/ops.md`)                                                                                                                                                                                         |
+| Second copy                                    | `app/api/diary/mirror`, `lib/diary/mirror.ts`, `lib/mirror.ts`, `lib/mirror-client.mjs`, `lib/env.ts` (`diaryMirrorEnv`), called by the ops Worker; `scripts/diary-mirror-setup.mjs` (bucket and keys), `scripts/diary-mirror-pull.mjs` (restore)        |
 | Crypto                                         | `lib/diary/crypto.mjs` (WebCrypto, same code in the browser and on the server)                                                                                                                                                                           |
 | Storage                                        | `lib/diary/store.ts` (Upstash Redis, the diary's `diary:*` keys), `lib/diary/credentials.ts` (its passkeys)                                                                                                                                              |
 | Recovery                                       | `scripts/diary-recover.mjs`                                                                                                                                                                                                                              |
 | WhatsApp import (one-time, on the Mac)         | `scripts/whatsapp-diary.mjs`                                                                                                                                                                                                                             |
 
+## Second copy
+
+Every night, right after the export, the ops Worker calls `POST /api/diary/mirror` with the
+same bearer token as the backup (`DIARY_BACKUP_TOKEN`). The app lists the private backup
+bucket and a Backblaze B2 bucket, and copies to B2 every `backups/diary-YYYY-MM-DD.json` and
+every `diary/photos/<id>` of a record in `diary:photos` that is attached to an entry, live or
+in the trash, that B2 lacks or holds differently. Two objects are the same when their sizes
+are equal and, when both ETags are plain MD5, the ETags are equal. Keys are the same on both
+sides and only ciphertext moves. Uploads no entry claimed are not copied, and nothing is
+ever deleted from B2: the code has no delete call and the site's key has no such capability.
+Each call copies for 40 seconds, one object at a time, each uploaded whole with its MD5 checked;
+the Worker calls again while files are pending and some were copied, at most 5 calls a night.
+The answer is counts only: `files`, `copied`, `bytes`, `pending`, `failed`, `error`.
+
+Keys: `scripts/diary-mirror-setup.mjs` creates the bucket (private, no lifecycle rules) and two
+keys bound to it. The site's key (`diary-mirror-write`, Vercel env `DIARY_MIRROR_KEY_ID` and
+`DIARY_MIRROR_APPLICATION_KEY`) can list and add files, not read or delete. The Mac's key
+(`diary-mirror-read`, catalog entries `vedant-to-diary-mirror-read-key-id` and
+`vedant-to-diary-mirror-read-application-key`) can list and read, not write or delete. Only the
+owner, signed in on Backblaze's website, can delete.
+
+Decision: Backblaze B2 (region US East) as the second store; the Vercel app copies and the ops
+Worker only triggers and alerts. The switch is `diaryMirror` in `site.config.mjs`.
+
+Turned down:
+
+- The Worker copying: 50 subrequests a run is about 22 files, and one 5-minute video is 16 parts.
+- A private GitHub repo: not built for media, and the account's billing is locked.
+- A job on the Mac: it runs only when the Mac is awake.
+
+Consequences: the copy only grows. Deleted entries' files and every nightly export stay,
+every version is kept, and there are no lifecycle rules. The account has no card, so at the
+free 10 GB copying stops and the failure mail fires; raising the diary's storage cap means
+revisiting this.
+
 ## Backups
 
-The ops Worker calls `POST /api/diary/backup` nightly with `DIARY_BACKUP_TOKEN`. The app
+The second copy of the export and its files is in [Second copy](#second-copy). The ops Worker calls `POST /api/diary/backup` nightly with `DIARY_BACKUP_TOKEN`. The app
 writes the ciphertext export to `backups/diary-<date>.json` in the private backup bucket
 (`R2_BACKUP_BUCKET_NAME`); the Worker keeps 30 days (newest 7 always). The token can only
 trigger a backup; the response carries no diary data. A failed backup sends one alert.
@@ -509,6 +555,23 @@ Without any passkey, with the recovery key:
    noted `_video <id> not recovered_`. A video's first frame is not written. Files it can't
    find are counted, not fatal.
 3. Delete `/tmp/diary.json` and `/tmp/diary-photos/`.
+
+From the second copy on B2 instead of R2: pull with the read key, through `mcp__secrets_run`
+with the five `DIARY_MIRROR_*` mapped (endpoint, region and bucket as plain values,
+`DIARY_MIRROR_KEY_ID` and `DIARY_MIRROR_APPLICATION_KEY` to
+`vedant-to-diary-mirror-read-key-id` and `vedant-to-diary-mirror-read-application-key`):
+
+`node scripts/diary-mirror-pull.mjs <dest> [--date YYYY-MM-DD] [--entry <id>]...`
+
+It writes the newest export (or that of `--date`) to `<dest>/diary.json` and the files of
+every entry in it (or only the `--entry` ids) to `<dest>/photos/<id>`. `<dest>` must be
+absent or empty. It exits 1 when an object is missing and 2 on bad usage or an `--entry`
+with no files. Then run step 2 with
+`node scripts/diary-recover.mjs <dest>/diary.json <out> --photos <dest>/photos`.
+
+To erase one file from the second copy by hand: on Backblaze's website open Browse Files and
+the bucket, find `diary/photos/<id>`, turn on showing every version of the file, and delete
+every version. Nothing in the code can do it.
 
 ## WhatsApp import
 
