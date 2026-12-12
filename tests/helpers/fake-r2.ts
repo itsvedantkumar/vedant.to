@@ -1,15 +1,19 @@
 // An in-memory stand-in for the R2 S3 client (@/lib/r2's `r2`), installed
-// with setR2 from tests/fakes/r2.ts: PutObject, GetObject, DeleteObject and
-// DeleteObjects, keyed by bucket and key. GetObject of a missing key throws
-// NoSuchKey, as the SDK does. Writes can be made to fail (`putsFail`: every
-// PutObject throws a ServiceUnavailable error and stores nothing). Deletes can
-// be made to fail: all of them (`deletesFail`, as in an outage) or some keys
-// of a DeleteObjects batch (`refusedDeletes`, reported in its Errors as R2
-// does).
+// with setR2 from tests/fakes/r2.ts: PutObject, GetObject, ListObjectsV2,
+// DeleteObject and DeleteObjects, keyed by bucket and key. GetObject of a
+// missing key throws NoSuchKey, as the SDK does. ListObjectsV2 pages 1000 keys
+// at a time, sorted, each with its MD5 as a quoted ETag. Writes can be made to
+// fail (`putsFail`: every PutObject throws a ServiceUnavailable error and
+// stores nothing). Reads can be made to fail per object (`getsFail`: GetObject
+// throws InternalError). Deletes can be made to fail: all of them
+// (`deletesFail`, as in an outage) or some keys of a DeleteObjects batch
+// (`refusedDeletes`, reported in its Errors as R2 does).
+import { createHash } from 'node:crypto';
 import {
   DeleteObjectCommand,
   DeleteObjectsCommand,
   GetObjectCommand,
+  ListObjectsV2Command,
   PutObjectCommand,
 } from '@aws-sdk/client-s3';
 
@@ -18,7 +22,10 @@ export type FakePut = {
   Key: string;
   Body: string | Uint8Array;
   ContentType?: string;
+  ContentMD5?: string;
 };
+
+const PAGE = 1000;
 
 export class FakeR2 {
   objects = new Map<string, Uint8Array<ArrayBuffer>>();
@@ -32,6 +39,8 @@ export class FakeR2 {
   deletesFail = false;
   /** `bucket/key`s a DeleteObjects batch reports as not deleted. */
   refusedDeletes = new Set<string>();
+  /** `bucket/key`s whose GetObject throws an InternalError. */
+  getsFail = new Set<string>();
 
   reset(): void {
     this.objects.clear();
@@ -40,6 +49,7 @@ export class FakeR2 {
     this.putsFail = false;
     this.deletesFail = false;
     this.refusedDeletes.clear();
+    this.getsFail.clear();
   }
 
   /** The text of the object last put at `key`. */
@@ -65,7 +75,32 @@ export class FakeR2 {
       this.objects.set(`${input.Bucket}/${input.Key}`, body);
       return {};
     }
+    if (cmd instanceof ListObjectsV2Command) {
+      const { Bucket, Prefix = '', ContinuationToken } = cmd.input;
+      const keys = [...this.objects.keys()]
+        .filter((at) => at.startsWith(`${Bucket}/${Prefix}`))
+        .map((at) => at.slice(`${Bucket}/`.length))
+        .sort();
+      const start = ContinuationToken ? Number(ContinuationToken) : 0;
+      const page = keys.slice(start, start + PAGE);
+      const truncated = start + PAGE < keys.length;
+      return {
+        Contents: page.map((Key) => {
+          const body = this.objects.get(`${Bucket}/${Key}`) as Uint8Array;
+          const md5 = createHash('md5').update(body).digest('hex');
+          return { Key, ETag: `"${md5}"`, Size: body.length };
+        }),
+        KeyCount: page.length,
+        IsTruncated: truncated,
+        NextContinuationToken: truncated ? String(start + PAGE) : undefined,
+      };
+    }
     if (cmd instanceof GetObjectCommand) {
+      if (this.getsFail.has(`${cmd.input.Bucket}/${cmd.input.Key}`)) {
+        const err = new Error('fake r2: get failed');
+        err.name = 'InternalError';
+        throw err;
+      }
       const body = this.objects.get(`${cmd.input.Bucket}/${cmd.input.Key}`);
       if (!body) {
         const err = new Error('The specified key does not exist.');
