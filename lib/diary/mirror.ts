@@ -24,6 +24,12 @@ type Listed = { size: number; etag: string };
 const EXPORT_KEY = /^backups\/diary-\d{4}-\d{2}-\d{2}\.json$/;
 const PLAIN_MD5 = /^[0-9a-f]{32}$/;
 const SAFE_NAME = /^[A-Za-z0-9_.-]{1,64}$/;
+/**
+ * Objects copied at once. One at a time moved about 2.6 MB/s from Vercel to
+ * B2 (measured on production), under the 4 MB/s five 40 s calls need for a
+ * 1 GiB day; each object is held whole in memory, and files are at most 25 MiB.
+ */
+const COPIES_AT_ONCE = 3;
 
 /** Every object under `prefix`, by key, following continuation tokens. */
 async function list(
@@ -74,9 +80,9 @@ function same(a: Listed, b: Listed): boolean {
  * every nightly export, newest first, then the file of every id in `ids` (the
  * records an entry claims, live or in the trash), from `source` (R2) to
  * `target` (the mirror bucket) under the same key. Stateless: both stores are
- * listed, and what the target lacks or holds differently is copied, one
- * object at a time, until `deadline` (ms). It never deletes, and the target's
- * key could not.
+ * listed, and what the target lacks or holds differently is copied,
+ * COPIES_AT_ONCE objects at a time, until `deadline` (ms). It never deletes,
+ * and the target's key could not remove a stored version.
  *
  * A listing error throws. A failed read or upload is counted and the rest go
  * on; each object is written whole or not at all, so the next call picks up
@@ -110,8 +116,8 @@ export async function mirrorDiary(
   let bytes = 0;
   let failed = planted;
   let error: string | null = planted > 0 ? 'UnexpectedExport' : null;
-  for (const key of todo) {
-    if (Date.now() >= deadline) break;
+  let next = 0;
+  const copyOne = async (key: string) => {
     try {
       const got = await source.client.send(
         new GetObjectCommand({ Bucket: source.bucket, Key: key })
@@ -143,7 +149,12 @@ export async function mirrorDiary(
         error = SAFE_NAME.test(name) ? name : 'unknown';
       }
     }
-  }
+  };
+  // Each worker checks the deadline before it starts another object.
+  const worker = async () => {
+    while (next < todo.length && Date.now() < deadline) await copyOne(todo[next++]!);
+  };
+  await Promise.all(Array.from({ length: COPIES_AT_ONCE }, worker));
   return {
     files: wanted.length,
     copied,

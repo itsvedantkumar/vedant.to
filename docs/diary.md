@@ -498,7 +498,8 @@ ciphertext moves. Uploads no entry claimed are not copied, and nothing is ever d
 B2: the code has no delete call, and the site's key cannot remove a stored version. An export
 in B2 dated after R2's newest one counts as a failed file named `UnexpectedExport`, so it is
 mailed.
-Each call copies for 40 seconds, one object at a time, each uploaded whole with its MD5 checked;
+Each call starts copies for 40 seconds, three objects at a time (one at a time measured 2.6
+MB/s on production), each uploaded whole with its MD5 checked;
 the Worker calls again while files are pending and some were copied, at most 5 calls a night.
 The answer is counts only: `files`, `copied`, `bytes`, `pending`, `failed`, `error`.
 
