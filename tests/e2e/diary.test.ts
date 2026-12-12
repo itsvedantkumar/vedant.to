@@ -24,6 +24,8 @@
 // from Chrome's MediaRecorder and macOS's afconvert, WAV and MP3 built in
 // Node), each plays to its end, muted, and the lock, the idle lock and a delete
 // leave nothing playable behind. One more run makes the bucket refuse a write.
+// The nightly backup and second copy then run as the ops Worker calls them,
+// into a mirror bucket on the same S3 fake.
 // E2E_SCREENSHOTS=<dir> saves a PNG of each screen, light and dark (not
 // DIARY_*: tests/setup.mjs clears that prefix).
 import { after, afterEach, before, test, type TestContext } from 'node:test';
@@ -109,6 +111,8 @@ const SECOND = `second ${MARKER} <b>as typed</b>`;
 const AGENT = 'e2e agent';
 const SHOTS = process.env.E2E_SCREENSHOTS;
 const BUCKET = 'diary-e2e-backup';
+const MIRROR_BUCKET = 'mirror-bucket';
+const BACKUP_TOKEN = randomBytes(32).toString('hex');
 const PHOTO_W = 1200;
 const PHOTO_H = 900;
 const TOOLS = [
@@ -140,20 +144,58 @@ type FakeR2 = {
   stop(): void;
 };
 
+const escapeXml = (s: string) =>
+  s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+
 /**
- * The S3 calls the diary makes (PUT, GET, DELETE `/<bucket>/<key>`, path
- * style), in memory, so photos never reach Cloudflare. Signatures are not checked.
+ * The S3 calls the diary makes (PUT, GET, DELETE `/<bucket>/<key>`, and
+ * ListObjectsV2 as `GET /<bucket>?list-type=2&prefix=`, one page; path style),
+ * in memory, so photos never reach Cloudflare or Backblaze. Signatures are not
+ * checked; a PUT's Content-MD5, when sent, is, and its ETag is the MD5 of
+ * what it stored, as on R2 and B2.
  */
 async function startFakeR2(): Promise<FakeR2> {
   const objects = new Map<string, Buffer>();
   const fake = createServer(async (req, res) => {
-    const key = decodeURIComponent(
-      new URL(req.url ?? '/', 'http://r2').pathname.slice(1)
-    );
+    const url = new URL(req.url ?? '/', 'http://r2');
+    const key = decodeURIComponent(url.pathname.slice(1));
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk);
     const stored = objects.get(key);
-    if (req.method === 'PUT' && r2.putsFail) {
+    const body = Buffer.concat(chunks);
+    const sentMd5 = req.headers['content-md5'];
+    if (req.method === 'GET' && url.searchParams.get('list-type') === '2') {
+      const bucketName = key.replace(/\/$/, '');
+      const prefix = url.searchParams.get('prefix') ?? '';
+      const contents = [...objects]
+        .filter(([at]) => at.startsWith(`${bucketName}/${prefix}`))
+        .sort(([a], [b]) => (a < b ? -1 : 1))
+        .map(
+          ([at, bytes]) =>
+            `<Contents><Key>${escapeXml(at.slice(bucketName.length + 1))}</Key>` +
+            `<ETag>&quot;${createHash('md5').update(bytes).digest('hex')}&quot;</ETag>` +
+            `<Size>${bytes.length}</Size><StorageClass>STANDARD</StorageClass></Contents>`
+        );
+      res
+        .writeHead(200, { 'Content-Type': 'application/xml' })
+        .end(
+          '<?xml version="1.0" encoding="UTF-8"?>' +
+            '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">' +
+            `<Name>${escapeXml(bucketName)}</Name><Prefix>${escapeXml(prefix)}</Prefix>` +
+            `<KeyCount>${contents.length}</KeyCount><MaxKeys>1000</MaxKeys>` +
+            `<IsTruncated>false</IsTruncated>${contents.join('')}</ListBucketResult>`
+        );
+    } else if (
+      req.method === 'PUT' &&
+      sentMd5 !== undefined &&
+      sentMd5 !== createHash('md5').update(body).digest('base64')
+    ) {
+      res
+        .writeHead(400, { 'Content-Type': 'application/xml' })
+        .end(
+          '<?xml version="1.0" encoding="UTF-8"?><Error><Code>BadDigest</Code></Error>'
+        );
+    } else if (req.method === 'PUT' && r2.putsFail) {
       r2.failedPuts++;
       res
         .writeHead(503, { 'Content-Type': 'application/xml' })
@@ -161,8 +203,10 @@ async function startFakeR2(): Promise<FakeR2> {
           '<?xml version="1.0" encoding="UTF-8"?><Error><Code>ServiceUnavailable</Code></Error>'
         );
     } else if (req.method === 'PUT') {
-      objects.set(key, Buffer.concat(chunks));
-      res.writeHead(200, { ETag: '"e2e"' }).end();
+      objects.set(key, body);
+      res
+        .writeHead(200, { ETag: `"${createHash('md5').update(body).digest('hex')}"` })
+        .end();
     } else if (req.method === 'DELETE') {
       objects.delete(key);
       res.writeHead(204).end();
@@ -228,6 +272,12 @@ before(async () => {
     R2_SECRET_ACCESS_KEY: 'e2e',
     R2_BACKUP_BUCKET_NAME: BUCKET,
     R2_ENDPOINT: bucket.url,
+    DIARY_BACKUP_TOKEN: BACKUP_TOKEN,
+    DIARY_MIRROR_ENDPOINT: bucket.url,
+    DIARY_MIRROR_REGION: 'us-east-005',
+    DIARY_MIRROR_BUCKET: MIRROR_BUCKET,
+    DIARY_MIRROR_KEY_ID: 'e2e',
+    DIARY_MIRROR_APPLICATION_KEY: 'e2e',
   });
   origin = `http://${DIARY_DEV_HOST}:${port}`;
   browser = await launchBrowser();
@@ -2289,6 +2339,78 @@ test('a file the bucket cannot store is refused, and nothing of it is left', asy
   assert.deepEqual(await res.json(), { error: STORE_FAILED });
   assert.ok(bucket.failedPuts > asked, 'the bucket was never asked');
   assert.deepEqual(await state(), before);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+// --- Second copy ---------------------------------------------------------------
+
+test('the nightly backup and its second copy hold every claimed file, byte for byte, once', async () => {
+  const { context, page, errors } = await openDiary(true);
+  await unlock(page, errors, createButton(page));
+  const link = await connectAgent(page);
+  // The buckets outlive FLUSHALL: start them empty too.
+  bucket.objects.clear();
+  const agent = mcpClient(link);
+  await agent.initialize();
+  const jpeg = new Uint8Array(await makePhoto());
+  const upload = async () => {
+    const res = await fetch(`${link}/photos`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'image/jpeg' },
+      body: jpeg,
+    });
+    assert.equal(res.status, 201);
+    const uploaded: { photo: string } = await res.json();
+    return uploaded.photo;
+  };
+  // A live entry's photo, a deleted entry's photo (in the trash), and an
+  // upload no entry claimed.
+  const kept = await upload();
+  await saveEntry(agent, { text: 'kept', photos: [{ upload: kept }] });
+  const trashed = await upload();
+  const deleted = await saveEntry(agent, { text: 'gone', photos: [{ upload: trashed }] });
+  await agent.tool('delete_entry', { id: deleted });
+  const unclaimed = await upload();
+
+  const trigger = (path: string) =>
+    fetch(`${origin}${path}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${BACKUP_TOKEN}` },
+    });
+  const backup = await trigger('/api/diary/backup');
+  assert.equal(backup.status, 200);
+  const { key }: { key: string } = await backup.json();
+
+  const copied = [key, `diary/photos/${kept}`, `diary/photos/${trashed}`];
+  const source = (k: string) => bucket.objects.get(`${BUCKET}/${k}`);
+  const first = await trigger('/api/diary/mirror');
+  assert.equal(first.status, 200);
+  assert.deepEqual(await first.json(), {
+    files: 3,
+    copied: 3,
+    bytes: copied.reduce((sum, k) => sum + (source(k)?.length ?? 0), 0),
+    pending: 0,
+    failed: 0,
+    error: null,
+  });
+  const mirrored = [...bucket.objects.keys()]
+    .filter((at) => at.startsWith(`${MIRROR_BUCKET}/`))
+    .sort();
+  assert.deepEqual(mirrored, copied.map((k) => `${MIRROR_BUCKET}/${k}`).sort());
+  for (const k of copied) {
+    const original = source(k);
+    assert.ok(original, `${k} is not in the backup bucket`);
+    assert.deepEqual(bucket.objects.get(`${MIRROR_BUCKET}/${k}`), original, k);
+  }
+  assert.ok(source(`diary/photos/${unclaimed}`), 'the unclaimed upload is gone');
+
+  const second = await trigger('/api/diary/mirror');
+  assert.equal(second.status, 200);
+  const again = (await second.json()) as Record<string, unknown>;
+  assert.equal(again.copied, 0);
+  assert.equal(again.pending, 0);
+  assert.equal(again.failed, 0);
   assert.deepEqual(errors, []);
   await context.close();
 });

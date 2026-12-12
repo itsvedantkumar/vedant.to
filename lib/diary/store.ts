@@ -670,6 +670,15 @@ async function allPhotos(): Promise<ListedPhoto[]> {
   });
 }
 
+/**
+ * The ids of every photo, audio and video file an entry claims, live or in
+ * the trash (one HGETALL): the files the second copy keeps. Uploads no entry
+ * claimed are left out.
+ */
+export async function claimedPhotoIds(): Promise<string[]> {
+  return (await allPhotos()).filter((p) => p.e !== null).map((p) => p.id);
+}
+
 /** When an entry is dated (ms), or null when there is none; its ciphertext is not read. */
 export async function entryInstant(id: string): Promise<number | null> {
   return msOf(await db().zscore(TIMELINE, id));
