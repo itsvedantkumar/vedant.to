@@ -5,7 +5,9 @@
 //                        the private backup bucket, prune old copies once
 //                        today's is stored, ask the diary to write its
 //                        encrypted export there too and prune those, then
-//                        mirror the public assets bucket into `r2-assets/`.
+//                        mirror the public assets bucket into `r2-assets/`,
+//                        and, with DIARY_MIRROR=1, ask the diary to copy its
+//                        files to the second store (the copying runs there).
 //   HEALTH_CRON  4x/day  probe the live site, the diary host and the latest
 //                        Production deployment on GitHub; email once when it
 //                        starts failing and once when it recovers.
@@ -47,13 +49,22 @@ const WEBHOOK_PATH = '/github';
 // A deployment_status payload is a few KB. The cap bounds the CPU an
 // unauthenticated caller can spend: the body is read and hashed only below it.
 const MAX_WEBHOOK_BYTES = 262144;
+// Each mirror call copies for about 40 s inside a 60 s function; the loop stops
+// early once a call finishes the work or copies nothing.
+const MIRROR_CALLS_MAX = 5;
+const MIRROR_TIMEOUT_MS = 70_000;
+// The only shape of error text from the mirror that may reach a log or a mail.
+const ERROR_NAME = /^[A-Za-z0-9_.-]{1,64}$/;
 
 export default {
-  async scheduled(event, env, ctx) {
+  // Awaited, not handed to waitUntil: Cloudflare waits for a cron handler's
+  // promise up to 15 minutes, while waitUntil work is cut off 30 s after the
+  // handler returns, and the diary mirror can take minutes.
+  async scheduled(event, env) {
     if (event.cron === BACKUP_CRON) {
-      ctx.waitUntil(runBackup(env));
+      await runBackup(env);
     } else if (event.cron === HEALTH_CRON) {
-      ctx.waitUntil(runHealth(env));
+      await runHealth(env);
     } else {
       console.warn(`unknown cron: ${event.cron}`);
     }
@@ -75,18 +86,24 @@ export default {
 async function runBackup(env) {
   const today = new Date().toISOString().slice(0, 10);
   const key = `${BACKUP_PREFIX}repo-${today}.tar.gz`;
+  const mirrorOn = env.DIARY_MIRROR === '1';
   const summary = {
     key,
     bytes: 0,
     pruned: 0,
     diary: null,
     diaryPruned: 0,
+    diaryMirror: mirrorOn ? null : 'not configured',
     mirrored: 0,
     mirrorPending: 0,
     failures: [],
   };
-  // The tarball fetch, its put, the diary call and a possible alert are always spent.
-  const budget = { left: SUBREQUEST_LIMIT - 4 };
+  // The tarball fetch, its put, the diary call and a possible alert are always
+  // spent, and so are the diary mirror's calls when it is on.
+  const budget = {
+    left: SUBREQUEST_LIMIT - 4 - (mirrorOn ? MIRROR_CALLS_MAX : 0),
+  };
+  let stored = false;
 
   try {
     // codeload directly: the REST tarball endpoint is rate limited per IP and
@@ -120,7 +137,6 @@ async function runBackup(env) {
   }
 
   if (env.DIARY_BACKUP_TOKEN && env.DIARY_URL) {
-    let stored = false;
     try {
       const res = await fetch(`${env.DIARY_URL}/api/diary/backup`, {
         method: 'POST',
@@ -164,6 +180,9 @@ async function runBackup(env) {
   } catch (err) {
     summary.failures.push(`mirror: ${message(err)}`);
   }
+
+  // Only after today's export is stored, so the second copy holds it too.
+  if (mirrorOn && stored) await mirrorDiary(env, summary);
 
   console.log(JSON.stringify({ job: 'backup', ...summary }));
   if (summary.failures.length > 0) {
@@ -224,6 +243,60 @@ async function mirrorAssets(env, budget) {
     copied += 1;
   }
   return { copied, pending: pending.length - copied, listed: live.complete };
+}
+
+/**
+ * Ask the diary to copy its exports and entry files to the second store,
+ * again while a call leaves files pending and still copied some, up to
+ * MIRROR_CALLS_MAX calls. Copied and bytes are summed over the calls; files,
+ * pending and failed come from the last one. Only status codes, counts and an
+ * error name matching ERROR_NAME reach `summary`; a failure body is never read.
+ */
+async function mirrorDiary(env, summary) {
+  const total = { files: 0, copied: 0, bytes: 0, pending: 0, failed: 0, calls: 0 };
+  summary.diaryMirror = total;
+  let error = null;
+  for (;;) {
+    total.calls += 1;
+    let res;
+    try {
+      res = await fetch(`${env.DIARY_URL}/api/diary/mirror`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${env.DIARY_BACKUP_TOKEN}` },
+        signal: AbortSignal.timeout(MIRROR_TIMEOUT_MS),
+      });
+    } catch (err) {
+      summary.failures.push(`diary mirror: ${errorName(err)}`);
+      return;
+    }
+    if (res.status !== 200) {
+      summary.failures.push(`diary mirror: HTTP ${res.status}`);
+      return;
+    }
+    let body;
+    try {
+      body = await res.json();
+    } catch {
+      body = null;
+    }
+    const counts = ['files', 'copied', 'bytes', 'pending', 'failed'];
+    if (!body || !counts.every((k) => Number.isSafeInteger(body[k]) && body[k] >= 0)) {
+      summary.failures.push('diary mirror: bad response');
+      return;
+    }
+    total.files = body.files;
+    total.copied += body.copied;
+    total.bytes += body.bytes;
+    total.pending = body.pending;
+    total.failed = body.failed;
+    error = body.error;
+    if (body.pending === 0 || body.copied === 0 || total.calls >= MIRROR_CALLS_MAX) break;
+  }
+  const left = total.pending + total.failed;
+  if (left > 0) {
+    const name = typeof error === 'string' && ERROR_NAME.test(error) ? ` (${error})` : '';
+    summary.failures.push(`diary mirror: ${left} files not copied${name}`);
+  }
 }
 
 /**
@@ -663,6 +736,12 @@ function message(err) {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** An error's name when it is a plain identifier, else `unknown`. */
+function errorName(err) {
+  const name = err instanceof Error ? err.name : '';
+  return ERROR_NAME.test(name) ? name : 'unknown';
+}
+
 /**
  * @typedef {object} Env
  * @property {R2Bucket} ASSETS   public assets bucket, read only here
@@ -677,6 +756,8 @@ function message(err) {
  * @property {string} [RESEND_API_KEY] secret
  * @property {string} [DIARY_URL]  diary origin; unset skips its backup and probe
  * @property {string} [DIARY_BACKUP_TOKEN] secret, the diary's backup bearer token
+ * @property {string} [DIARY_MIRROR] `1` when the diary copies its files to a
+ *   second store each night (site.config diaryMirror); its failures then mail
  * @property {string} [GITHUB_WEBHOOK_SECRET] secret, shared with the repo's
  *   `deployment_status` webhook; without it `POST /github` answers 503
  */

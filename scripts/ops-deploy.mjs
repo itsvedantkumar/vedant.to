@@ -54,6 +54,7 @@ const config = {
   vars: {
     SITE_URL: site.url,
     DIARY_URL: site.diaryUrl,
+    DIARY_MIRROR: site.diaryMirror ? '1' : '0',
     SITE_HOST: siteHost,
     SITE_NAME: site.name,
     REPO: `${site.github.owner}/${site.github.repo}`,

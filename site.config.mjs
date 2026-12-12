@@ -25,6 +25,12 @@ export const site = {
    */
   diaryUrl: 'https://diary.vedant.to',
   /**
+   * Copy the diary's files to a second store every night (docs/diary.md). The
+   * ops Worker then treats a missing or failing copy as a backup failure and
+   * mails. A fork without the `DIARY_MIRROR_*` variables sets this false.
+   */
+  diaryMirror: true,
+  /**
    * Frozen archive of the previous (Framer-built) site, served by its own
    * Cloudflare Worker. Mirrored Framer assets live under `<legacyUrl>/fr-mirr/`,
    * and that prefix must be exactly as long as `https://framerusercontent.com/`
