@@ -169,6 +169,12 @@ async function runBackup(env) {
     }
   } else {
     summary.diary = 'not configured';
+    // DIARY_MIRROR=1 means a second copy is expected every night: missing
+    // config is a failure, never silence.
+    if (mirrorOn) {
+      summary.diaryMirror = 'not configured';
+      summary.failures.push('diary mirror: not configured');
+    }
   }
 
   try {

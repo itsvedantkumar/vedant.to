@@ -148,30 +148,119 @@ test('a copy that is missing, hidden or different is copied again', async () => 
   for (const key of WANTED) assert.ok(sameIn(key), key);
 });
 
-test('ETags compare unquoted and lowercased; a non-MD5 ETag falls back to the size', async () => {
-  const ids = seed();
-  await mirrorDiary(source, target, ids, LATER());
-  const real = b2.send.bind(b2);
-  // B2 answers in capitals for the exports, and with a multipart-style ETag
-  // for one file whose bytes differ but whose size matches.
-  place(b2, 'dst', 'diary/photos/AAAAAAAAAAAAAAAA', bytesOf(99, 500));
-  mock.method(b2, 'send', async (cmd: unknown) => {
+/** Rewrites the ETags `store` lists, by key. */
+function relabel(store: FakeR2, etag: (key: string, listed: string) => string) {
+  const real = store.send.bind(store);
+  mock.method(store, 'send', async (cmd: unknown) => {
     const out = (await real(cmd)) as {
       Contents?: { Key: string; ETag: string; Size: number }[];
     };
     if (cmd instanceof ListObjectsV2Command) {
-      for (const item of out.Contents ?? []) {
-        item.ETag = item.Key.endsWith('AAAAAAAAAAAAAAAA')
-          ? '"0123456789abcdef0123456789abcdef-1"'
-          : item.ETag.toUpperCase();
-      }
+      for (const item of out.Contents ?? []) item.ETag = etag(item.Key, item.ETag);
     }
     return out;
   });
+}
+
+test('ETags compare unquoted and lowercased; a copy whose ETag is not a plain MD5 is copied again', async () => {
+  const ids = seed();
+  await mirrorDiary(source, target, ids, LATER());
+  // B2 answers in capitals, and with a multipart-style ETag for one file of
+  // the same size: R2's MD5 cannot be checked against it, so it is copied.
+  relabel(b2, (key, listed) =>
+    key.endsWith('AAAAAAAAAAAAAAAA')
+      ? '"0123456789abcdef0123456789abcdef-1"'
+      : listed.toUpperCase()
+  );
+  b2.puts.length = 0;
+  const result = await mirrorDiary(source, target, ids, LATER());
+  assert.equal(result.copied, 1);
+  assert.equal(result.pending, 0);
+  assert.deepEqual(
+    b2.puts.map((p) => p.Key),
+    ['diary/photos/AAAAAAAAAAAAAAAA']
+  );
+});
+
+test('a source ETag that is not a plain MD5 falls back to the size', async () => {
+  const ids = seed();
+  await mirrorDiary(source, target, ids, LATER());
+  // Same size, other bytes in the copy; R2 lists a multipart-style ETag.
+  place(b2, 'dst', 'diary/photos/AAAAAAAAAAAAAAAA', bytesOf(99, 500));
+  relabel(r2, (key, listed) =>
+    key.endsWith('AAAAAAAAAAAAAAAA') ? '"0123456789abcdef0123456789abcdef-2"' : listed
+  );
   b2.puts.length = 0;
   const result = await mirrorDiary(source, target, ids, LATER());
   assert.equal(result.copied, 0);
   assert.equal(result.pending, 0);
+});
+
+test('an export in the copy dated after the newest in R2 is a failure and is left alone', async () => {
+  const ids = seed();
+  await mirrorDiary(source, target, ids, LATER());
+  // Planted with a leaked write key: two nights after R2's newest export.
+  // One older than the newest is only a pruned export kept by the copy.
+  place(b2, 'dst', 'backups/diary-2026-12-03.json', bytesOf(60));
+  place(b2, 'dst', 'backups/diary-2099-01-01.json', bytesOf(61));
+  place(b2, 'dst', 'backups/diary-2026-11-01.json', bytesOf(62));
+  // One file to copy as well, which still goes.
+  b2.objects.delete('dst/diary/photos/BBBBBBBBBBBBBBBB');
+  const sent: string[] = [];
+  const real = b2.send.bind(b2);
+  mock.method(b2, 'send', async (cmd: unknown) => {
+    sent.push(
+      `${(cmd as object).constructor.name} ${String((cmd as PutObjectCommand).input.Key ?? '')}`
+    );
+    return real(cmd);
+  });
+  b2.puts.length = 0;
+  const result = await mirrorDiary(source, target, ids, LATER());
+  assert.deepEqual(result, {
+    files: 4,
+    copied: 1,
+    bytes: 900,
+    pending: 0,
+    failed: 2,
+    error: 'UnexpectedExport',
+  });
+  assert.deepEqual(
+    b2.puts.map((p) => p.Key),
+    ['diary/photos/BBBBBBBBBBBBBBBB']
+  );
+  assert.ok(!sent.some((s) => /diary-2099|diary-2026-12-03/.test(s)), sent.join('\n'));
+  assert.deepEqual(b2.objects.get('dst/backups/diary-2099-01-01.json'), bytesOf(61));
+});
+
+test('the deadline is checked before every object, not once per call', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const ids = seed();
+  const real = b2.send.bind(b2);
+  // Each upload takes 15 s of the 40 s a call copies for.
+  t.mock.method(b2, 'send', async (cmd: unknown) => {
+    const out = await real(cmd);
+    if (cmd instanceof PutObjectCommand) t.mock.timers.tick(15_000);
+    return out;
+  });
+  const first = await mirrorDiary(source, target, ids, Date.now() + 40_000);
+  assert.deepEqual(first, {
+    files: 4,
+    copied: 3,
+    bytes: 40 + 40 + 500,
+    pending: 1,
+    failed: 0,
+    error: null,
+  });
+  const second = await mirrorDiary(source, target, ids, Date.now() + 40_000);
+  assert.deepEqual(second, {
+    files: 4,
+    copied: 1,
+    bytes: 900,
+    pending: 0,
+    failed: 0,
+    error: null,
+  });
+  for (const key of WANTED) assert.ok(sameIn(key), key);
 });
 
 test('a deadline already passed copies nothing and reports every file pending', async () => {

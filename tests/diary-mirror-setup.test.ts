@@ -38,7 +38,13 @@ type Bucket = {
 
 /** A stand-in for the B2 Native API v4 calls the script makes. */
 function fakeB2(
-  opts: { buckets?: Bucket[]; authorize?: Record<string, unknown>; fail?: string } = {}
+  opts: {
+    buckets?: Bucket[];
+    authorize?: Record<string, unknown>;
+    fail?: string;
+    // Fields that replace those of every b2_create_key answer.
+    key?: Record<string, unknown>;
+  } = {}
 ) {
   const calls: Call[] = [];
   const buckets = [...(opts.buckets ?? [])];
@@ -112,6 +118,7 @@ function fakeB2(
         applicationKey: `K005secret${keyName.replace(/-/g, '')}`,
         namePrefix: null,
         options: ['s3'],
+        ...opts.key,
       });
     }
     return json(404, { status: 404, code: 'not_found', message: 'no such call' });
@@ -290,6 +297,78 @@ test('a refused call names only its B2 error code', async () => {
     }),
     (err: Error) => err.message === 'b2_create_key failed: HTTP 400 bad_request'
   );
+});
+
+test('a key B2 does not hold to this bucket alone is refused', async () => {
+  for (const bucketIds of [
+    ['other-bucket-id'],
+    ['id-of-diary-mirror-test01', 'other-bucket-id'],
+    [],
+    null,
+  ]) {
+    const b2 = fakeB2({ key: { bucketIds } });
+    await assert.rejects(
+      setup({
+        fetch: b2.fetch,
+        keyId: MASTER_ID,
+        key: MASTER_KEY,
+        bucketName: 'diary-mirror-test01',
+      }),
+      /^Error: unexpected b2_create_key response$/,
+      JSON.stringify(bucketIds)
+    );
+  }
+});
+
+test('a key id or key that could break its dotenv line is refused', async () => {
+  for (const key of [
+    { applicationKey: 'K005secret\nDIARY_MIRROR_BUCKET=evil' },
+    { applicationKey: 'K005 secret' },
+    { applicationKey: '' },
+    { applicationKeyId: '005kid"quoted"' },
+    { applicationKeyId: 'a'.repeat(257) },
+    { applicationKeyId: 42 },
+  ]) {
+    const b2 = fakeB2({ key });
+    await assert.rejects(
+      setup({
+        fetch: b2.fetch,
+        keyId: MASTER_ID,
+        key: MASTER_KEY,
+        bucketName: 'diary-mirror-test01',
+      }),
+      /^Error: unexpected b2_create_key response$/,
+      JSON.stringify(key)
+    );
+  }
+});
+
+test('an out path that cannot be created stops before any B2 call', async (t) => {
+  const b2 = fakeB2();
+  const out = join(tempDir(t), 'missing-dir', 'mirror.env');
+  masterEnv(t);
+  const errors: string[] = [];
+  t.mock.method(console, 'error', (line: string) => void errors.push(String(line)));
+  t.mock.method(console, 'log', () => {});
+  assert.equal(await main(['diary-mirror-test01', out], b2.fetch), 1);
+  assert.equal(b2.calls.length, 0);
+  assert.equal(existsSync(out), false);
+  assert.match(errors.join('\n'), /cannot write .*mirror\.env \(ENOENT\)/);
+});
+
+test('a failed B2 call leaves no out file behind', async (t) => {
+  masterEnv(t);
+  const errors: string[] = [];
+  t.mock.method(console, 'error', (line: string) => void errors.push(String(line)));
+  t.mock.method(console, 'log', () => {});
+  for (const fail of ['b2_authorize_account', 'b2_create_bucket', 'b2_create_key']) {
+    const b2 = fakeB2({ fail });
+    const out = join(tempDir(t), 'mirror.env');
+    assert.equal(await main(['diary-mirror-test01', out], b2.fetch), 1, fail);
+    assert.ok(b2.calls.length > 0, fail);
+    assert.equal(existsSync(out), false, fail);
+    assert.match(errors.join('\n'), new RegExp(`cannot set up: ${fail} failed`));
+  }
 });
 
 test('the CLI writes the keys to a new 0600 file and prints none of them', async (t) => {

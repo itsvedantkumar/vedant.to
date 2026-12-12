@@ -59,12 +59,14 @@ async function listAll(store: PhotoStorage): Promise<Map<string, Listed>> {
 }
 
 /**
- * Equal sizes and, when both ETags are a plain MD5 (single-part uploads on
- * R2 and B2), equal ETags.
+ * Whether the target's `b` holds the source's `a`: equal sizes and, when the
+ * source lists a plain MD5 (a single-part upload on R2), the same ETag. A
+ * target ETag that is not that MD5 (multipart-style, or other bytes) is
+ * copied again; B2 lists the MD5 of a single-part upload.
  */
 function same(a: Listed, b: Listed): boolean {
   if (a.size !== b.size) return false;
-  return !(PLAIN_MD5.test(a.etag) && PLAIN_MD5.test(b.etag)) || a.etag === b.etag;
+  return !PLAIN_MD5.test(a.etag) || a.etag === b.etag;
 }
 
 /**
@@ -78,7 +80,9 @@ function same(a: Listed, b: Listed): boolean {
  *
  * A listing error throws. A failed read or upload is counted and the rest go
  * on; each object is written whole or not at all, so the next call picks up
- * where this one stopped.
+ * where this one stopped. An export in the target dated after the source's
+ * newest can only have been planted with the target's key: each is counted
+ * failed as `UnexpectedExport` and left alone.
  */
 export async function mirrorDiary(
   source: PhotoStorage,
@@ -97,11 +101,15 @@ export async function mirrorDiary(
     const there = copy.get(key);
     return !there || !same(have.get(key) as Listed, there);
   });
+  const newest = exports[0];
+  const planted = newest
+    ? [...copy.keys()].filter((key) => EXPORT_KEY.test(key) && key > newest).length
+    : 0;
 
   let copied = 0;
   let bytes = 0;
-  let failed = 0;
-  let error: string | null = null;
+  let failed = planted;
+  let error: string | null = planted > 0 ? 'UnexpectedExport' : null;
   for (const key of todo) {
     if (Date.now() >= deadline) break;
     try {
@@ -140,7 +148,7 @@ export async function mirrorDiary(
     files: wanted.length,
     copied,
     bytes,
-    pending: todo.length - copied - failed,
+    pending: todo.length - copied - (failed - planted),
     failed,
     error,
   };

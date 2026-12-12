@@ -14,6 +14,14 @@
 // empty; dirs are made 0700 and files 0600. Prints the export key and counts;
 // exits 1 when an object is missing, 2 on bad usage or an --entry with no
 // files in the export.
+//
+// The bucket keeps every version, and the site's add-only key can overwrite or
+// hide a key but never remove a version. So the newest export is found among
+// every version, hidden ones too, and one dated after today (UTC) is ignored.
+// A file is written once by the mirror under an id nobody could guess before,
+// so its first version is the true one; the export's latest version is taken.
+// A key with more than one version, or hidden, is named on stderr, still
+// pulled, and makes the exit code 1.
 
 import {
   chmodSync,
@@ -27,7 +35,7 @@ import {
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { GetObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
+import { GetObjectCommand, ListObjectVersionsCommand } from '@aws-sdk/client-s3';
 import { diaryMirrorEnv } from '../lib/env.ts';
 import { mirrorClient } from '../lib/mirror-client.mjs';
 
@@ -52,34 +60,87 @@ class Refusal extends Error {
   }
 }
 
-/** @param {Storage} storage @param {string} key */
-async function getBytes(storage, key) {
+/**
+ * @typedef {{ key: string, versions: number, hidden: boolean, took: 'first' | 'latest' }} Unusual
+ *   a key with more than one version (delete markers counted) or hidden
+ */
+
+/** @param {Storage} storage @param {string} key @param {string} versionId */
+async function getBytes(storage, key, versionId) {
   const res = await storage.client.send(
-    new GetObjectCommand({ Bucket: storage.bucket, Key: key })
+    new GetObjectCommand({ Bucket: storage.bucket, Key: key, VersionId: versionId })
   );
   if (!res.Body) throw new Refusal(`${key} came back empty`, 1);
   return res.Body.transformToByteArray();
 }
 
-/** The key of the newest export in the bucket, or null. @param {Storage} storage */
-async function newestExport(storage) {
-  /** @type {string | null} */
-  let newest = null;
+/**
+ * Every version and delete marker under `prefix`, following pagination; each
+ * key's versions newest first, as S3 lists them.
+ * @param {Storage} storage @param {string} prefix
+ */
+async function listVersions(storage, prefix) {
+  /** @type {{ Key?: string, VersionId?: string, IsLatest?: boolean }[]} */
+  const versions = [];
+  /** @type {{ Key?: string, VersionId?: string, IsLatest?: boolean }[]} */
+  const markers = [];
   /** @type {string | undefined} */
-  let token;
-  do {
+  let keyMarker;
+  /** @type {string | undefined} */
+  let versionIdMarker;
+  for (;;) {
     const page = await storage.client.send(
-      new ListObjectsV2Command({
+      new ListObjectVersionsCommand({
         Bucket: storage.bucket,
-        Prefix: EXPORT_PREFIX,
-        ContinuationToken: token,
+        Prefix: prefix,
+        KeyMarker: keyMarker,
+        VersionIdMarker: versionIdMarker,
       })
     );
-    for (const { Key } of page.Contents ?? []) {
-      if (Key && EXPORT_KEY.test(Key) && (newest === null || Key > newest)) newest = Key;
+    versions.push(...(page.Versions ?? []));
+    markers.push(...(page.DeleteMarkers ?? []));
+    if (!page.IsTruncated) return { versions, markers };
+    keyMarker = page.NextKeyMarker;
+    versionIdMarker = page.NextVersionIdMarker;
+  }
+}
+
+/**
+ * The version of `key` to pull (its first, or its latest that is not a delete
+ * marker), or null when it has none; `unusual` when the key has more than one
+ * version or is hidden.
+ * @param {Storage} storage @param {string} key @param {'first' | 'latest'} took
+ * @returns {Promise<{ versionId: string, unusual: Unusual | null } | null>}
+ */
+async function pick(storage, key, took) {
+  const listed = await listVersions(storage, key);
+  // The prefix also matches longer keys.
+  const versions = listed.versions.filter((v) => v.Key === key && v.VersionId);
+  const markers = listed.markers.filter((m) => m.Key === key);
+  const chosen = took === 'first' ? versions.at(-1) : versions[0];
+  if (!chosen?.VersionId) return null;
+  const count = versions.length + markers.length;
+  const hidden = markers.some((m) => m.IsLatest);
+  return {
+    versionId: chosen.VersionId,
+    unusual: count > 1 || hidden ? { key, versions: count, hidden, took } : null,
+  };
+}
+
+/**
+ * The key of the newest export dated today or before, hidden ones included,
+ * or null.
+ * @param {Storage} storage @param {string} today YYYY-MM-DD (UTC)
+ */
+async function newestExport(storage, today) {
+  const last = `${EXPORT_PREFIX}${today}.json`;
+  /** @type {string | null} */
+  let newest = null;
+  for (const { Key } of (await listVersions(storage, EXPORT_PREFIX)).versions) {
+    if (Key && EXPORT_KEY.test(Key) && Key <= last && (newest === null || Key > newest)) {
+      newest = Key;
     }
-    token = page.IsTruncated ? page.NextContinuationToken : undefined;
-  } while (token);
+  }
   return newest;
 }
 
@@ -92,29 +153,35 @@ function makeDir(dir) {
 /**
  * @param {Storage} storage the mirror bucket, read with the read-only key
  * @param {string} dest absent or empty dir the files go to
- * @param {{ date?: string, entries?: string[] }} opts
- * @returns {Promise<{ exportKey: string, pulled: number, wanted: number, missing: string[] }>}
+ * @param {{ today: string, date?: string, entries?: string[] }} opts `today`
+ *   is YYYY-MM-DD (UTC); a later export is not taken as the newest
+ * @returns {Promise<{
+ *   exportKey: string,
+ *   pulled: number,
+ *   wanted: number,
+ *   missing: string[],
+ *   unusual: Unusual[],
+ * }>}
  *   `wanted` files belong to the entries asked for, `pulled` of them were
- *   written, `missing` names those with no object in the bucket
+ *   written, `missing` names those with no version in the bucket, `unusual`
+ *   the keys pulled that hold more than one version or are hidden
  */
-export async function pull(storage, dest, { date, entries }) {
+export async function pull(storage, dest, { today, date, entries }) {
   if (
     existsSync(dest) &&
     (!statSync(dest).isDirectory() || readdirSync(dest).length > 0)
   ) {
     throw new Refusal('the dest dir exists and is not an empty directory', 2);
   }
-  const exportKey = date ? `${EXPORT_PREFIX}${date}.json` : await newestExport(storage);
+  const exportKey = date
+    ? `${EXPORT_PREFIX}${date}.json`
+    : await newestExport(storage, today);
   if (!exportKey) throw new Refusal('no export in the bucket', 1);
-  let exportBytes;
-  try {
-    exportBytes = await getBytes(storage, exportKey);
-  } catch (err) {
-    if (err instanceof Error && err.name === 'NoSuchKey') {
-      throw new Refusal(`no export ${exportKey} in the bucket`, 1);
-    }
-    throw err;
-  }
+  const exportVersion = await pick(storage, exportKey, 'latest');
+  if (!exportVersion) throw new Refusal(`no export ${exportKey} in the bucket`, 1);
+  /** @type {Unusual[]} */
+  const unusual = exportVersion.unusual ? [exportVersion.unusual] : [];
+  const exportBytes = await getBytes(storage, exportKey, exportVersion.versionId);
 
   /** @type {any} */
   let exportObj;
@@ -155,18 +222,18 @@ export async function pull(storage, dest, { date, entries }) {
   const missing = [];
   let pulled = 0;
   for (const id of ids) {
-    let bytes;
-    try {
-      bytes = await getBytes(storage, `diary/photos/${id}`);
-    } catch (err) {
-      if (!(err instanceof Error && err.name === 'NoSuchKey')) throw err;
+    const key = `diary/photos/${id}`;
+    const version = await pick(storage, key, 'first');
+    if (!version) {
       missing.push(id);
       continue;
     }
+    if (version.unusual) unusual.push(version.unusual);
+    const bytes = await getBytes(storage, key, version.versionId);
     writeFileSync(join(photos, id), bytes, { mode: 0o600, flag: 'wx' });
     pulled++;
   }
-  return { exportKey, pulled, wanted: ids.length, missing };
+  return { exportKey, pulled, wanted: ids.length, missing, unusual };
 }
 
 /** The mirror bucket from the DIARY_MIRROR_* variables, or null. @returns {Storage | null} */
@@ -178,13 +245,30 @@ function storageFromEnv() {
 /**
  * @param {string[]} args
  * @param {() => Storage | null} [getStorage]
+ * @param {string} [today] YYYY-MM-DD (UTC)
  * @returns {Promise<number>} exit code
  */
-export async function main(args, getStorage = storageFromEnv) {
+export async function main(
+  args,
+  getStorage = storageFromEnv,
+  today = new Date().toISOString().slice(0, 10)
+) {
+  // An id may start with "-" (base64url), which parseArgs would read as an
+  // option: an id-shaped word after --entry is joined to it.
+  /** @type {string[]} */
+  const joined = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--entry' && ID.test(args[i + 1] ?? '')) {
+      joined.push(`--entry=${args[i + 1]}`);
+      i++;
+    } else {
+      joined.push(args[i]);
+    }
+  }
   let parsed;
   try {
     parsed = parseArgs({
-      args,
+      args: joined,
       options: { date: { type: 'string' }, entry: { type: 'string', multiple: true } },
       allowPositionals: true,
     });
@@ -224,7 +308,7 @@ export async function main(args, getStorage = storageFromEnv) {
 
   let result;
   try {
-    result = await pull(storage, resolve(destArg), { date, entries });
+    result = await pull(storage, resolve(destArg), { today, date, entries });
   } catch (err) {
     if (err instanceof Refusal) {
       console.error(`${err.code === 2 ? 'refused' : 'cannot pull'}: ${err.message}`);
@@ -237,11 +321,15 @@ export async function main(args, getStorage = storageFromEnv) {
   console.log(
     `pulled ${result.exportKey} and ${result.pulled} of ${result.wanted} files`
   );
+  for (const { key, versions, hidden, took } of result.unusual) {
+    console.error(
+      `${key}: ${versions} versions, ${hidden ? 'hidden' : 'overwritten'}: pulled the ${took}`
+    );
+  }
   if (result.missing.length > 0) {
     console.error(`missing from the bucket: ${result.missing.join(', ')}`);
-    return 1;
   }
-  return 0;
+  return result.missing.length > 0 || result.unusual.length > 0 ? 1 : 0;
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {

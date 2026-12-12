@@ -100,7 +100,8 @@ type Net = {
   mails: { subject: string; text: string }[];
 };
 
-type MirrorAnswer = { status?: number; body?: Record<string, unknown> };
+// `raw` answers 200 with that text as the body instead of JSON.
+type MirrorAnswer = { status?: number; body?: Record<string, unknown>; raw?: string };
 
 let counter: Counter;
 let net: Net;
@@ -194,6 +195,7 @@ beforeEach(() => {
         if (answer.status && answer.status !== 200) {
           return new Response(DIARY_ERROR_BODY, { status: answer.status });
         }
+        if (answer.raw !== undefined) return new Response(answer.raw, { status: 200 });
         return Response.json(answer.body);
       }
       if (url.pathname === '/') {
@@ -551,6 +553,36 @@ test('a mirror answer with bad counts fails the run', async () => {
       JSON.stringify(bad)
     );
     assert.equal(net.mails.length, 1);
+  }
+});
+
+test('a mirror answering 200 with a body that is not JSON fails the run', async () => {
+  net.mirror = [{ raw: '<html>gateway page</html>' }];
+  await run(BACKUP_CRON, MIRRORED);
+  assert.equal(net.mirrorAuth.length, 1);
+  const summary = backupSummary();
+  assert.deepEqual(summary.failures, ['diary mirror: bad response']);
+  assert.equal(net.mails.length, 1);
+  assert.match(net.mails[0].text, /^diary mirror: bad response$/m);
+  assert.ok(![...logs, net.mails[0].text].some((l) => l.includes('gateway page')));
+});
+
+test('the mirror on without the diary token or URL fails the run with one mail', async () => {
+  for (const extra of [
+    { DIARY_URL, DIARY_MIRROR: '1' },
+    { DIARY_BACKUP_TOKEN: 'diary-token', DIARY_MIRROR: '1' },
+    { DIARY_MIRROR: '1' },
+  ]) {
+    net.mails = [];
+    logs = [];
+    await run(BACKUP_CRON, extra);
+    assert.ok(!net.urls.includes(MIRROR_URL));
+    const summary = backupSummary();
+    assert.equal(summary.diaryMirror, 'not configured', JSON.stringify(extra));
+    assert.deepEqual(summary.failures, ['diary mirror: not configured']);
+    assert.equal(net.mails.length, 1);
+    assert.equal(net.mails[0].subject, '[site.test] backup failed');
+    assert.match(net.mails[0].text, /^diary mirror: not configured$/m);
   }
 });
 

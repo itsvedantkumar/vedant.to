@@ -16,13 +16,22 @@
 // The keys are written only to <out.env>, a new 0600 file at an absolute path
 // outside any git checkout, as ENDPOINT, REGION, BUCKET, WRITE_KEY_ID,
 // WRITE_APPLICATION_KEY, READ_KEY_ID and READ_APPLICATION_KEY; the terminal
-// sees the bucket, endpoint, region and key names, never a key.
+// sees the bucket, endpoint, region and key names, never a key. The file is
+// made before the first B2 call, so a path it cannot be made at costs nothing,
+// and removed again when setup fails.
 //
 // B2 Native API v4: https://www.backblaze.com/apidocs/b2-authorize-account,
 // b2-list-buckets, b2-create-bucket and b2-create-key.
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, realpathSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  openSync,
+  realpathSync,
+  unlinkSync,
+  writeSync,
+} from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -268,10 +277,23 @@ export async function main(args, fetchImpl = globalThis.fetch) {
     return 1;
   }
 
+  const out = realResolve(outArg);
+  /** @param {unknown} err */
+  const code = (err) => /** @type {NodeJS.ErrnoException} */ (err).code ?? 'error';
+  let fd;
+  try {
+    fd = openSync(out, 'wx', 0o600);
+  } catch (err) {
+    console.error(`cannot write ${out} (${code(err)})`);
+    return 1;
+  }
+
   let made;
   try {
     made = await setup({ fetch: fetchImpl, keyId, key, bucketName });
   } catch (err) {
+    closeSync(fd);
+    unlinkSync(out);
     // Every message thrown here is made by setup() or fetch, never holds a key.
     const why = !(err instanceof Error)
       ? 'unknown error'
@@ -281,7 +303,6 @@ export async function main(args, fetchImpl = globalThis.fetch) {
     console.error(`cannot set up: ${why}`);
     return 1;
   }
-  const out = realResolve(outArg);
   const lines = [
     `ENDPOINT=${made.endpoint}`,
     `REGION=${made.region}`,
@@ -292,12 +313,15 @@ export async function main(args, fetchImpl = globalThis.fetch) {
     `READ_APPLICATION_KEY=${made.read.applicationKey}`,
   ];
   try {
-    writeFileSync(out, `${lines.join('\n')}\n`, { mode: 0o600, flag: 'wx' });
+    writeSync(fd, `${lines.join('\n')}\n`);
   } catch (err) {
     console.error(
-      `cannot write ${out} (${/** @type {NodeJS.ErrnoException} */ (err).code ?? 'error'}); the keys ${made.write.keyName} and ${made.read.keyName} were made: delete them on Backblaze's website and run again`
+      `cannot write ${out} (${code(err)}); the keys ${made.write.keyName} and ${made.read.keyName} were made: delete them on Backblaze's website and run again`
     );
+    unlinkSync(out);
     return 1;
+  } finally {
+    closeSync(fd);
   }
   console.log(`bucket ${made.bucket} (${made.created ? 'created' : 'existing, reused'})`);
   console.log(`endpoint ${made.endpoint}`);
