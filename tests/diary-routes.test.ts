@@ -3183,3 +3183,151 @@ test('only a setup code asks the store for the first passkey', async () => {
   assert.equal((await addPasskey(second, { session })).status, 201);
   assert.deepEqual(firsts, ['1', '0']);
 });
+
+// --- file links: sealed files read straight from storage ------------------------------
+
+// Dynamic, as the routes at the top: the stubs must be in place before it loads.
+const linksRoute = await import('@/app/api/diary/files/route');
+
+/** R2's keys, as production has them: without them no link can be signed. */
+const R2_KEYS = {
+  R2_ACCOUNT_ID: 'f'.repeat(32),
+  R2_ACCESS_KEY_ID: 'k'.repeat(32),
+  R2_SECRET_ACCESS_KEY: 's'.repeat(64),
+};
+
+async function withR2Keys<T>(fn: () => Promise<T>): Promise<T> {
+  Object.assign(process.env, R2_KEYS);
+  try {
+    return await fn();
+  } finally {
+    for (const name of Object.keys(R2_KEYS)) delete process.env[name];
+  }
+}
+
+/** GET /api/diary/files for `ids`, or with the raw query string given. */
+function getLinks(ids: string[] | string, c: Call = {}) {
+  const query = typeof ids === 'string' ? ids : `ids=${ids.join(',')}`;
+  return linksRoute.GET(call(`/api/diary/files?${query}`, c));
+}
+
+test('file links: 404 off the diary host; 401 to a stranger, a CMS session and an agent link', async () => {
+  const device = dev.newAuthenticator(0);
+  const { raw } = await setUp(device);
+  const agent = await agentBody(raw);
+  process.env.R2_BACKUP_BUCKET_NAME = PHOTO_BUCKET;
+  await withR2Keys(async () => {
+    assert.equal(
+      (await getLinks([SOME_ID], { host: SITE_HOST, origin: SITE_URL })).status,
+      404
+    );
+    process.env.VERCEL_ENV = 'production';
+    assert.equal((await getLinks([SOME_ID])).status, 404);
+    delete process.env.VERCEL_ENV;
+
+    fake.calls.length = 0;
+    const stranger = await getLinks([SOME_ID]);
+    assert.equal(stranger.status, 401);
+    assert.equal(stranger.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(fake.calls, []);
+
+    const cms = await signSession({ m: 'passkey', cid: 'x', ep: 0 }, SECRET);
+    const variants: Record<string, string>[] = [
+      { ks_session: cms },
+      { diary_session: cms },
+    ];
+    for (const cookies of variants) {
+      assert.equal((await getLinks([SOME_ID], { cookies })).status, 401);
+    }
+    const bearer = { headers: { authorization: `Bearer ${agent.token}` }, origin: null };
+    assert.equal((await getLinks([SOME_ID], bearer)).status, 401);
+  });
+});
+
+test('file links: a live photo, audio file and video part each get a 5-minute read link; nothing else does', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key } = await setUp(device);
+  const { photo } = await storePhotoEntry(key, 1_000, 'a photo');
+  const { audio } = await storeAudioEntry(key, 2_000);
+  const { parts } = await recordVideo(session, key, 2);
+  const pendingPhoto = await storePhoto(key);
+  const pendingPart = await sealedPart(key);
+  assert.equal((await putFile(pendingPart.id, pendingPart.body, session)).status, 201);
+  const gone = await storePhotoEntry(key, 3_000, 'soon deleted');
+  assert.equal((await deleteEntry(gone.id, session)).status, 200);
+
+  await withR2Keys(async () => {
+    const res = await getLinks(
+      [photo, audio, ...parts, pendingPhoto.id, pendingPart.id, gone.photo, SOME_ID],
+      { cookies: { diary_session: session }, origin: null }
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    const body = (await res.json()) as { links: Record<string, string>; ttl: number };
+    assert.equal(body.ttl, 300);
+    assert.deepEqual(Object.keys(body.links).sort(), [photo, audio, ...parts].sort());
+    for (const [id, link] of Object.entries(body.links)) {
+      const url = new URL(link);
+      assert.equal(
+        url.origin,
+        `https://${R2_KEYS.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`
+      );
+      assert.equal(url.pathname, `/${PHOTO_BUCKET}/diary/photos/${id}`);
+      assert.equal(url.searchParams.get('X-Amz-Expires'), '300');
+      assert.equal(url.searchParams.get('X-Amz-SignedHeaders'), 'host');
+      assert.match(
+        url.searchParams.get('X-Amz-Credential') ?? '',
+        new RegExp(`^${R2_KEYS.R2_ACCESS_KEY_ID}/\\d{8}/auto/s3/aws4_request$`)
+      );
+      assert.match(url.searchParams.get('X-Amz-Signature') ?? '', /^[0-9a-f]{64}$/);
+    }
+
+    // A cross-site page cannot ask with the cookie.
+    const foreign = await getLinks([photo], {
+      cookies: { diary_session: session },
+      origin: 'https://evil.example',
+    });
+    assert.equal(foreign.status, 403);
+  });
+});
+
+test('file links: at most 100 well-formed ids', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session } = await setUp(device);
+  process.env.R2_BACKUP_BUCKET_NAME = PHOTO_BUCKET;
+  const c = { cookies: { diary_session: session } };
+  const many = Array.from({ length: 101 }, () => newEntryId());
+  await withR2Keys(async () => {
+    assert.equal((await getLinks(many.slice(0, 100), c)).status, 200);
+    for (const bad of [many, [SOME_ID, 'not-an-id'], 'ids=', '']) {
+      const res = await getLinks(bad, c);
+      assert.equal(res.status, 400, String(bad).slice(0, 40));
+    }
+  });
+});
+
+test('file links: 503 without storage, none signed without R2 keys, 503 when Redis fails', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key } = await setUp(device);
+  const { photo } = await storePhotoEntry(key, 1_000, 'a photo');
+  const c = { cookies: { diary_session: session } };
+
+  const noKeys = await getLinks([photo], c);
+  assert.equal(noKeys.status, 200);
+  assert.deepEqual(await noKeys.json(), { links: {}, ttl: 300 });
+
+  await withR2Keys(async () => {
+    delete process.env.R2_BACKUP_BUCKET_NAME;
+    const noBucket = await getLinks([photo], c);
+    assert.equal(noBucket.status, 503);
+    assert.deepEqual(await noBucket.json(), { error: 'files unavailable' });
+
+    process.env.R2_BACKUP_BUCKET_NAME = PHOTO_BUCKET;
+    mock.method(fake, 'pipeline', () => {
+      throw new Error('down');
+    });
+    const down = await getLinks([photo], c);
+    assert.equal(down.status, 503);
+    assert.deepEqual(await down.json(), { error: 'diary unavailable' });
+  });
+});

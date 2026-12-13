@@ -619,6 +619,27 @@ export async function livePhoto(id: string): Promise<PhotoRecord | null> {
 }
 
 /**
+ * The ids among `ids` that livePhoto would answer, in their order: the record
+ * parses, belongs to an entry and is not in the trash. One round trip.
+ */
+export async function liveFiles(ids: string[]): Promise<string[]> {
+  if (ids.length === 0) return [];
+  const [records, trashed] = await db()
+    .pipeline()
+    .hmget<Record<string, unknown>>(PHOTOS, ...ids)
+    .zmscore(PHOTO_TRASH, ids)
+    .exec<[Record<string, unknown> | null, (number | null)[] | null]>();
+  return ids.filter((id, i) => {
+    if (trashed?.[i] != null) return false;
+    const value = records?.[id];
+    const record = diaryPhotoRecordSchema.safeParse(
+      typeof value === 'string' ? safeJson(value) : value
+    );
+    return record.success && record.data.e !== null;
+  });
+}
+
+/**
  * Up to `limit` photos and audio files due to be purged at `now`: pending for longer than
  * PHOTO_PENDING_MS plus PURGE_SLACK_MS, and with `trash`, up to `limit`
  * more trashed longer than PHOTO_TRASH_MS.

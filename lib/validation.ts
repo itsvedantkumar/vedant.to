@@ -375,6 +375,18 @@ export const diaryOwnerFileQuerySchema = z.object({
 });
 
 /**
+ * `GET /api/diary/files?ids=<id>,<id>…`: the files the page wants read links
+ * for, at most 100 a call (100 ids and their commas fit in 1 700 characters).
+ */
+export const diaryFileLinksQuerySchema = z.object({
+  ids: z
+    .string()
+    .max(1700)
+    .transform((s) => s.split(','))
+    .pipe(z.array(diaryIdSchema).min(1).max(100)),
+});
+
+/**
  * `POST /api/diary/entries`: an entry the open page sealed, with the files it
  * claims (a video's parts and its first frame).
  */

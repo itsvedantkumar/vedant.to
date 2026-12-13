@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { SESSION_COOKIE, verifySession } from '@/lib/auth/session';
 import { DIARY_REFERRER, DIARY_ROBOTS } from '@/lib/diary/headers.mjs';
 import { isDiaryHost } from '@/lib/diary/host';
-import { authEnv, isProduction } from '@/lib/env';
+import { authEnv, isProduction, r2Env } from '@/lib/env';
 
 // The gate decides on the session cookie alone: an HMAC check, no network. A
 // request without a valid passkey session carries no credential the gate
@@ -59,12 +59,16 @@ function makeNonce(): string {
  * and `connect-src 'self'` is what keeps analytics out even if a script tried.
  * Audio plays from a blob: URL of the file decrypted in the page, so media may
  * come from blob: and nowhere else.
+ * The one other origin the page may fetch from is R2's S3 API, when its keys
+ * are set: sealed files are read through signed links (GET /api/diary/files),
+ * and that API accepts nothing without a signature.
  * The page is force-dynamic (app/diary/layout.tsx), so a nonce is safe here.
  */
 function buildDiaryCSP(nonce?: string): string {
   if (!nonce) {
     return "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
   }
+  const storage = r2Env().credentials?.endpoint;
   return [
     "default-src 'self'",
     `script-src 'self' 'nonce-${nonce}'${DEV_EVAL}`,
@@ -72,7 +76,7 @@ function buildDiaryCSP(nonce?: string): string {
     "img-src 'self' data: blob:",
     'media-src blob:',
     "font-src 'self'",
-    "connect-src 'self'",
+    storage ? `connect-src 'self' ${new URL(storage).origin}` : "connect-src 'self'",
     "frame-ancestors 'none'",
     "base-uri 'none'",
     "form-action 'none'",
