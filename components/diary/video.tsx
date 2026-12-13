@@ -20,6 +20,7 @@ import {
   readSealedParts,
   releasePlayback,
   useNear,
+  warmLinks,
 } from '@/components/diary/sealed';
 import { canStream, openStream } from '@/components/diary/stream';
 import { INLINE_ACTION } from '@/components/diary/timeline';
@@ -102,6 +103,12 @@ export function EntryVideo({
     },
     [stopAll, close]
   );
+
+  // Near the screen: the read links of its parts and first frame are asked
+  // for now, so a tap goes straight to storage.
+  useEffect(() => {
+    if (near) warmLinks(video.poster ? [...video.parts, video.poster.id] : video.parts);
+  }, [near, video]);
 
   const posterRef = video.poster;
   useEffect(() => {

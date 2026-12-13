@@ -36,6 +36,7 @@ import {
 import { FOCUS_RING } from '@/lib/styles';
 import { AgentsPanel } from '@/components/diary/agents';
 import { Recorder } from '@/components/diary/recorder';
+import { forgetLinks } from '@/components/diary/sealed';
 import { QUIET_BUTTON, Timeline } from '@/components/diary/timeline';
 import type { Take } from '@/lib/diary/video';
 
@@ -186,6 +187,7 @@ export function DiaryApp({ start = 'timeline' }: { start?: 'timeline' | 'record'
 
   const lock = useCallback((notice?: Notice) => {
     setState({ phase: 'locked', notice });
+    forgetLinks();
     postLock();
   }, []);
 

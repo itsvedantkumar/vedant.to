@@ -1,7 +1,10 @@
 // What the diary page's photos, audio and video share: the server answers a
 // sealed file (iv ‖ ciphertext) only, opened here with the data key; a file
 // is fetched only once its entry comes near the screen; and one player on
-// the page plays at a time.
+// the page plays at a time. A file is read straight from storage through a
+// short-lived read link the server signs (GET /api/diary/files), and through
+// its own route (/api/diary/<kind>/<id>) when there is no link or storage
+// refuses it.
 
 import { type RefObject, useEffect, useState } from 'react';
 import { openBytes, videoAad } from '@/lib/diary/crypto.mjs';
@@ -12,10 +15,113 @@ export type SealedKind = 'photos' | 'audio' | 'video';
 /** Video parts read at once while a whole video is opened. */
 const PARTS_IN_FLIGHT = 4;
 
+/** Ids one links request asks for, at most (the route's limit). */
+const LINKS_PER_ASK = 100;
+/** A link is asked for again this long before it expires, so none is used as it dies. */
+const LINK_MARGIN_MS = 30_000;
+
+type LinkAnswer = string | null | 'ended';
+
+/** Read links by file id, each usable until `until` (the page's clock). */
+const links = new Map<string, { url: string; until: number }>();
+/** The answer each id waits for: in the next batch or in a request on its way. */
+const asking = new Map<string, Promise<LinkAnswer>>();
+/** Ids for the next batch, sent once per tick. */
+let waiting = new Map<string, (answer: LinkAnswer) => void>();
+/** Bumped by forgetLinks, so an answer to a request sent before it is not cached. */
+let generation = 0;
+
 /**
- * A sealed file's plain bytes, or 'ended' when the session is gone. Throws
- * when the server answers anything else (404, a 503 while storage is down),
- * the bytes do not open under `aad`, or `signal` aborts.
+ * File `id`'s read link: a cached one while it lasts, else asked for
+ * together with every other id asked for in the same tick. null when the
+ * server gives none (the file is not live, storage keys are not set, the
+ * request failed); 'ended' when the session is gone.
+ */
+export function fileLink(id: string): Promise<LinkAnswer> {
+  const known = links.get(id);
+  if (known && known.until > Date.now()) return Promise.resolve(known.url);
+  const asked = asking.get(id);
+  if (asked) return asked;
+  const { promise, resolve } = Promise.withResolvers<LinkAnswer>();
+  asking.set(id, promise);
+  if (waiting.size === 0) setTimeout(flushLinks, 0);
+  waiting.set(id, resolve);
+  return promise;
+}
+
+function flushLinks(): void {
+  const batch = [...waiting];
+  waiting = new Map();
+  for (let i = 0; i < batch.length; i += LINKS_PER_ASK)
+    void askLinks(batch.slice(i, i + LINKS_PER_ASK));
+}
+
+async function askLinks(batch: [string, (answer: LinkAnswer) => void][]): Promise<void> {
+  const sent = generation;
+  let answer: { links: Record<string, unknown>; ttl: number } | 'ended' | null = null;
+  try {
+    const res = await fetch(`/api/diary/files?ids=${batch.map(([id]) => id).join(',')}`);
+    if (res.status === 401) answer = 'ended';
+    else if (res.ok) answer = await res.json();
+  } catch {
+    // No links: every file of the batch is read through its route.
+  }
+  const until =
+    answer && answer !== 'ended' ? Date.now() + answer.ttl * 1000 - LINK_MARGIN_MS : 0;
+  for (const [id, resolve] of batch) {
+    if (sent === generation) asking.delete(id);
+    if (answer === 'ended') {
+      resolve('ended');
+      continue;
+    }
+    const url = answer?.links[id];
+    if (typeof url !== 'string') {
+      resolve(null);
+      continue;
+    }
+    if (sent === generation) links.set(id, { url, until });
+    resolve(url);
+  }
+}
+
+/** Asks for the read links of `ids` ahead of their reads. */
+export function warmLinks(ids: string[]): void {
+  for (const id of ids) void fileLink(id);
+}
+
+/**
+ * Drops every read link (the diary locked): the next read asks for a fresh
+ * one. Ids still queued hear null, and answers on their way are not kept.
+ */
+export function forgetLinks(): void {
+  generation++;
+  links.clear();
+  asking.clear();
+  for (const resolve of waiting.values()) resolve(null);
+  waiting = new Map();
+}
+
+/** The sealed bytes behind `url`, or null when storage refused or could not be reached. */
+async function readDirect(
+  url: string,
+  signal?: AbortSignal
+): Promise<Uint8Array<ArrayBuffer> | null> {
+  try {
+    // no-store, as the routes answer: ciphertext stays out of the disk cache.
+    const res = await fetch(url, { signal, cache: 'no-store' });
+    if (res.ok) return new Uint8Array(await res.arrayBuffer());
+  } catch (err) {
+    if (signal?.aborted) throw err;
+  }
+  return null;
+}
+
+/**
+ * A sealed file's plain bytes, or 'ended' when the session is gone. Read
+ * from storage through its link; without a link, or when storage refuses it
+ * (the link is then forgotten), from its route. Throws when the route answers
+ * anything else (404, a 503 while storage is down), the bytes do not open
+ * under `aad`, or `signal` aborts.
  */
 export async function readSealedBytes(
   key: CryptoKey,
@@ -24,6 +130,14 @@ export async function readSealedBytes(
   aad: string,
   signal?: AbortSignal
 ): Promise<Uint8Array<ArrayBuffer> | 'ended'> {
+  const link = await fileLink(id);
+  signal?.throwIfAborted();
+  if (link === 'ended') return 'ended';
+  if (link) {
+    const sealed = await readDirect(link, signal);
+    if (sealed) return openBytes(key, sealed, aad);
+    if (links.get(id)?.url === link) links.delete(id);
+  }
   const res = await fetch(`/api/diary/${kind}/${encodeURIComponent(id)}`, { signal });
   if (res.status === 401) return 'ended';
   if (!res.ok) throw new Error(String(res.status));

@@ -148,6 +148,8 @@ type FakeR2 = {
   putsFail: boolean;
   /** PUTs answered 503 so far. */
   failedPuts: number;
+  /** While true, a request through a signed link (X-Amz-Signature) answers 403, as R2 does to a bad one. */
+  linksFail: boolean;
   stop(): void;
 };
 
@@ -159,7 +161,9 @@ const escapeXml = (s: string) =>
  * ListObjectsV2 as `GET /<bucket>?list-type=2&prefix=`, one page; path style),
  * in memory, so photos never reach Cloudflare or Backblaze. Signatures are not
  * checked; a PUT's Content-MD5, when sent, is, and its ETag is the MD5 of
- * what it stored, as on R2 and B2.
+ * what it stored, as on R2 and B2. The page reads through signed links from
+ * the diary's origin, so every answer carries the CORS headers the bucket's
+ * rule gives that origin, and a preflight (OPTIONS) answers 204.
  */
 async function startFakeR2(): Promise<FakeR2> {
   const objects = new Map<string, Buffer>();
@@ -171,7 +175,19 @@ async function startFakeR2(): Promise<FakeR2> {
     const stored = objects.get(key);
     const body = Buffer.concat(chunks);
     const sentMd5 = req.headers['content-md5'];
-    if (req.method === 'GET' && url.searchParams.get('list-type') === '2') {
+    if (req.headers.origin) {
+      res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
+      res.setHeader('Access-Control-Allow-Methods', 'GET, PUT');
+      res.setHeader('Access-Control-Allow-Headers', 'content-type, if-none-match');
+    }
+    if (req.method === 'OPTIONS') res.writeHead(204).end();
+    else if (r2.linksFail && url.searchParams.has('X-Amz-Signature'))
+      res
+        .writeHead(403, { 'Content-Type': 'application/xml' })
+        .end(
+          '<?xml version="1.0" encoding="UTF-8"?><Error><Code>SignatureDoesNotMatch</Code></Error>'
+        );
+    else if (req.method === 'GET' && url.searchParams.get('list-type') === '2') {
       const bucketName = key.replace(/\/$/, '');
       const prefix = url.searchParams.get('prefix') ?? '';
       const contents = [...objects]
@@ -241,6 +257,7 @@ async function startFakeR2(): Promise<FakeR2> {
     objects,
     putsFail: false,
     failedPuts: 0,
+    linksFail: false,
     stop: () => {
       fake.closeAllConnections();
       fake.close();
@@ -357,8 +374,9 @@ async function openDiary(hasPrf: boolean): Promise<Opened> {
 }
 
 /**
- * The context's page on the diary, its errors collected: every non-local
- * request answered with an empty 204, any analytics request noted.
+ * The context's page on the diary, its errors collected: every request to
+ * neither the diary nor the bucket (its read links) answered with an empty
+ * 204, any analytics request noted.
  */
 async function diaryPage(
   context: BrowserContext
@@ -370,7 +388,9 @@ async function diaryPage(
   await context.route('**/*', (route) => {
     const url = new URL(route.request().url());
     if (/\/ingest\/|posthog/.test(url.href)) analytics.push(url.href);
-    return url.origin === origin ? route.continue() : route.fulfill({ status: 204 });
+    return url.origin === origin || url.origin === new URL(bucket.url).origin
+      ? route.continue()
+      : route.fulfill({ status: 204 });
   });
   const page = await context.newPage();
   const errors: string[] = [];
@@ -430,8 +450,8 @@ async function drawn(
 
 /**
  * Whether a blob: URL still loads in the page, as an image or as audio: the
- * CSP allows blob: for img-src and media-src only (connect-src is 'self'), so
- * fetch() would fail either way.
+ * CSP allows blob: for img-src and media-src only (connect-src is 'self' and
+ * the bucket), so fetch() would fail either way.
  */
 function stillOpens(
   page: Page,
@@ -454,6 +474,22 @@ function stillOpens(
     [src, as] as const
   );
 }
+
+/** A request for file `id`'s sealed bytes, through its read link (the bucket) or its route. */
+const readsFile = (id: string) => (url: URL) => url.pathname.endsWith(`/${id}`);
+
+/**
+ * Answers a read of a file's bytes with `status`, from the bucket or the
+ * route; the CORS header lets a refusal from the bucket reach the page as
+ * one, as the bucket's rule does.
+ */
+const refuseRead = (route: Route, status: number) =>
+  route.fulfill({
+    status,
+    contentType: 'application/json',
+    headers: { 'Access-Control-Allow-Origin': '*' },
+    body: '{"error":"e2e"}',
+  });
 
 async function sessionCookie(context: BrowserContext): Promise<string | undefined> {
   return (await context.cookies(origin)).find((c) => c.name === 'diary_session')?.value;
@@ -849,7 +885,7 @@ test('an agent writes through its link; the page reads it and the server holds o
 
   // Back to the diary: it loads afresh and shows both, oldest first.
   const photoFetched = page.waitForResponse((r) =>
-    r.url().includes('/api/diary/photos/')
+    r.url().includes(`/diary/photos/${uploaded.photo}`)
   );
   await page.getByRole('button', { name: 'diary', exact: true }).click();
   const day = page.getByRole('region', { name: headingDay(today, today), exact: true });
@@ -872,11 +908,13 @@ test('an agent writes through its link; the page reads it and the server holds o
   await rows.nth(1).getByText(SECOND, { exact: true }).waitFor();
   assert.equal(await rows.nth(1).locator('b').count(), 0);
 
-  // The photo: ciphertext from the server, decrypted and drawn in the page.
+  // The photo: ciphertext read straight from the bucket through a read link
+  // the server signed for 5 minutes, decrypted and drawn in the page.
   const fetched = await photoFetched;
-  assert.equal(new URL(fetched.url()).pathname, `/api/diary/photos/${uploaded.photo}`);
-  assert.match(fetched.headers()['cache-control'] ?? '', /no-store/);
-  assert.equal(fetched.headers()['content-type'], 'application/octet-stream');
+  const direct = new URL(fetched.url());
+  assert.equal(direct.origin, new URL(bucket.url).origin);
+  assert.equal(direct.pathname, `/${BUCKET}/diary/photos/${uploaded.photo}`);
+  assert.equal(direct.searchParams.get('X-Amz-Expires'), '300');
   assert.deepEqual(await fetched.body(), object);
   const thumb = day.getByRole('button', { name: /^open photo 1 of 1, / });
   const shown = await drawn(thumb.locator('img'));
@@ -1923,19 +1961,14 @@ async function audioRun(engine: Engine, t: TestContext): Promise<void> {
   assert.match(read, /\(3 audio files\)/);
   assert.ok(!read.includes('"type":"audio"'), read);
 
-  // One file whose bytes never arrive (it stays opening), one the server fails.
+  // One file whose bytes never arrive (it stays opening), one that storage
+  // and the server both fail.
   const held: unknown[] = [];
-  await context.route(`**/api/diary/audio/${saved[at('loading')].audio[0]}`, (route) => {
+  await context.route(readsFile(saved[at('loading')].audio[0]), (route) => {
     held.push(route);
   });
   const failId = saved[at('failed')].audio[0];
-  await context.route(`**/api/diary/audio/${failId}`, (route) =>
-    route.fulfill({
-      status: 500,
-      contentType: 'application/json',
-      body: '{"error":"e2e"}',
-    })
-  );
+  await context.route(readsFile(failId), (route) => refuseRead(route, 500));
 
   await page.getByRole('button', { name: 'diary', exact: true }).click();
   const day = page.getByRole('region', {
@@ -2286,6 +2319,7 @@ async function audioRun(engine: Engine, t: TestContext): Promise<void> {
   const unexpected = errors.filter(
     (e) =>
       e !== `500 GET /api/diary/audio/${failId}` &&
+      e !== `500 GET /${BUCKET}/diary/photos/${failId}` &&
       !/Failed to load resource: the server responded with a status of 500/.test(e)
   );
   assert.deepEqual(unexpected, []);
@@ -2718,14 +2752,18 @@ async function videoRun(engine: Engine): Promise<void> {
     sleep(1500)
       .then(() => route.continue())
       .catch(() => {});
-  await page.route('**/api/diary/video/**', opening);
+  // Parts are read from the bucket through their links (the route is the fallback).
+  const isPart = (url: URL) =>
+    url.origin === new URL(bucket.url).origin ||
+    url.pathname.startsWith('/api/diary/video/');
+  await page.route(isPart, opening);
   await tile.getByRole('button', { name: /^play video, / }).click();
   await tile.getByRole('status').waitFor();
   await entryShot(page, tile, name('opening'));
   const video = tile.locator('video');
   // Opened: the status gives way to the video's first frame.
   await tile.getByRole('status').waitFor({ state: 'detached', timeout: 30_000 });
-  await page.unroute('**/api/diary/video/**', opening);
+  await page.unroute(isPart, opening);
   await video.evaluate((el: HTMLVideoElement) => {
     const seen = { rose: false, ended: false, error: '' };
     (el as Watched).e2eSeen = seen;
@@ -2744,7 +2782,19 @@ async function videoRun(engine: Engine): Promise<void> {
     30_000
   ).catch(async (err: unknown) => {
     throw new Error(
-      `${String(err)}: ${JSON.stringify(await video.evaluate((el: Watched) => el.e2eSeen))}`
+      `${String(err)}: ${JSON.stringify(
+        await video.evaluate((el: Watched) => ({
+          ...el.e2eSeen,
+          time: el.currentTime,
+          duration: el.duration,
+          paused: el.paused,
+          ready: el.readyState,
+          buffered: Array.from({ length: el.buffered.length }, (_, i) => [
+            el.buffered.start(i),
+            el.buffered.end(i),
+          ]),
+        }))
+      )}`
     );
   });
   assert.equal(await video.evaluate((el: Watched) => el.e2eSeen?.rose), true);
@@ -3201,8 +3251,8 @@ const API_CALL_MS = 450;
 const DIRECT_PART_MS = 260;
 /** Tap to first frame, at most, on home Wi-Fi. */
 const FIRST_FRAME_TARGET_MS = 2000;
-/** Off until the direct reads land (plan step 5); until then the timing is only printed. */
-const ASSERT_FIRST_FRAME = false;
+/** On since the direct reads landed (plan step 5); before them the timing was only printed. */
+const ASSERT_FIRST_FRAME = true;
 
 /** Holds every request in `context` that production makes slow by the time it takes there. */
 async function productionDelays(context: BrowserContext): Promise<void> {
@@ -3734,10 +3784,15 @@ function videoFragments(bytes: Buffer): { at: number; time: number }[] {
   return out;
 }
 
+/** A file read the page saw refused, from the route or the bucket, as the page's errors list it. */
+const refusedRead = new RegExp(
+  `^\\d{3} GET /(?:api/diary/|${BUCKET}/diary/photos/)|status of \\d{3}`
+);
+
 /** Only the refused requests a case provoked are in the page's errors; then the context closes. */
 async function streamDone(s: Streamed): Promise<void> {
   assert.deepEqual(
-    s.errors.filter((e) => !/^\d{3} GET \/api\/diary\/|status of \d{3}/.test(e)),
+    s.errors.filter((e) => !refusedRead.test(e)),
     []
   );
   await s.context.close();
@@ -3860,13 +3915,7 @@ for (const engine of ['chrome', 'webkit'] as const) {
       const video = await recordingIn(engine);
       let failing = true;
       const s = await streamDiary(engine, video, (i, route) =>
-        i === 3 && failing
-          ? route.fulfill({
-              status: 503,
-              contentType: 'application/json',
-              body: '{"error":"e2e"}',
-            })
-          : partAfter(300)(i, route)
+        i === 3 && failing ? refuseRead(route, 503) : partAfter(300)(i, route)
       );
       await playButton(s.tile).click();
       await s.tile
@@ -3898,13 +3947,7 @@ for (const engine of ['chrome', 'webkit'] as const) {
     async () => {
       const video = await recordingIn(engine);
       const s = await streamDiary(engine, video, (i, route) =>
-        i === 2
-          ? route.fulfill({
-              status: 404,
-              contentType: 'application/json',
-              body: '{"error":"not found"}',
-            })
-          : partAfter(300)(i, route)
+        i === 2 ? refuseRead(route, 404) : partAfter(300)(i, route)
       );
       await playButton(s.tile).click();
       await s.tile
@@ -3928,9 +3971,15 @@ for (const engine of ['chrome', 'webkit'] as const) {
         assert.ok(el);
         if (how === 'lock')
           await s.page.getByRole('button', { name: 'lock', exact: true }).click();
-        // Ends every session (lib/webauthn/store.ts, revokeSessions): the page
-        // hears of it on its next request, a part's.
-        else await local.raw.send(['INCR', 'ks:session:epoch']);
+        // Ends every session (lib/webauthn/store.ts, revokeSessions). The
+        // parts are read from the bucket through links that work for 5
+        // minutes (FILE_LINK_SEC), so the page hears of it on its next
+        // request to the server: the read links asked for again once those
+        // run out, moved forward here on the page's clock.
+        else {
+          await local.raw.send(['INCR', 'ks:session:epoch']);
+          await s.page.clock.fastForward('05:00');
+        }
         await unlockButton(s.page)
           .waitFor({ timeout: 30_000 })
           .catch(async (err: unknown) => {
@@ -4055,6 +4104,133 @@ for (const { from, to, what, video: made } of crossings)
       assert.ok(frame.time < 1, `it starts at ${frame.time} s`);
       await toTheEnd(s, `the ${engineName(from)} recording`);
       await streamDone(s);
+    }
+  );
+
+// Direct reads (plan step 5): the page reads sealed files straight from the
+// bucket through read links the server signs, from each file's own route
+// when the bucket refuses a link, and asks for fresh links after a lock.
+
+const PHOTO_AND_TONE = 'a photo and a tone';
+
+for (const engine of ['chrome', 'webkit'] as const)
+  test(
+    `direct reads: photos, audio and video come from the bucket, from their routes when it refuses the links, and a lock forgets the links, in ${engineName(engine)}`,
+    { skip: engine === 'webkit' && WEBKIT_MISSING, timeout: 300_000 },
+    async () => {
+      const video = await recordingIn(engine);
+      const { context, page, errors } = await openVideoDiary(engine);
+      try {
+        await unlock(page, errors, createButton(page));
+        const link = await connectAgent(page);
+        const agent = mcpClient(link);
+        await agent.initialize();
+        const sent = await fetch(`${link}/photos`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'image/jpeg' },
+          body: new Uint8Array(await makePhoto()),
+        });
+        assert.equal(sent.status, 201);
+        const photo = ((await sent.json()) as { photo: string }).photo;
+        const audio = await uploadAudio(
+          link,
+          audioFile('tone.wav', wav({ seconds: 5 }), 'audio/wav', 'audio/wav')
+        );
+        await saveEntry(agent, {
+          text: PHOTO_AND_TONE,
+          photos: [{ upload: photo }],
+          audio: [{ upload: audio }],
+        });
+        const { parts } = await writeVideoEntry(context, await ownerKey(), video, 3);
+
+        const seen: URL[] = [];
+        page.on('request', (req) => seen.push(new URL(req.url())));
+        const bucketOrigin = new URL(bucket.url).origin;
+        const viaRoute = () =>
+          seen
+            .filter(
+              (u) =>
+                u.origin === origin &&
+                /^\/api\/diary\/(?:photos|audio|video)\//.test(u.pathname)
+            )
+            .map((u) => u.pathname);
+        const fromBucket = () =>
+          seen.filter((u) => u.origin === bucketOrigin).map((u) => u.pathname);
+        const linksAsked = (id: string) =>
+          seen.some(
+            (u) =>
+              u.origin === origin &&
+              u.pathname === '/api/diary/files' &&
+              (u.searchParams.get('ids') ?? '').split(',').includes(id)
+          );
+        /** Unlocks; then the photo is drawn, the tone plays and the video shows a frame. */
+        const showsAll = async () => {
+          await unlock(page, errors);
+          const row = page.getByRole('listitem').filter({ hasText: PHOTO_AND_TONE });
+          await drawn(
+            row.getByRole('button', { name: /^open photo 1 of 1, / }).locator('img')
+          );
+          const label = await row.locator('time').innerText();
+          await startPlaying(
+            player(
+              row.getByRole('group', { name: `audio, ${label} entry`, exact: true }),
+              `audio 1 of 1, ${label} entry`
+            )
+          );
+          const tile = videoGroups(page).first();
+          const { frame } = await watchTile(page, tile);
+          await playButton(tile).click();
+          await firstFrame({ context, page, errors, tile, parts, asked: [], frame });
+        };
+        const lock = async () => {
+          await page.getByRole('button', { name: 'lock', exact: true }).click();
+          await unlockButton(page).waitFor();
+          seen.length = 0;
+        };
+
+        // 1. Every file straight from the bucket: none through its route.
+        await page.goto(`${origin}/`);
+        seen.length = 0;
+        await showsAll();
+        assert.deepEqual(viaRoute(), []);
+        for (const id of [photo, audio, parts[0]])
+          assert.ok(
+            fromBucket().includes(`/${BUCKET}/diary/photos/${id}`),
+            `${id} was not read from the bucket: ${fromBucket().join(' ')}`
+          );
+
+        // 2. A lock forgets the links: the next unlock asks for them again.
+        await lock();
+        await showsAll();
+        assert.ok(linksAsked(photo), 'no read links asked for after the unlock');
+        assert.ok(linksAsked(parts[0]), "no read link asked for the video's parts");
+        assert.deepEqual(viaRoute(), []);
+
+        // 3. The bucket refusing the links: every file through its route.
+        await lock();
+        bucket.linksFail = true;
+        await showsAll();
+        for (const path of [
+          `/api/diary/photos/${photo}`,
+          `/api/diary/audio/${audio}`,
+          `/api/diary/video/${parts[0]}`,
+        ])
+          assert.ok(
+            viaRoute().includes(path),
+            `${path} was not read: ${viaRoute().join(' ')}`
+          );
+        assert.ok(
+          fromBucket().includes(`/${BUCKET}/diary/photos/${photo}`),
+          'the photo was not tried from the bucket first'
+        );
+        assert.deepEqual(
+          errors.filter((e) => !refusedRead.test(e)),
+          []
+        );
+      } finally {
+        bucket.linksFail = false;
+        await context.close();
+      }
     }
   );
 

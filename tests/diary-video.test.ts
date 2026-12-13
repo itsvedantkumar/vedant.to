@@ -525,10 +525,14 @@ async function sealedParts(n = 6) {
   return { ids, plain, sealed };
 }
 
+/** The links route giving no read links, so every file is read through its route. */
+const NO_LINKS = '/api/diary/files?';
+const noLinks = () => Response.json({ links: {}, ttl: 300 });
+
 /**
- * A stand-in for the video route: each request waits until `answer(id)` is
- * called for it, and fails with the abort when its signal aborts; `asked`
- * lists them in order, `most` how many were open at once.
+ * A stand-in for the video route (no read links): each request waits until
+ * `answer(id)` is called for it, and fails with the abort when its signal
+ * aborts; `asked` lists them in order, `most` how many were open at once.
  */
 function heldRoute(t: TestContext) {
   const asked: { path: string; signal: AbortSignal | null }[] = [];
@@ -541,6 +545,7 @@ function heldRoute(t: TestContext) {
   let open = 0;
   let most = 0;
   t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    if (input.startsWith(NO_LINKS)) return noLinks();
     asked.push({ path: input, signal: init?.signal ?? null });
     open++;
     most = Math.max(most, open);
@@ -639,6 +644,7 @@ test('a sealed file is read from its kind’s route and opened under its own lab
   const plain = new Uint8Array(randomBytes(50));
   const asked: string[] = [];
   t.mock.method(globalThis, 'fetch', async (input: string) => {
+    if (input.startsWith(NO_LINKS)) return noLinks();
     asked.push(input);
     return new Response(await sealBytes(key, plain, photoAad(id)));
   });
