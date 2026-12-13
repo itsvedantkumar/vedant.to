@@ -19,6 +19,11 @@ const PARTS_IN_FLIGHT = 4;
 const LINKS_PER_ASK = 100;
 /** A link is asked for again this long before it expires, so none is used as it dies. */
 const LINK_MARGIN_MS = 30_000;
+/**
+ * After the links route or storage fails, links are not asked for this long:
+ * reads go straight to their routes, not one wasted round trip per file.
+ */
+const LINKS_REST_MS = 60_000;
 
 type LinkAnswer = string | null | 'ended';
 
@@ -30,14 +35,18 @@ const asking = new Map<string, Promise<LinkAnswer>>();
 let waiting = new Map<string, (answer: LinkAnswer) => void>();
 /** Bumped by forgetLinks, so an answer to a request sent before it is not cached. */
 let generation = 0;
+/** Until when (the page's clock) no link is asked for or used: see LINKS_REST_MS. */
+let restUntil = 0;
 
 /**
  * File `id`'s read link: a cached one while it lasts, else asked for
  * together with every other id asked for in the same tick. null when the
  * server gives none (the file is not live, storage keys are not set, the
- * request failed); 'ended' when the session is gone.
+ * request failed) or while links rest after a failure; 'ended' when the
+ * session is gone.
  */
 export function fileLink(id: string): Promise<LinkAnswer> {
+  if (restUntil > Date.now()) return Promise.resolve(null);
   const known = links.get(id);
   if (known && known.until > Date.now()) return Promise.resolve(known.url);
   const asked = asking.get(id);
@@ -66,6 +75,7 @@ async function askLinks(batch: [string, (answer: LinkAnswer) => void][]): Promis
   } catch {
     // No links: every file of the batch is read through its route.
   }
+  if (answer === null && sent === generation) restUntil = Date.now() + LINKS_REST_MS;
   const until =
     answer && answer !== 'ended' ? Date.now() + answer.ttl * 1000 - LINK_MARGIN_MS : 0;
   for (const [id, resolve] of batch) {
@@ -91,10 +101,12 @@ export function warmLinks(ids: string[]): void {
 
 /**
  * Drops every read link (the diary locked): the next read asks for a fresh
- * one. Ids still queued hear null, and answers on their way are not kept.
+ * one, even while links rest. Ids still queued hear null, and answers on
+ * their way are not kept.
  */
 export function forgetLinks(): void {
   generation++;
+  restUntil = 0;
   links.clear();
   asking.clear();
   for (const resolve of waiting.values()) resolve(null);
@@ -119,7 +131,7 @@ async function readDirect(
 /**
  * A sealed file's plain bytes, or 'ended' when the session is gone. Read
  * from storage through its link; without a link, or when storage refuses it
- * (the link is then forgotten), from its route. Throws when the route answers
+ * (the link is then forgotten and links rest), from its route. Throws when the route answers
  * anything else (404, a 503 while storage is down), the bytes do not open
  * under `aad`, or `signal` aborts.
  */
@@ -134,9 +146,11 @@ export async function readSealedBytes(
   signal?.throwIfAborted();
   if (link === 'ended') return 'ended';
   if (link) {
+    const sent = generation;
     const sealed = await readDirect(link, signal);
     if (sealed) return openBytes(key, sealed, aad);
     if (links.get(id)?.url === link) links.delete(id);
+    if (sent === generation) restUntil = Date.now() + LINKS_REST_MS;
   }
   const res = await fetch(`/api/diary/${kind}/${encodeURIComponent(id)}`, { signal });
   if (res.status === 401) return 'ended';

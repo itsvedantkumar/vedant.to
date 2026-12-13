@@ -949,12 +949,11 @@ test('the CLI with --photos writes a video next to its day, private, with the sa
   const out = join(outDir, `${parts[0].id}.mp4`);
   assert.equal(sha256(readFileSync(out)), sha);
   assert.equal(statSync(out).mode & 0o777, 0o600);
-  assert.deepEqual(readdirSync(outDir).sort(), [
-    '2026-12-10.md',
-    '2026-12-11.md',
-    VIDEO_DAY,
-    `${parts[0].id}.mp4`,
-  ]);
+  // Sorted on both sides: a random id may sort before the day files.
+  assert.deepEqual(
+    readdirSync(outDir).sort(),
+    ['2026-12-10.md', '2026-12-11.md', VIDEO_DAY, `${parts[0].id}.mp4`].sort()
+  );
   assert.equal(
     readFileSync(join(outDir, VIDEO_DAY), 'utf8'),
     videoPage(parts[0].id, true)
