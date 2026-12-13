@@ -2729,9 +2729,13 @@ async function videoRun(engine: Engine): Promise<void> {
     key.startsWith(`${BUCKET}/diary/photos/`)
   );
   assert.ok(objects.length >= 2, `${objects.length} objects`);
+  // The recording's first 32 bytes (its container header) appear in no object.
+  // A 4-byte tag like 'ftyp' is found by chance in about one 4 MiB ciphertext
+  // in a thousand; 32 bytes never are.
+  const head = (await recordedBytes(page)).subarray(0, 32);
+  assert.equal(head.length, 32);
   for (const [key, body] of objects) {
-    assert.ok(!body.includes('ftyp'), `${key} holds an MP4 header`);
-    assert.ok(!body.includes('webm'), `${key} holds a WebM header`);
+    assert.ok(!body.includes(head), `${key} holds the recording's header`);
   }
   const records = await fileRecords();
   assert.ok(Object.values(records).some((r) => r.k === 'v'));
@@ -4056,6 +4060,51 @@ for (const engine of ['chrome', 'webkit'] as const) {
         );
       }
       await streamDone({ context, errors } as Streamed);
+    }
+  );
+
+  // A WebKit take's first range starts about 20 ms in. Seeking there before
+  // the first frame showed, with the tap's play() still pending, left WebKit
+  // "playing" with its clock stopped (readyState 4, all of it buffered, time
+  // never moving) in 8 of 20 and 2 of 10 starts on 2026-12-13; with the bug,
+  // ten starts in a row all move about once in a hundred runs.
+  test(
+    `stream: a WebKit take starts moving on each of ten taps, in ${name}`,
+    { skip: WEBKIT_MISSING, timeout: 300_000 },
+    async () => {
+      const s = await streamDiary(
+        engine,
+        await recordingIn('webkit'),
+        partAfter(500),
+        [0]
+      );
+      const video = s.tile.locator('video');
+      for (let tap = 1; tap <= 10; tap++) {
+        if (tap > 1) {
+          await s.page.reload();
+          await unlock(s.page, s.errors);
+        }
+        await playButton(s.tile).click();
+        let state = '';
+        await until(
+          async () => {
+            const now = await video.evaluate((el: HTMLVideoElement) => ({
+              time: el.currentTime,
+              paused: el.paused,
+              ready: el.readyState,
+              buffered: Array.from({ length: el.buffered.length }, (_, i) => [
+                el.buffered.start(i),
+                el.buffered.end(i),
+              ]),
+            }));
+            state = JSON.stringify(now);
+            return now.time > 1;
+          },
+          () => `tap ${tap}: the video never moved past 1 s: ${state}`,
+          15_000
+        );
+      }
+      await streamDone(s);
     }
   );
 }

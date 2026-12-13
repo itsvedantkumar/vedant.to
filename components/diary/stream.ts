@@ -391,8 +391,11 @@ export function openStream(el: HTMLVideoElement, o: StreamOptions): { close(): v
       if (o.seconds > 0) ms.duration = o.seconds;
       if (!(await append(buffer, part0, false)) || closed) return;
       appended(buffer, 0);
-      const b = buffer.buffered;
-      if (el.currentTime === 0 && b.length && b.start(0) > 0) el.currentTime = b.start(0);
+      // The first range may start a little after 0 (in WebKit's takes about
+      // 20 ms in, at the first whole sound frame); both engines play across
+      // that gap by themselves. No seek to it here: a seek before the first
+      // frame shows, while the tap's play() is pending, leaves WebKit
+      // "playing" with its clock stopped for good, about one start in three.
       sb = buffer;
       wake();
     } catch {
