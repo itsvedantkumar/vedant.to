@@ -40,7 +40,7 @@ type Answer = Response | 'throw';
 function network(
   t: TestContext,
   o: {
-    links?: (ids: string[]) => Answer;
+    links?: (ids: string[]) => Answer | undefined;
     storage?: (url: string) => Answer;
     route?: (path: string) => Answer;
     sealed?: Uint8Array<ArrayBuffer>;
@@ -161,8 +161,10 @@ for (const [what, refusal] of [
   ['storage refusing the link (403)', () => new Response('<Error/>', { status: 403 })],
   ['storage out of reach', () => 'throw' as const],
 ] as const)
-  test(`${what}: the file is read from its route and the link is forgotten`, async (t) => {
+  test(`${what}: the file is read from its route, and links rest for 60 s`, async (t) => {
     const p = await photo();
+    let now = 1_000_000;
+    t.mock.method(Date, 'now', () => now);
     let refusing = true;
     const net = network(t, {
       sealed: p.sealed,
@@ -174,12 +176,70 @@ for (const [what, refusal] of [
       linkOf(p.id),
       `/api/diary/photos/${p.id}`,
     ]);
-    // Forgotten: the next read asks for a fresh link.
+    // Within 60 s the next read goes straight to its route, asking for no link.
     refusing = false;
+    now += 60_000 - 1;
+    assert.deepEqual(await readSealedBytes(key, 'photos', p.id, photoAad(p.id)), p.plain);
+    assert.equal(net.linkAsks().length, 1);
+    assert.equal(net.asked.at(-1), `/api/diary/photos/${p.id}`);
+    // After it, the link was forgotten: the next read asks for a fresh one.
+    now += 1;
     assert.deepEqual(await readSealedBytes(key, 'photos', p.id, photoAad(p.id)), p.plain);
     assert.equal(net.linkAsks().length, 2);
     assert.equal(net.asked.at(-1), linkOf(p.id));
   });
+
+for (const [what, failure] of [
+  ['answering 503', () => Response.json({ error: 'files unavailable' }, { status: 503 })],
+  ['out of reach', () => 'throw' as const],
+] as const)
+  test(`the links route ${what}: no links are asked for 60 s, reads use the routes`, async (t) => {
+    const parts = ids(3);
+    const plain = new Uint8Array(randomBytes(64));
+    const sealedFor = new Map<string, Uint8Array<ArrayBuffer>>();
+    for (const id of parts) sealedFor.set(id, await sealBytes(key, plain, videoAad(id)));
+    let now = 1_000_000;
+    t.mock.method(Date, 'now', () => now);
+    let failing = true;
+    const net = network(t, {
+      links: () => (failing ? failure() : undefined),
+      route: (path) => new Response(sealedFor.get(path.split('/').at(-1)!)),
+      storage: (url) => new Response(sealedFor.get(parts.find((p) => url.includes(p))!)),
+    });
+    assert.deepEqual(await readVideoPart(key, parts, 0), plain);
+    failing = false;
+    now += 60_000 - 1;
+    assert.deepEqual(await readVideoPart(key, parts, 1), plain);
+    assert.deepEqual(
+      await readSealedBytes(key, 'video', parts[2], videoAad(parts[2])),
+      plain
+    );
+    assert.deepEqual(net.linkAsks(), [`/api/diary/files?ids=${parts.join(',')}`]);
+    assert.deepEqual(net.asked.slice(1), [
+      `/api/diary/video/${parts[0]}`,
+      `/api/diary/video/${parts[1]}`,
+      `/api/diary/video/${parts[2]}`,
+    ]);
+    now += 1;
+    assert.deepEqual(await readVideoPart(key, parts, 1), plain);
+    assert.equal(net.linkAsks().length, 2);
+    assert.equal(net.asked.at(-1), linkOf(parts[1]));
+  });
+
+test('forgetLinks ends the rest after a links failure', async (t) => {
+  const [a] = ids(1);
+  let failing = true;
+  const net = network(t, {
+    links: () => (failing ? Response.json({ error: 'x' }, { status: 503 }) : undefined),
+  });
+  assert.equal(await fileLink(a), null);
+  failing = false;
+  assert.equal(await fileLink(a), null);
+  assert.equal(net.linkAsks().length, 1);
+  forgetLinks();
+  assert.equal(await fileLink(a), linkOf(a));
+  assert.equal(net.linkAsks().length, 2);
+});
 
 test('a read aborted while storage answers fails with the abort and does not fall back', async (t) => {
   const p = await photo();

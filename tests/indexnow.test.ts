@@ -5,9 +5,11 @@
 //   zero or two such files throws.
 // - isDraft: a `draft: true` line (with surrounding whitespace) flags a
 //   source string; anything else does not.
-// - collectUrls: 4 static paths first, then posts/daily slugs sorted by
-//   filename, per-collection; drafts excluded, non-.mdoc files ignored, and
-//   a missing collection directory is tolerated rather than throwing.
+// - collectUrls: 5 static paths first, then posts/daily slugs sorted by
+//   filename, per-collection; drafts and undated items (no `publishedAt` for a
+//   post, no `date` for a daily entry, as the site hides them) excluded,
+//   non-.mdoc files ignored, and a missing collection directory is tolerated
+//   rather than throwing.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
@@ -87,9 +89,39 @@ test('isDraft: false for empty source', () => {
 
 // --- collectUrls ---------------------------------------------------------------
 
-function writeMdoc(dir: string, name: string, draft = false): void {
-  writeFileSync(join(dir, name), draft ? 'title: x\ndraft: true\n' : 'title: x\n');
+/** A post or daily entry dated by both fields, as Keystatic writes its front matter. */
+function writeMdoc(
+  dir: string,
+  name: string,
+  draft = false,
+  dates = 'publishedAt: 2025-01-01\ndate: 2025-01-01\n'
+): void {
+  writeFileSync(join(dir, name), `---\ntitle: x\n${dates}draft: ${draft}\n---\nbody\n`);
 }
+
+test('collectUrls: leaves out posts without publishedAt and daily entries without date', () => {
+  withTempDir((dir) => {
+    const posts = join(dir, 'content/posts');
+    const daily = join(dir, 'content/daily');
+    mkdirSync(posts, { recursive: true });
+    mkdirSync(daily, { recursive: true });
+    writeMdoc(posts, 'dated.mdoc', false, 'publishedAt: 2025-01-01\n');
+    writeMdoc(posts, 'undated.mdoc', false, 'date: 2025-01-01\n');
+    writeMdoc(posts, 'empty.mdoc', false, "publishedAt: ''\n");
+    writeFileSync(
+      join(posts, 'in-body.mdoc'),
+      '---\ntitle: x\ndraft: false\n---\npublishedAt: 2025-01-01\n'
+    );
+    writeMdoc(daily, 'dated.mdoc', false, 'date: 2025-01-01\n');
+    writeMdoc(daily, 'undated.mdoc', false, 'publishedAt: 2025-01-01\n');
+
+    const urls = collectUrls('example.com', dir).slice(5);
+    assert.deepEqual(urls, [
+      'https://example.com/blog/dated',
+      'https://example.com/daily/dated',
+    ]);
+  });
+});
 
 test('collectUrls: static paths first, then posts and daily use the given host', () => {
   withTempDir((dir) => {

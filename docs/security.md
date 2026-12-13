@@ -4,17 +4,17 @@ What runs where. The repo is public, so treat every gap here as internet-visible
 
 ## Gates
 
-| Tool              | Where                                           | Command                                                                  |
-| ----------------- | ----------------------------------------------- | ------------------------------------------------------------------------ |
-| eslint (security) | pre-push and Vercel build, via `npm run check`  | `npm run lint`                                                           |
-| gitleaks          | pre-push, over the pushed commits, if installed | `gitleaks git --config .gitleaks.toml --log-opts="--all"` (full history) |
-| osv-scanner       | pre-push, if installed                          | `osv-scanner scan --lockfile package-lock.json`                          |
-| Secret scanning   | GitHub, with push protection                    | repository settings                                                      |
-| Dependabot        | GitHub alerts and security update PRs           | `.github/dependabot.yml`                                                 |
-| npm audit         | manual                                          | `npm audit --omit=dev --audit-level=high`                                |
-| semgrep           | manual                                          | `semgrep scan --config auto`                                             |
-| nuclei            | manual, after a deploy                          | `nuclei -u <url> -severity medium,high,critical -silent`                 |
-| ZAP baseline      | manual, after a deploy                          | `docker run --rm -t zaproxy/zap-stable zap-baseline.py -t <url>`         |
+| Tool              | Where                                                           | Command                                                                              |
+| ----------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| eslint (security) | pre-push and Vercel build, via `npm run check`                  | `npm run lint`                                                                       |
+| gitleaks          | pre-push, over the pushed commits (`$base..HEAD`), if installed | by hand, the full history: `gitleaks git --config .gitleaks.toml --log-opts="--all"` |
+| osv-scanner       | pre-push, if installed                                          | `osv-scanner scan --lockfile package-lock.json`                                      |
+| Secret scanning   | GitHub, with push protection                                    | repository settings                                                                  |
+| Dependabot        | GitHub alerts and security update PRs                           | `.github/dependabot.yml`                                                             |
+| npm audit         | manual                                                          | `npm audit --omit=dev --audit-level=high`                                            |
+| semgrep           | manual                                                          | `semgrep scan --config auto`                                                         |
+| nuclei            | manual, after a deploy                                          | `nuclei -u <url> -severity medium,high,critical -silent`                             |
+| ZAP baseline      | manual, after a deploy                                          | `docker run --rm -t zaproxy/zap-stable zap-baseline.py -t <url>`                     |
 
 `.githooks/pre-push` runs `npm run verify` first, then each scanner that is installed; a
 missing scanner is skipped with a message, not a failure. Install them with

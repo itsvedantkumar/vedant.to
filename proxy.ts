@@ -54,14 +54,13 @@ function makeNonce(): string {
 }
 
 /**
- * CSP for the diary host (docs/diary.md). Stricter than the CMS's: the diary
- * talks to nothing but its own API, so no third-party origin appears anywhere,
- * and `connect-src 'self'` is what keeps analytics out even if a script tried.
- * Audio plays from a blob: URL of the file decrypted in the page, so media may
- * come from blob: and nowhere else.
- * The one other origin the page may fetch from is R2's S3 API, when its keys
- * are set: sealed files are read through signed links (GET /api/diary/files),
- * and that API accepts nothing without a signature.
+ * CSP for the diary host (docs/diary.md). Stricter than the CMS's: connect-src
+ * is the diary's own API plus, when R2's keys are set, R2's S3 API origin,
+ * where sealed files are read and written through signed links
+ * (/api/diary/files) and nothing is accepted without a signature. No other
+ * origin appears, which keeps analytics out even if a script tried.
+ * Audio and video play from blob: URLs of files decrypted in the page, so media
+ * may come from blob: and nowhere else.
  * The page is force-dynamic (app/diary/layout.tsx), so a nonce is safe here.
  */
 function buildDiaryCSP(nonce?: string): string {

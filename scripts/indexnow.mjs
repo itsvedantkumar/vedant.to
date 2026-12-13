@@ -7,7 +7,7 @@
 // Set INDEXNOW_FORCE=1 to run by hand.
 //
 // The key is whichever `public/<32 hex>.txt` file exists, so rotating it is a
-// one-file change (see README "Make it yours").
+// one-file change (see README "Forking" and DEPLOY.md step 2).
 
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -19,9 +19,10 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 /** Index-only sections: no per-item route, so only the listing page is submitted. */
 const STATIC_PATHS = ['/', '/blog', '/daily', '/quotes', '/sidequests'];
 
+/** `dated`: the field without which the site hides an item (lib/posts.ts, lib/daily.ts). */
 const COLLECTIONS = [
-  { dir: 'content/posts', route: '/blog' },
-  { dir: 'content/daily', route: '/daily' },
+  { dir: 'content/posts', route: '/blog', dated: 'publishedAt' },
+  { dir: 'content/daily', route: '/daily', dated: 'date' },
 ];
 
 export function findKey(publicDir) {
@@ -37,14 +38,22 @@ export function isDraft(source) {
   return /^draft:\s*true\s*$/m.test(source);
 }
 
+/** Whether the front matter of `source` gives `field` a date (YYYY-MM-DD, quoted or not). */
+export function isDated(source, field) {
+  const front = /^---\r?\n([\s\S]*?)\r?\n---/.exec(source)?.[1] ?? '';
+  return new RegExp(`^${field}:[ \\t]*['"]?\\d{4}-\\d{2}-\\d{2}`, 'm').test(front);
+}
+
 export function collectUrls(host, contentRoot = root) {
   const urls = STATIC_PATHS.map((p) => `https://${host}${p}`);
-  for (const { dir, route } of COLLECTIONS) {
+  for (const { dir, route, dated } of COLLECTIONS) {
     const abs = join(contentRoot, dir);
     if (!existsSync(abs)) continue;
     for (const file of readdirSync(abs).sort()) {
       if (!file.endsWith('.mdoc')) continue;
-      if (isDraft(readFileSync(join(abs, file), 'utf8'))) continue;
+      const source = readFileSync(join(abs, file), 'utf8');
+      // The site's rule: live only when dated and not a draft.
+      if (isDraft(source) || !isDated(source, dated)) continue;
       urls.push(`https://${host}${route}/${file.slice(0, -5)}`);
     }
   }

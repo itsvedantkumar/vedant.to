@@ -13,11 +13,15 @@ Cloudflare Workers for scheduled jobs and the old site's archive.
 | ---------------------------- | ------------------------------------------------------------------ |
 | `app/(site)/`                | Public pages                                                       |
 | `app/api/`                   | Route handlers: passkey auth, Keystatic, whisper, redact           |
+| `app/diary/`                 | The private diary's page (diary host only)                         |
+| `app/api/diary/`             | The diary's API: unlock, entries, sealed files, agent link, backup |
+| `components/diary/`          | The diary page: unlock, timeline, players, recorder                |
+| `lib/diary/`                 | Diary storage, encryption, validation and the agent's MCP tools    |
 | `app/og/`                    | OG cards, prerendered at build as static PNGs at `/og/<path>`      |
 | `app/rss.xml/`, `feed.json/` | RSS 2.0 and JSON Feed                                              |
 | `app/keystatic/`             | The CMS UI                                                         |
 | `app/auth/keystatic/`        | Passkey login and device management                                |
-| `proxy.ts`                   | The `/keystatic` gate (Next 16 proxy, Node runtime)                |
+| `proxy.ts`                   | The `/keystatic` gate and the diary host's router and CSP (Node)   |
 | `instrumentation-client.ts`  | PostHog browser client, production deploys only                    |
 | `lib/`                       | Content readers, feeds, SEO, env (`lib/env.ts`), input validation  |
 | `content/`                   | Keystatic collections: `posts/`, `daily/` (`.mdoc`), `quotes/`     |
@@ -54,6 +58,7 @@ local mode and writes straight to `content/`; no GitHub credentials are needed.
 | `npm run test:integration` | Redis integration tests; needs `redis-server` on `PATH`       |
 | `npm run lighthouse`       | Build, then Lighthouse on 4 pages; fails below 0.9 (manual)   |
 | `npm run e2e`              | Browser test of the build; needs `npm run build` and Chrome   |
+| `npm run e2e:diary`        | Browser test of the diary; needs the build, Redis and Chrome  |
 | `npm run lint`             | ESLint (next + security), warnings included                   |
 | `npm run typecheck`        | `tsc --noEmit`                                                |
 | `npm run format`           | Prettier over the repo                                        |
@@ -96,8 +101,9 @@ billing issue (every job stops before it starts).
 
 1. Write in `/keystatic` on the live site. In production Keystatic commits to `main` on
    GitHub.
-2. Vercel builds the commit: `verify`, then `images:sync`, then `next build`. `postbuild`
-   pings IndexNow on production builds; the browser test runs only on preview builds.
+2. Vercel builds the commit: `verify`, then `images:sync`, then `next build`, then `e2e`.
+   `postbuild` pings IndexNow on production builds; the browser test runs only on preview
+   builds.
 3. If the build fails, the site stays on the previous deploy. GitHub's `deployment_status`
    webhook tells the ops Worker, which emails within a minute that the change did not go
    live, with the commit and build log; the health check's deploy poll is the backstop.
@@ -148,7 +154,8 @@ the text "Missing image" on the next save.
 `/rss.xml`, `/feed.json` and `/sitemap.xml` are static route handlers sharing
 `lib/feed-utils.ts`. `robots.txt` comes from `app/robots.ts`. OG cards are static files
 built at deploy; there is no runtime image endpoint. Old Framer URLs redirect to the new
-slug or to the archive (`lib/legacy-redirects.mjs`). Production answers on the site host only.
+slug or to the archive (`lib/legacy-redirects.mjs`). Production answers on two hosts: the
+site host and the diary host (`proxy.ts` keeps each to its own pages).
 
 ## /keystatic auth
 
@@ -167,7 +174,8 @@ last 30 days.
 - Architecture, diagrams, threat model, limits and recovery: [docs/diary.md](docs/diary.md).
 - Code: `app/diary/`, `app/api/diary/`, `components/diary/`, `lib/diary/`.
 - Tests: `tests/diary-*.test.ts`, and `npm run e2e:diary` (real Redis, a browser with a
-  virtual passkey, an agent over MCP).
+  virtual passkey, an agent over MCP). Diary changes need it green before merge; the Vercel
+  build does not run it.
 
 ## /whisper and /sidequests
 
@@ -183,9 +191,11 @@ That bucket is **not** backed up.
 
 Two Cloudflare Workers, both documented in [docs/ops.md](docs/ops.md):
 
-- **Ops Worker** (`npm run ops:deploy`): daily backup of the repo tarball to a private R2
-  bucket, mirror of the public assets bucket, health checks four times a day including the
-  latest Production deployment, a signed GitHub webhook that mails within a minute when a
+- **Ops Worker** (`npm run ops:deploy`): daily backup of the repo tarball and the encrypted
+  diary to a private R2 bucket, mirror of the public assets bucket, a second copy of the
+  diary to Backblaze B2 after it (when `diaryMirror` is on), health checks four times a day
+  of the site, the diary host and
+  the latest Production deployment, a signed GitHub webhook that mails within a minute when a
   Production deploy fails, alert mail through Resend.
 - **Legacy Worker** (`npm run legacy:deploy`): serves the old site's archive on its own host.
 
@@ -206,7 +216,8 @@ npx --yes vercel@59.11.0 redeploy <production deployment url>
 
 For a value you already have, pipe it in with `printf '%s' "$VALUE"` instead of `openssl`.
 The new value takes effect with the redeploy. The ops Worker's own secrets are
-`RESEND_API_KEY` and `GITHUB_WEBHOOK_SECRET` ([docs/ops.md](docs/ops.md#deploy)).
+`RESEND_API_KEY`, `GITHUB_WEBHOOK_SECRET` and `DIARY_BACKUP_TOKEN`, the last equal to the
+Vercel Production value ([docs/ops.md](docs/ops.md#deploy)).
 
 **Restore content from a backup.** Daily snapshots are `backups/repo-YYYY-MM-DD.tar.gz` in
 the private backup bucket, kept 30 days (never fewer than 7).
@@ -237,6 +248,7 @@ environment variable, domains, first passkeys, the ops Worker and a final check.
 - [docs/diary.md](docs/diary.md): the private, agent-written diary, its keys and recovery.
 - [docs/ops.md](docs/ops.md): Workers, backups, health checks, redacted lines, legacy archive.
 - [docs/security.md](docs/security.md): scanners and repository security settings.
+- [DEPLOY.md](DEPLOY.md): a fork from zero to a live copy.
 - [.env.example](.env.example): every environment variable.
 - [.omp/AGENTS.md](.omp/AGENTS.md): build, test, lint and run commands for agents.
 
