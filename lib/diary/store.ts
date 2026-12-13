@@ -640,6 +640,22 @@ export async function liveFiles(ids: string[]): Promise<string[]> {
 }
 
 /**
+ * The stored bytes (`b`) of each record of `ids`, in their order; null for an
+ * id with no record or a malformed one. One round trip.
+ */
+export async function fileSizes(ids: string[]): Promise<(number | null)[]> {
+  if (ids.length === 0) return [];
+  const records = await db().hmget<Record<string, unknown>>(PHOTOS, ...ids);
+  return ids.map((id) => {
+    const value = records?.[id];
+    const record = diaryPhotoRecordSchema.safeParse(
+      typeof value === 'string' ? safeJson(value) : value
+    );
+    return record.success ? record.data.b : null;
+  });
+}
+
+/**
  * Up to `limit` photos and audio files due to be purged at `now`: pending for longer than
  * PHOTO_PENDING_MS plus PURGE_SLACK_MS, and with `trash`, up to `limit`
  * more trashed longer than PHOTO_TRASH_MS.

@@ -37,8 +37,14 @@ setR2(r2);
 
 // Dynamic, not static: the stubs above have to be in place first.
 const store = await import('@/lib/diary/store');
-const { discardPending, photoObjectKey, photoStorage, savePhoto, storeSealed } =
-  await import('@/lib/diary/photos');
+const {
+  discardPending,
+  missingFiles,
+  photoObjectKey,
+  photoStorage,
+  savePhoto,
+  storeSealed,
+} = await import('@/lib/diary/photos');
 
 const BUCKET = 'diary-backups';
 const AGENT = 'A'.repeat(16);
@@ -398,4 +404,39 @@ test('discardPending never throws, whatever fails; each failure is logged', asyn
       ['[diary] discarding files failed'],
     ]
   );
+});
+
+test('missingFiles names the files whose object is absent or another size, asking 16 at a time', async () => {
+  const files = Array.from({ length: 40 }, (_, i) => ({ id: newEntryId(), b: 100 + i }));
+  for (const [i, { id, b }] of files.entries()) {
+    // Every fifth is never written; every seventh is a byte short.
+    if (i % 5 === 0) continue;
+    r2.objects.set(`${BUCKET}/${photoObjectKey(id)}`, new Uint8Array(i % 7 ? b : b - 1));
+  }
+  let inFlight = 0;
+  let most = 0;
+  const realSend = r2.send.bind(r2);
+  mock.method(r2, 'send', async (cmd: unknown) => {
+    most = Math.max(most, ++inFlight);
+    // One turn of the microtask queue: every request already started is
+    // still in flight while the next ones are asked.
+    await Promise.resolve();
+    try {
+      return await realSend(cmd);
+    } finally {
+      inFlight--;
+    }
+  });
+  const missing = await missingFiles(storage(), files);
+  assert.deepEqual(
+    missing,
+    files.filter((_, i) => i % 5 === 0 || i % 7 === 0).map((f) => f.id)
+  );
+  assert.equal(most, 16);
+  assert.deepEqual(await missingFiles(storage(), []), []);
+
+  r2.headsFail = true;
+  await assert.rejects(missingFiles(storage(), files.slice(1, 2)), {
+    name: 'InternalError',
+  });
 });

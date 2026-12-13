@@ -5,13 +5,21 @@ import {
   diaryUnavailable,
   requireDiaryAccess,
 } from '@/lib/diary/guard';
-import { photoStorage, readCapped, storeSealed } from '@/lib/diary/photos';
+import {
+  discardPending,
+  photoStorage,
+  readCapped,
+  reserveSealed,
+  storeSealed,
+} from '@/lib/diary/photos';
 import { OWNER_UPLOADER } from '@/lib/diary/store';
 import {
   DIARY_PHOTO_UPLOAD_MAX,
   diaryIdSchema,
   diaryOwnerFileQuerySchema,
+  diaryOwnerFileSlotBodySchema,
   parseInput,
+  parseJson,
   parseSearchParams,
 } from '@/lib/validation';
 
@@ -23,7 +31,7 @@ type Context = { params: Promise<{ id: string }> };
 /** The smallest sealed file: a 12-byte iv and a 16-byte tag around one byte. */
 const SEALED_MIN = 29;
 
-/** Each refusal storeSealed gives, as the page is told it. */
+/** Each refusal storeSealed and reserveSealed give, as the page is told it. */
 const REFUSED = {
   exists: [409, 'exists'],
   full: [409, 'no room'],
@@ -77,4 +85,74 @@ export async function PUT(req: NextRequest, { params }: Context): Promise<NextRe
   } catch (err) {
     return diaryUnavailable(err);
   }
+}
+
+/** The most a slot request's JSON body may be, in bytes. */
+const SLOT_BODY_MAX = 200;
+
+/** The headers the page sends with a slot's PUT: both are signed into its link. */
+const SLOT_HEADERS = { 'Content-Type': 'application/octet-stream', 'If-None-Match': '*' };
+
+/**
+ * A slot for the owner's sealed upload, so its bytes go from the page straight
+ * to storage: the same file as PUT takes (a video part, or a first frame with
+ * its `w` and `h`), named by its exact sealed length `b`. The same checks as
+ * PUT, a JSON body in place of the bytes. The file is reserved pending at
+ * once and charged in full against the cap and the owner's daily budget
+ * (reserveSealed), then the answer is a link that writes exactly `b` bytes to
+ * this one id, once, for FILE_SLOT_SEC, with the headers the page must send.
+ * A taken id is refused before any link exists. Whether the bytes arrived is
+ * checked when an entry claims the file (POST /api/diary/entries).
+ */
+export async function POST(req: NextRequest, { params }: Context): Promise<NextResponse> {
+  const auth = await requireDiaryAccess(req, { body: SLOT_BODY_MAX, manage: true });
+  if (!auth.ok) return auth.response;
+  const id = parseInput((await params).id, diaryIdSchema, { includeIssues: false });
+  if (!id.ok) return id.response;
+  const parsed = await parseJson(req, diaryOwnerFileSlotBodySchema, {
+    invalid: { includeIssues: false },
+  });
+  if (!parsed.ok) return parsed.response;
+  const storage = photoStorage();
+  if (!storage) return diaryError(503, 'video unavailable');
+
+  const { t, w, h, b } = parsed.data;
+  const file =
+    t === 'image/jpeg'
+      ? { id: id.data, b, t, w, h }
+      : { id: id.data, b, t, w: 0, h: 0, k: 'v' as const };
+  try {
+    const slot = await reserveSealed(storage, file, OWNER_UPLOADER);
+    if (slot.ok) {
+      return diaryJson({ url: slot.url, headers: SLOT_HEADERS }, 201, auth.refresh);
+    }
+    const [status, error] = REFUSED[slot.why];
+    return diaryJson({ error }, status, auth.refresh);
+  } catch (err) {
+    return diaryUnavailable(err);
+  }
+}
+
+/**
+ * Drops the owner's pending upload `id`, as when its slot's write failed and
+ * the page sends the file another way: its record, byte count and budget,
+ * then its object (discardPending). A file an entry claimed, another
+ * uploader's, or an unknown id is left alone; the answer is 204 either way.
+ */
+export async function DELETE(
+  req: NextRequest,
+  { params }: Context
+): Promise<NextResponse> {
+  const auth = await requireDiaryAccess(req, { manage: true });
+  if (!auth.ok) return auth.response;
+  const id = parseInput((await params).id, diaryIdSchema, { includeIssues: false });
+  if (!id.ok) return id.response;
+  const storage = photoStorage();
+  if (!storage) return diaryError(503, 'video unavailable');
+
+  await discardPending(storage, [id.data], OWNER_UPLOADER);
+  const res = new NextResponse(null, { status: 204 });
+  res.headers.set('Cache-Control', 'no-store');
+  if (auth.refresh) res.headers.append('Set-Cookie', auth.refresh);
+  return res;
 }

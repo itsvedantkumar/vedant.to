@@ -872,5 +872,22 @@ describe(
         );
       }
     });
+
+    test('fileSizes gives each record’s bytes in order, null for an unknown or unreadable one', async () => {
+      assert.deepEqual(await store.fileSizes([]), []);
+      assert.deepEqual(await store.fileSizes([id('u')]), [null]);
+      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
+      await store.addPendingPhoto(id('p'), photo(10), AGENT);
+      await store.addPendingPhoto(id('q'), photo(25), AGENT);
+      await store.addEntry(id('a'), 1_000, sealed('a'), [id('q')]);
+      await local.raw.send(['HSET', 'diary:photos', id('x'), '{"v":9}']);
+
+      assert.deepEqual(await store.fileSizes([id('q'), id('u'), id('p'), id('x')]), [
+        25,
+        null,
+        10,
+        null,
+      ]);
+    });
   }
 );

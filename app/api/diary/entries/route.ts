@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { diaryJson, diaryUnavailable, requireDiaryAccess } from '@/lib/diary/guard';
-import { addEntry, listTimeline } from '@/lib/diary/store';
+import {
+  diaryError,
+  diaryJson,
+  diaryUnavailable,
+  requireDiaryAccess,
+} from '@/lib/diary/guard';
+import { missingFiles, photoStorage } from '@/lib/diary/photos';
+import { addEntry, fileSizes, listTimeline } from '@/lib/diary/store';
 import {
   DIARY_BODY_MAX,
   diaryEntryCreateBodySchema,
@@ -46,10 +52,16 @@ const REFUSED = {
 /**
  * The owner's sealed entry, made in the browser (the record page): its
  * ciphertext, bound to its id, and the files it claims in order, each
- * uploaded pending through PUT /api/diary/files/<id>. Needs the manage
- * proof. Its instant is the time it names, or the server's now when it names
- * a later one: a fast device clock never pins an entry above the rest, and a
- * recording saved days after a failed upload keeps its real time.
+ * uploaded pending through PUT /api/diary/files/<id> or written to storage
+ * through a slot (POST /api/diary/files/<id>). Needs the manage proof. Each
+ * file's object must be in storage at exactly the size its record holds,
+ * else nothing is claimed (`files expired`, as for a file no longer pending,
+ * and the page sends them all again): a slot's bytes may never have arrived.
+ * Agents' entries do not come through here: the server wrote their files
+ * itself before it answered their upload. Its instant is the time it names,
+ * or the server's now when it names a later one: a fast device clock never
+ * pins an entry above the rest, and a recording saved days after a failed
+ * upload keeps its real time.
  */
 export async function POST(req: NextRequest): Promise<NextResponse> {
   const auth = await requireDiaryAccess(req, { body: DIARY_BODY_MAX, manage: true });
@@ -60,7 +72,17 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   if (!parsed.ok) return parsed.response;
 
   const { id, iv, ct, a, files } = parsed.data;
+  const storage = photoStorage();
+  if (!storage) return diaryError(503, 'video unavailable');
   try {
+    const sizes = await fileSizes(files);
+    const known = files.flatMap((file, i) => {
+      const b = sizes[i];
+      return b === null ? [] : [{ id: file, b }];
+    });
+    if (known.length < files.length || (await missingFiles(storage, known)).length > 0) {
+      return diaryJson({ error: REFUSED['photo-gone'][1] }, 409, auth.refresh);
+    }
     const result = await addEntry(id, Math.min(a, Date.now()), { iv, ct }, files);
     if (result === 'added') return diaryJson({ ok: true }, 201, auth.refresh);
     const [status, error] = REFUSED[result];
