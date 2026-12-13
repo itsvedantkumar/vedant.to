@@ -2696,6 +2696,10 @@ async function openVideoDiary(
 ): Promise<{ context: BrowserContext; page: Page; errors: string[] }> {
   await local.raw.send(['FLUSHALL']);
   bucket.objects.clear();
+  // A case that failed mid-outage must not leave the next one's saves failing.
+  bucket.putsFail = false;
+  bucket.linksFail = false;
+  bucket.slotsFail = false;
   let context: BrowserContext;
   if (engine === 'chrome') {
     cameraChrome ??= await launchBrowser([
@@ -3027,7 +3031,12 @@ async function videoRun(engine: Engine): Promise<void> {
   await unlock(page, errors);
   const state = async () => ({
     objects: [...bucket.objects.keys()].sort(),
-    pending: await local.raw.send(['ZRANGE', 'diary:photo-pending', '0', '-1']),
+    pending: (await local.raw.send([
+      'ZRANGE',
+      'diary:photo-pending',
+      '0',
+      '-1',
+    ])) as string[],
     bytes: await local.raw.send(['GET', 'diary:photo-bytes']),
   });
   const before = await state();
@@ -3038,7 +3047,19 @@ async function videoRun(engine: Engine): Promise<void> {
   await stopButton(page).click();
   await page.getByText(SAVE_FAILED).waitFor({ timeout: 30_000 });
   await shot(page, name('failed'));
-  assert.deepEqual(await state(), before);
+  // Nothing is stored and the server's own write undid its count. The upload
+  // slot the bucket refused stays pending and counted, as its link may still
+  // write until it expires (the purge of expired uploads drops it): exactly
+  // that one record, and exactly its bytes.
+  const failed = await state();
+  assert.deepEqual(failed.objects, before.objects);
+  assert.deepEqual(before.pending, []);
+  assert.equal(failed.pending.length, 1, `pending: ${String(failed.pending)}`);
+  const slot = (await fileRecords())[failed.pending[0]];
+  assert.ok(slot, 'the kept slot has no record');
+  assert.equal(slot.e, null);
+  assert.equal(slot.k, 'v');
+  assert.equal(Number(failed.bytes), Number(before.bytes) + slot.b);
   const copy = page.getByRole('link', { name: 'save a copy' });
   assert.match((await copy.getAttribute('href')) ?? '', /^blob:/);
   assert.match(
@@ -3123,9 +3144,12 @@ async function videoRun(engine: Engine): Promise<void> {
     (await storedVideo(key, resumedRef.parts)).equals(await recordedBytes(page)),
     'the held video was stored differently from what was recorded'
   );
+  // The resumed save left nothing pending: only the two refused slots of the
+  // outage above are, until they expire.
+  assert.equal(kept.pending.length, 2);
   assert.deepEqual(
     await local.raw.send(['ZRANGE', 'diary:photo-pending', '0', '-1']),
-    []
+    kept.pending
   );
   errors.splice(seen);
 
