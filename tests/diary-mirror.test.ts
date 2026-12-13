@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import {
   GetObjectCommand,
   ListObjectsV2Command,
@@ -261,6 +262,30 @@ test('the deadline is checked before every object, not once per call', async (t)
     error: null,
   });
   for (const key of WANTED) assert.ok(sameIn(key), key);
+});
+
+test('three objects copy at once, never more', async (t) => {
+  const ids = seed();
+  for (let i = 0; i < 6; i++) {
+    const id = `E${i}`.padEnd(16, 'E');
+    place(r2, 'src', `diary/photos/${id}`, bytesOf(10 + i));
+    ids.push(id);
+  }
+  const real = b2.send.bind(b2);
+  let inFlight = 0;
+  let most = 0;
+  t.mock.method(b2, 'send', async (cmd: unknown) => {
+    if (!(cmd instanceof PutObjectCommand)) return real(cmd);
+    inFlight += 1;
+    most = Math.max(most, inFlight);
+    await nextTurn();
+    inFlight -= 1;
+    return real(cmd);
+  });
+  const result = await mirrorDiary(source, target, ids, LATER());
+  assert.equal(result.copied, 10);
+  assert.equal(result.pending, 0);
+  assert.equal(most, 3);
 });
 
 test('a deadline already passed copies nothing and reports every file pending', async () => {
