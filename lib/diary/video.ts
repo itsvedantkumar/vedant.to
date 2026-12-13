@@ -2,9 +2,11 @@
 // MediaRecorder for, and how a finished take reaches the server. The file is
 // cut into parts that each seal to exactly 4 MiB (Vercel takes 4.5 MB a
 // request); each part is sealed here under its own id and stored as an
-// ordinary file in the photo store, then the sealed entry lists the parts in
-// order and claims them. The server never sees a plain byte. No next/server
-// or lib/validation.ts imports: this runs in the browser.
+// ordinary file in the photo store, written straight to storage through a
+// signed slot (or through the server when storage will not take it), then
+// the sealed entry lists the parts in order and claims them. The server never
+// sees a plain byte. No next/server or lib/validation.ts imports: this runs
+// in the browser.
 
 import {
   DIARY_PROOF_HEADER,
@@ -219,25 +221,46 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return promise;
 }
 
-/** A response's status and `{ error }`; null when the request never got an answer. */
+/**
+ * A response's status, its JSON body (null when it has none) and that body's
+ * `error` ('' when absent); null when the request never got an answer.
+ */
 async function ask(
   send: typeof fetch,
   path: string,
   init: RequestInit
-): Promise<{ status: number; error: string } | null> {
+): Promise<{ status: number; error: string; body: unknown } | null> {
   let res: Response;
   try {
     res = await send(path, init);
   } catch {
     return null;
   }
-  if (res.ok) return { status: res.status, error: '' };
   const body: unknown = await res.json().catch(() => null);
   const error =
-    body && typeof body === 'object' && 'error' in body && typeof body.error === 'string'
+    !res.ok &&
+    body &&
+    typeof body === 'object' &&
+    'error' in body &&
+    typeof body.error === 'string'
       ? body.error
       : '';
-  return { status: res.status, error };
+  return { status: res.status, error, body };
+}
+
+/** A slot's answer (POST /api/diary/files/<id>): the link and the headers to write with. */
+function slotOf(body: unknown): { url: string; headers: Record<string, string> } | null {
+  if (
+    body &&
+    typeof body === 'object' &&
+    'url' in body &&
+    typeof body.url === 'string' &&
+    'headers' in body &&
+    body.headers &&
+    typeof body.headers === 'object'
+  )
+    return { url: body.url, headers: body.headers as Record<string, string> };
+  return null;
 }
 
 /** No answer, or the server's own failure: worth asking again. */
@@ -259,12 +282,14 @@ const ABORTED: Result = { ok: false, why: 'failed' };
 
 /**
  * Saves `take` as an entry at the time recording started. Resumable: parts
- * already stored (`take.sent`, updated as it goes) are not sent again. A part
- * that gets no answer or a 5xx is tried twice more, each time under a new id
- * and a fresh seal, so nothing stored is ever overwritten. One save of a take
- * runs at a time: a second call waits for the first, answers its success, or
- * carries on from where it stopped. `signal` passes to every request and is
- * checked between steps.
+ * already stored (`take.sent`, updated as it goes) are not sent again. Each
+ * file goes through a slot, its bytes straight to storage; when storage
+ * refuses one, or the server has no slots, the rest of the save goes through
+ * the server (sendTake's put). A part that gets no answer or a 5xx is tried
+ * twice more, each time under a new id and a fresh seal, so nothing stored is
+ * ever overwritten. One save of a take runs at a time: a second call waits
+ * for the first, answers its success, or carries on from where it stopped.
+ * `signal` passes to every request and is checked between steps.
  */
 export function saveTake(
   key: CryptoKey,
@@ -325,13 +350,22 @@ async function saveOnce(
   if (take.blob.size - sent.parts.length * VIDEO_PART_PLAIN > room)
     return { ok: false, why: 'full' };
 
-  const first = await sendTake(key, proof, take, count, tz, onProgress, wiring);
+  const route: Route = { legacy: false };
+  const first = await sendTake(key, proof, take, count, tz, onProgress, wiring, route);
   if (first !== 'expired') return first;
   // The server purged parts the entry needed: everything goes up once more.
   Object.assign(sent, unsent());
-  const second = await sendTake(key, proof, take, count, tz, onProgress, wiring);
+  const second = await sendTake(key, proof, take, count, tz, onProgress, wiring, route);
   return second === 'expired' ? { ok: false, why: 'failed' } : second;
 }
+
+/**
+ * How one save sends its files. Each starts through slots, the bytes going
+ * straight to storage; `legacy` once storage refused a write or the server
+ * has no slots, and from then on every file of the save goes through
+ * PUT /api/diary/files/<id>.
+ */
+type Route = { legacy: boolean };
 
 /** Bytes the diary can still store, 'ended' for a 401, null when unknown. */
 async function roomLeft(
@@ -366,36 +400,77 @@ async function sendTake(
   count: number,
   tz: string,
   onProgress: (done: number, total: number) => void,
-  { send, pause, signal }: Wiring
+  { send, pause, signal }: Wiring,
+  route: Route
 ): Promise<Result | 'expired'> {
   const sent = take.sent;
   const total = count + (take.poster ? 1 : 0) + 1;
   let done = sent.parts.length + (sent.poster ? 1 : 0);
 
-  /** Seals `plain` under a new id and stores it, with the retries; the id, or why not. */
+  /**
+   * Seals `plain` under a new id and stores it, with the retries; the id, or
+   * why not. Through a slot unless the save is on the old route: a slot the
+   * server refuses is retried as a refused upload is; storage refusing the
+   * write, or not answering, drops the slot and sends the file again at once
+   * through the old route, which the rest of the save then keeps.
+   */
   async function put(
     plain: Uint8Array<ArrayBuffer>,
     aad: (id: string) => string,
-    query: Record<string, string>
+    file: { t: DiaryVideoType | 'image/jpeg'; w?: number; h?: number }
   ): Promise<{ id: string } | SaveFailure | 'aborted'> {
+    const query = new URLSearchParams(
+      Object.entries(file).map(([name, value]) => [name, String(value)])
+    );
     for (let attempt = 0; ; attempt++) {
       if (signal?.aborted) return 'aborted';
       const id = newEntryId();
       const body = await sealBytes(key, plain, aad(id));
-      const answer = await ask(
-        send,
-        `/api/diary/files/${id}?${new URLSearchParams(query)}`,
-        {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/octet-stream',
-            [DIARY_PROOF_HEADER]: proof,
-          },
-          body,
+      const answer = route.legacy
+        ? await ask(send, `/api/diary/files/${id}?${query}`, {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              [DIARY_PROOF_HEADER]: proof,
+            },
+            body,
+            signal,
+          })
+        : await ask(send, `/api/diary/files/${id}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', [DIARY_PROOF_HEADER]: proof },
+            body: JSON.stringify({ ...file, b: body.length }),
+            signal,
+          });
+      if (answer && answer.status >= 200 && answer.status < 300) {
+        if (route.legacy) return { id };
+        if (signal?.aborted) return 'aborted';
+        const slot = slotOf(answer.body);
+        const written =
+          slot &&
+          (await send(slot.url, {
+            method: 'PUT',
+            headers: slot.headers,
+            body,
+            signal,
+          }).then(
+            (res) => res.ok,
+            () => false
+          ));
+        if (written) return { id };
+        if (signal?.aborted) return 'aborted';
+        await ask(send, `/api/diary/files/${id}`, {
+          method: 'DELETE',
+          headers: { [DIARY_PROOF_HEADER]: proof },
           signal,
-        }
-      );
-      if (answer && answer.status >= 200 && answer.status < 300) return { id };
+        });
+        route.legacy = true;
+        return put(plain, aad, file);
+      }
+      if (!route.legacy && (answer?.status === 404 || answer?.status === 405)) {
+        route.legacy = true;
+        return put(plain, aad, file);
+      }
       if (answer?.status === 401) return 'ended';
       if (answer?.status === 409 && answer.error === 'no room') return 'full';
       if (answer?.status === 429) return 'budget';
@@ -424,8 +499,8 @@ async function sendTake(
     const plain = new Uint8Array(await take.poster.blob.arrayBuffer());
     const stored = await put(plain, photoAad, {
       t: 'image/jpeg',
-      w: String(take.poster.w),
-      h: String(take.poster.h),
+      w: take.poster.w,
+      h: take.poster.h,
     });
     if (stored === 'aborted') return ABORTED;
     if (stored === 'ended') return { ok: false, why: 'ended' };
