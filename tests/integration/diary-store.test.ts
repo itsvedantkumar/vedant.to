@@ -841,11 +841,11 @@ describe(
       assert.equal(await bytesAt('diary:photo-trash-bytes'), 0);
     });
 
-    test('the room is the bytes counted toward the 8 GiB cap', async () => {
-      assert.deepEqual(await store.photoRoom(), { used: 0, max: 8 * 1024 ** 3 });
+    test('the room is the bytes counted toward the 100 GiB cap', async () => {
+      assert.deepEqual(await store.photoRoom(), { used: 0, max: 100 * 1024 ** 3 });
       await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
       await store.addPendingPhoto(id('p'), photo(123), AGENT);
-      assert.deepEqual(await store.photoRoom(), { used: 123, max: 8 * 1024 ** 3 });
+      assert.deepEqual(await store.photoRoom(), { used: 123, max: 100 * 1024 ** 3 });
     });
 
     test('liveFiles keeps the claimed files only, in order, as livePhoto does', async () => {

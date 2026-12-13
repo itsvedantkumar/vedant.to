@@ -80,11 +80,11 @@ export const DIARY_ENTRIES_MAX = 100_000;
 export const DIARY_BYTES_MAX = 64 * 1024 * 1024;
 /**
  * Encrypted bytes of photos, audio files and video parts the diary may hold
- * in R2 together, pending or attached: years of them, inside R2's free 10 GB,
- * not an unbounded bill for a leaked link. Trashed files do not count, so
- * deleting junk frees room at once.
+ * in R2 together, pending or attached: about two years of five 1080p minutes a
+ * day, at most about $1.80 a month in R2, not an unbounded bill for a leaked
+ * link. Trashed files do not count, so deleting junk frees room at once.
  */
-export const DIARY_PHOTO_BYTES_MAX = 8 * 1024 ** 3;
+export const DIARY_PHOTO_BYTES_MAX = 100 * 1024 ** 3;
 /**
  * Encrypted bytes of photos, audio files and video parts one uploader (a
  * connection, or the owner) may store in any 24 hours.

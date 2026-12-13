@@ -2223,7 +2223,7 @@ test('each kind has its own route: photo, audio and video ids never cross; pendi
   assert.deepEqual(await asAudio.json(), { error: 'no audio' });
 });
 
-test('the room says how much of the 8 GiB the files use', async () => {
+test('the room says how much of the 100 GiB the files use', async () => {
   const device = dev.newAuthenticator(0);
   const { session, key } = await setUp(device);
   const room = (c: Call = {}) =>
@@ -2231,11 +2231,11 @@ test('the room says how much of the 8 GiB the files use', async () => {
   const empty = await room({ origin: null });
   assert.equal(empty.status, 200);
   assert.equal(empty.headers.get('cache-control'), 'no-store');
-  assert.deepEqual(await empty.json(), { used: 0, max: 8 * 1024 ** 3 });
+  assert.deepEqual(await empty.json(), { used: 0, max: 100 * 1024 ** 3 });
   await recordVideo(session, key, 2);
   assert.deepEqual(await (await room()).json(), {
     used: photoState().bytes,
-    max: 8 * 1024 ** 3,
+    max: 100 * 1024 ** 3,
   });
   assert.equal((await room({ cookies: {} })).status, 401);
   assert.equal((await room({ origin: 'https://evil.example' })).status, 403);
