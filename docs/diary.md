@@ -290,23 +290,35 @@ What the owner does: open `/record` on the diary host (also the `record` link in
 timeline's header) and unlock. The camera and microphone open, a countdown runs `3`, `2`,
 `1`, and recording starts. A tap on `cancel` or Esc during the countdown cancels it. Stop
 saves at once: video only, no caption, no review step. A recording is at most 5 minutes
-(it stops and saves by itself then), 720p, about 12 MB a minute (1.5 Mbit/s video, 96 kbit/s
-audio), MP4 with H.264 and AAC where the browser can make it, else WebM with VP8 and Opus. The
+(it stops and saves by itself then), up to 1080p at 30 frames a second. It records HEVC in
+MP4 at 4 Mbit/s (about 31 MB a minute) where the browser can both record and play it, else
+H.264 High in MP4 at 6 Mbit/s, else WebM with VP8 at 6 Mbit/s; rates are lower for smaller
+frames (`RECORDER_TYPES` and `videoBits` in `lib/diary/video.ts`). Sound is AAC (Opus in
+WebM) at 128 kbit/s. Each type names a codec level that holds the camera's frame: WebKit
+writes an empty recording, with no error, when the frame is larger than the level allows.
+A recorder that hands over nothing in its first 3 seconds is dropped for the next type; with
+none left the page says it cannot record here. The
 entry is timed at the moment recording started. A camera switch lists the cameras on a
 computer, front and back on a phone. Recording also stops and saves when the camera track
 ends or stays muted for 2 seconds, and the screen is kept awake while recording or saving.
 
 How it is stored: the browser cuts the file into parts of 4 MiB minus 28 bytes, seals each
-under the data key (bound to `diary/video/v1|<id>`, `videoAad`) and uploads it with
-`PUT /api/diary/files/<id>`, one at a time, each with its own 16-character id. Each part is
+under the data key (bound to `diary/video/v1|<id>`, `videoAad`) and uploads it one at a time,
+each with its own 16-character id. For each part the page asks `POST /api/diary/files/<id>`
+with the sealed size: the server records the file as pending (charging the size cap and the
+day's 1 GiB, refusing a taken id) and answers a 2-minute signed `PUT` link to that one object
+that signs its exact length, its type and `If-None-Match: *`. The page then sends the sealed
+bytes straight to R2. When storage refuses or cannot be reached, the page deletes that slot
+(`DELETE /api/diary/files/<id>`) and sends the rest through `PUT /api/diary/files/<id>`, the
+route every part used before; a server without slots gets the same. Each part is
 an ordinary file in the photo store: a record in `diary:photos` with `k: "v"`, an R2 object at
 `diary/photos/<id>`, pending until claimed. The first frame (a JPEG of at most 640 px, sealed as
-a photo) is uploaded the same way. Then `POST /api/diary/entries` stores the sealed entry,
+a photo) is uploaded the same way. Then `POST /api/diary/entries` checks that every file's
+object is in R2 at the recorded size (`files expired` otherwise) and stores the sealed entry,
 whose text lists `video: [{ t, parts, ms, w, h, poster }]`: the part ids in order, the duration
 in milliseconds, the picture size and the first frame. The same script that claims photos
 claims the parts, so delete, trash, purge, the size cap, the export and the backup treat a
-video as they treat any file. The page records at most 40 parts; an entry may list 80, so a
-recording from a newer page still opens. An entry has one video. An entry's
+video as they treat any file. Parts are at most 80 and an entry has one video. An entry's
 place in the timeline is never later than the server's clock, so a device with a fast clock
 cannot pin an entry to the top.
 
@@ -348,11 +360,21 @@ Turned down:
 - One R2 object per video by multipart upload: R2 multipart parts must be at least 5 MiB
   except the last, above Vercel's 4.5 MB request cap
   (https://developers.cloudflare.com/r2/objects/upload-objects).
-- A presigned upload straight to R2: a bucket CORS rule, a second `connect-src` origin, and
-  no per-request cap the app enforces.
+- Parts through the site's function only: each 4 MiB part took 2.8 s to play and 5 to 10 s to
+  save from India (the function runs in the US), so a 5-minute video took about 40 s to start;
+  at 1080p it would also use about half of Vercel's 10 GB a month of origin transfer.
+  Replaced by signed links (2026-12-13).
 - Separate `diary:video*` keys: a second lifecycle to keep in step with the caps.
 - A GitHub repo or a video host as the store: not built for media, and plain video would
   leave the diary's keys.
+
+Revisited (2026-12-13): a presigned upload straight to R2 was turned down at first for its
+bucket CORS rule, its second `connect-src` origin and the lack of a per-request cap the app
+enforces. The cap now holds: the slot signs the exact length and `If-None-Match: *`, is
+charged to the size cap and the day's budget before any link exists, lasts 2 minutes, and
+the entry is refused unless each object is in R2 at the recorded size. The CORS rule allows
+the diary host only, and the extra `connect-src` origin is R2's API host, which takes
+nothing without a signature. That is the price of a video starting in under 2 s.
 
 Consequences: key names still say photo. Code that predates video shows
 `(couldn't read this entry)` for a video-only entry (a text entry keeps its text) and still
@@ -373,10 +395,11 @@ host still sends `camera=(), microphone=()`.
 | One photo, audio file or agent video      | 25 MB by link, 4 MB by upload (video: link only)           |
 | One sealed file the owner's page uploads  | 4 MiB                                                      |
 | Photo, audio and video bytes per uploader | 1 GiB per 24 hours, each connection and the owner          |
-| One recorded video                        | 5 minutes; at most 40 parts of 4 MiB                       |
+| One recorded video                        | 5 minutes; at most 80 parts of 4 MiB                       |
+| A read link / an upload link              | 5 minutes / 2 minutes, one object each                     |
 | Videos in one entry                       | 1                                                          |
 | One photo's pixels (PNG, WebP)            | 50 million                                                 |
-| All photos, audio and video               | 8 GiB stored, not counting deleted ones                    |
+| All photos, audio and video               | 100 GiB stored, not counting deleted ones                  |
 | Text of one entry                         | 20 000 characters                                          |
 | Whole diary                               | 100 000 entries and 64 MiB of ciphertext                   |
 | Agent connections                         | 10                                                         |
@@ -391,7 +414,7 @@ host still sends `camera=(), microphone=()`.
 The same Redis holds the CMS login and every rate limit, so these caps keep a leaked link
 from hurting anything but the diary.
 
-Deleted files stay in the bucket for 30 days without counting toward the 8 GiB, so that
+Deleted files stay in the bucket for 30 days without counting toward the 100 GiB, so that
 deleting junk frees room at once. The bucket can therefore pass R2's free 10 GB: at worst a
 leaked agent link that stores its 1 GiB a day and deletes it again keeps about 30 GiB in the
 trash, roughly $0.45 a month at R2's price, until the link is turned off. Counting
@@ -441,7 +464,7 @@ test (unit, real-Redis integration, or browser e2e):
 | An agent asks for audio back                                                             | impossible: reads give a count; GET on the upload path is 405                                                                                                                                                                                                                                                                                                                                                      |
 | Non-audio bytes sent as audio; oversized or endless audio                                | refused (415 by sniffed type; 25 MB, 15 s, 4 MB)                                                                                                                                                                                                                                                                                                                                                                   |
 | An audio link to a private address, or one that redirects there                          | the same checks as a photo link                                                                                                                                                                                                                                                                                                                                                                                    |
-| One link fills storage with audio to lock the owner out                                  | audio counts in the 60 an hour, the 1 GiB a day and the 8 GiB cap                                                                                                                                                                                                                                                                                                                                                  |
+| One link fills storage with audio to lock the owner out                                  | audio counts in the 60 an hour, the 1 GiB a day and the 100 GiB cap                                                                                                                                                                                                                                                                                                                                                |
 | A deleted entry's audio through the audio route                                          | 404 at once; purged after 30 days like photos                                                                                                                                                                                                                                                                                                                                                                      |
 | Plain audio at rest                                                                      | R2 holds ciphertext bound to `diary/audio/v1\|<id>`                                                                                                                                                                                                                                                                                                                                                                |
 | Decrypted audio outliving the lock                                                       | playback stopped and blob URLs revoked on lock                                                                                                                                                                                                                                                                                                                                                                     |
@@ -453,7 +476,7 @@ test (unit, real-Redis integration, or browser e2e):
 | A stranger, a CMS session, an agent link or a stolen cookie writes a video part or entry | 404 off host, 401 `locked`, 401 `proof required`, 403 `bad proof` (`tests/diary-routes.test.ts`)                                                                                                                                                                                                                                                                                                                   |
 | Another site posts a recording through the owner's browser                               | exact `Origin`, an `application/octet-stream` body no form can send, a custom header (`tests/diary-routes.test.ts`)                                                                                                                                                                                                                                                                                                |
 | An oversized or endless upload body                                                      | 411 without a length, 413 at 4 MiB, reading stops at the cap (`tests/diary-routes.test.ts`)                                                                                                                                                                                                                                                                                                                        |
-| Filling storage with recordings, or a runaway page                                       | 8 GiB cap, 1 GiB a day for the owner, unclaimed parts purged after 65 minutes (`tests/diary-routes.test.ts`, `tests/integration/diary-store.test.ts`)                                                                                                                                                                                                                                                              |
+| Filling storage with recordings, or a runaway page                                       | 100 GiB cap, 1 GiB a day for the owner, unclaimed parts purged after 65 minutes (`tests/diary-routes.test.ts`, `tests/integration/diary-store.test.ts`)                                                                                                                                                                                                                                                            |
 | Overwriting a stored part by reusing its id                                              | 409 `exists` before any R2 write; the object is unchanged (`tests/diary-routes.test.ts`, `tests/diary-file-store.test.ts`)                                                                                                                                                                                                                                                                                         |
 | An oversized entry, or a time in the future that pins it to the top                      | 8 000-byte body; a later time is stored as the server's now (`tests/diary-routes.test.ts`)                                                                                                                                                                                                                                                                                                                         |
 | Claiming files that are not waiting, or one twice                                        | 409 `files expired`; a repeated id is a 400 (`tests/diary-routes.test.ts`)                                                                                                                                                                                                                                                                                                                                         |
@@ -467,7 +490,12 @@ test (unit, real-Redis integration, or browser e2e):
 | A new place for page data to go                                                          | the diary page's `connect-src` adds only R2's API host, which takes nothing without a signature; the site's CSP is unchanged (`tests/proxy.test.ts`)                                                                                                                                                                                                                                                               |
 | Decrypted video outliving a lock while it streams                                        | lock closes the player, removes its source, stops reading and forgets the links (`tests/e2e/diary.test.ts`)                                                                                                                                                                                                                                                                                                        |
 | A video link to a private address, a huge or endless file, a non-video                   | the photo link checks, 25 MB, 15 s, sniffed type (`tests/diary-mcp.test.ts`, `tests/diary-audio.test.ts`)                                                                                                                                                                                                                                                                                                          |
-| One link fills storage with video                                                        | 60 files an hour, 1 GiB a day, the 8 GiB cap (`tests/diary-mcp.test.ts`)                                                                                                                                                                                                                                                                                                                                           |
+| A stranger, a CMS session or a stolen cookie asks for an upload slot or deletes one      | 404 off host, 401 `locked`, 401 `proof required`, 403 `bad proof` (`tests/diary-routes.test.ts`)                                                                                                                                                                                                                                                                                                                   |
+| An upload link used for a larger or smaller body, a second write, or after 2 minutes     | R2 refuses: the length is signed (403), `If-None-Match: *` (412), the expiry is signed (`tests/diary-routes.test.ts`, `tests/e2e/diary.test.ts`; tried on the real bucket)                                                                                                                                                                                                                                         |
+| Filling storage through slots without sending bytes                                      | each slot is charged to the 100 GiB cap and the day's 1 GiB when it is given; unclaimed ones are purged after 65 minutes (`tests/diary-routes.test.ts`)                                                                                                                                                                                                                                                            |
+| Claiming a part that was never uploaded, or one of another size                          | 409 `files expired`: each object is checked in R2 before the claim (`tests/diary-routes.test.ts`)                                                                                                                                                                                                                                                                                                                  |
+| Deleting a stored video's part through the slot route                                    | only pending owner files are dropped; a claimed or agent file is left alone (`tests/diary-routes.test.ts`)                                                                                                                                                                                                                                                                                                         |
+| One link fills storage with video                                                        | 60 files an hour, 1 GiB a day, the 100 GiB cap (`tests/diary-mcp.test.ts`)                                                                                                                                                                                                                                                                                                                                         |
 | The public site gains camera access, or the diary gains analytics                        | `camera=(self), microphone=(self)` on the diary host only; the site's header is unchanged; CSP unchanged (`tests/security-headers.test.ts`, `tests/proxy.test.ts`)                                                                                                                                                                                                                                                 |
 | Camera or decrypted video outliving a lock                                               | tracks stopped and blob URLs revoked on lock (`tests/e2e/diary.test.ts`)                                                                                                                                                                                                                                                                                                                                           |
 | Plain video at rest or in a log                                                          | sealed in the browser (owner) or in the request (agent); R2 and Redis hold ciphertext (`tests/e2e/diary.test.ts`)                                                                                                                                                                                                                                                                                                  |
