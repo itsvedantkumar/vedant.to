@@ -7,7 +7,9 @@
 // stores nothing). Reads can be made to fail per object (`getsFail`: GetObject
 // throws InternalError). Deletes can be made to fail: all of them
 // (`deletesFail`, as in an outage) or some keys of a DeleteObjects batch
-// (`refusedDeletes`, reported in its Errors as R2 does).
+// (`refusedDeletes`, reported in its Errors as R2 does). HeadObject answers an
+// object's ContentLength, or throws NotFound for a missing key as the SDK
+// does; `headsFail` makes every HeadObject throw an InternalError.
 //
 // Buckets named in `versioned` keep every version, as B2 does: each PutObject
 // adds one, a DeleteObject without a VersionId adds a delete marker (B2's
@@ -21,6 +23,7 @@ import {
   DeleteObjectCommand,
   DeleteObjectsCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   ListObjectsV2Command,
   ListObjectVersionsCommand,
   PutObjectCommand,
@@ -61,6 +64,8 @@ export class FakeR2 {
   refusedDeletes = new Set<string>();
   /** `bucket/key`s whose GetObject throws an InternalError. */
   getsFail = new Set<string>();
+  /** When set, every HeadObject throws an InternalError. */
+  headsFail = false;
   /** Buckets that keep every version, as B2 does. */
   versioned = new Set<string>();
   /** Every version of each `bucket/key` of a versioned bucket, oldest first. */
@@ -81,6 +86,7 @@ export class FakeR2 {
     this.deletesFail = false;
     this.refusedDeletes.clear();
     this.getsFail.clear();
+    this.headsFail = false;
   }
 
   /** The text of the object last put at `key`. */
@@ -157,6 +163,20 @@ export class FakeR2 {
           transformToByteArray: async () => body,
         },
       };
+    }
+    if (cmd instanceof HeadObjectCommand) {
+      if (this.headsFail) {
+        const err = new Error('fake r2: head failed');
+        err.name = 'InternalError';
+        throw err;
+      }
+      const body = this.objects.get(`${cmd.input.Bucket}/${cmd.input.Key}`);
+      if (!body) {
+        const err = new Error('NotFound');
+        err.name = 'NotFound';
+        throw err;
+      }
+      return { ContentLength: body.length };
     }
     if (cmd instanceof DeleteObjectCommand || cmd instanceof DeleteObjectsCommand) {
       if (this.deletesFail) throw new Error('fake r2: delete failed');

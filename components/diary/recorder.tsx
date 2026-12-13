@@ -21,10 +21,11 @@ import { dayIn } from '@/lib/diary/day';
 import { DIARY_VIDEO_EXT, DIARY_VIDEO_MS_MAX } from '@/lib/diary/schema';
 import {
   AUDIO_BITS,
-  VIDEO_BITS,
-  pickRecorderType,
+  recorderTypes,
   saveTake,
+  startRecorder,
   unsent,
+  videoBits,
   type RecorderType,
   type SaveFailure,
   type Take,
@@ -39,7 +40,8 @@ type Phase =
   | { kind: 'countdown'; n: number }
   /** The camera is live, nothing is recording: after a cancel or a camera switch. */
   | { kind: 'ready' }
-  | { kind: 'recording' }
+  /** `t0`: when the recorder in use started (performance.now()). */
+  | { kind: 'recording'; t0: number }
   | { kind: 'saving'; done: number; total: number }
   | { kind: 'failed'; why: Exclude<SaveFailure, 'ended'> };
 
@@ -90,14 +92,19 @@ function blockedWhy(err: unknown): Blocked {
   return 'unsupported';
 }
 
-const recorderType = () =>
+/** The types this browser records and plays back for a frame of `pixels`, best first. */
+const usableTypes = (pixels: number) =>
   typeof MediaRecorder === 'undefined'
-    ? null
-    : pickRecorderType((mime) => MediaRecorder.isTypeSupported(mime));
+    ? []
+    : recorderTypes(
+        (mime) => MediaRecorder.isTypeSupported(mime),
+        (type) => document.createElement('video').canPlayType(type) !== '',
+        pixels
+      );
 
 /** Whether this browser can open a camera and record a type the diary keeps. */
 const canRecord = () =>
-  typeof navigator.mediaDevices?.getUserMedia === 'function' && recorderType() !== null;
+  typeof navigator.mediaDevices?.getUserMedia === 'function' && usableTypes(0).length > 0;
 
 const noSubscription = () => () => {};
 
@@ -234,8 +241,8 @@ export function Recorder({
       navigator.mediaDevices
         .getUserMedia({
           video: {
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
+            width: { ideal: 1920, max: 1920 },
+            height: { ideal: 1080, max: 1920 },
             frameRate: { ideal: 30 },
             ...('deviceId' in choice
               ? { deviceId: { ideal: choice.deviceId } }
@@ -377,49 +384,63 @@ export function Recorder({
     stopRecording();
   }, [stopRecording]);
 
+  /**
+   * Records with the best type that holds the open camera's frame. A type
+   * that writes nothing in its first 3 s is dropped for the next (see
+   * startRecorder); the take then starts at the restart.
+   */
   const startRecording = useCallback(() => {
     const live = stream.current;
-    const type = recorderType();
-    if (!live || !type) return setPhase({ kind: 'blocked', why: 'unsupported' });
-    let rec: MediaRecorder;
-    try {
-      rec = new MediaRecorder(live, {
-        mimeType: type.mime,
-        videoBitsPerSecond: VIDEO_BITS,
-        audioBitsPerSecond: AUDIO_BITS,
-      });
-    } catch {
-      return setPhase({ kind: 'blocked', why: 'unsupported' });
-    }
-    chunks.current = [];
-    poster.current = null;
-    rec.addEventListener('dataavailable', (e) => {
-      if (e.data.size > 0) chunks.current.push(e.data);
-    });
-    rec.addEventListener('error', stopRecording);
-    rec.addEventListener('stop', () => finish(type));
+    if (!live) return setPhase({ kind: 'blocked', why: 'unsupported' });
     const el = preview.current;
     const settings = live.getVideoTracks()[0]?.getSettings() ?? {};
+    const w = el?.videoWidth || settings.width || 0;
+    const h = el?.videoHeight || settings.height || 0;
     const run = started.current.run + 1;
-    started.current = {
-      at: Date.now(),
-      t0: performance.now(),
-      w: el?.videoWidth || settings.width || 0,
-      h: el?.videoHeight || settings.height || 0,
-      run,
-    };
-    try {
-      rec.start(1000);
-    } catch {
-      return setPhase({ kind: 'blocked', why: 'unsupported' });
-    }
-    recorder.current = rec;
-    capturePoster(el, (shot) => {
-      if (started.current.run === run) poster.current = shot;
-    });
-    setElapsed(0);
-    setPhase({ kind: 'recording' });
-  }, [finish, stopRecording]);
+    started.current = { at: 0, t0: 0, w, h, run };
+    chunks.current = [];
+    poster.current = null;
+    let first = true;
+    startRecorder(
+      usableTypes(w * h),
+      (type) => {
+        const options: MediaRecorderOptions & { videoKeyFrameIntervalDuration: number } =
+          {
+            mimeType: type.mime,
+            videoBitsPerSecond: videoBits(type, w, h),
+            audioBitsPerSecond: AUDIO_BITS,
+            // Chrome cuts a keyframe (and a fragment) every 2 s; WebKit ignores it.
+            videoKeyFrameIntervalDuration: 2000,
+          };
+        return new MediaRecorder(live, options);
+      },
+      {
+        started: (rec) => {
+          recorder.current = rec;
+          rec.addEventListener('error', () => {
+            if (recorder.current === rec) stopRecording();
+          });
+          const t0 = performance.now();
+          started.current = { ...started.current, at: Date.now(), t0 };
+          if (first) {
+            first = false;
+            capturePoster(el, (shot) => {
+              if (started.current.run === run) poster.current = shot;
+            });
+          }
+          setElapsed(0);
+          setPhase({ kind: 'recording', t0 });
+        },
+        data: (chunk) => chunks.current.push(chunk),
+        stopped: finish,
+        none: () => {
+          recorder.current = null;
+          stopTracks();
+          setPhase({ kind: 'blocked', why: 'unsupported' });
+        },
+      }
+    );
+  }, [finish, stopRecording, stopTracks]);
 
   // Mounted: the camera opens and the countdown runs, unless a take is
   // waiting to be saved. Unmounted (lock, leave, session ended): the camera
@@ -499,10 +520,11 @@ export function Recorder({
   // While recording: the clock, the 5-minute stop, and a stop that saves when
   // the camera goes away (unplugged, another app, an iPhone sent to the
   // background mutes it).
-  const recording = phase.kind === 'recording';
+  const recordingFrom = phase.kind === 'recording' ? phase.t0 : null;
+  const recording = recordingFrom !== null;
   useEffect(() => {
-    if (!recording) return;
-    const since = () => performance.now() - started.current.t0;
+    if (recordingFrom === null) return;
+    const since = () => performance.now() - recordingFrom;
     const tick = setInterval(() => setElapsed(since() / 1000), 250);
     const limit = setTimeout(stopRecording, DIARY_VIDEO_MS_MAX - since());
     const track = stream.current?.getVideoTracks()[0];
@@ -523,7 +545,7 @@ export function Recorder({
       track?.removeEventListener('mute', onMute);
       track?.removeEventListener('unmute', onUnmute);
     };
-  }, [recording, stopRecording]);
+  }, [recordingFrom, stopRecording]);
 
   // The screen stays on from the start of recording until it is saved or fails.
   const awake = recording || phase.kind === 'saving';

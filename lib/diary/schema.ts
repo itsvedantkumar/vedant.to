@@ -98,11 +98,7 @@ export const DIARY_VIDEO_EXT: Record<DiaryVideoType, string> = {
 /** Videos one entry may carry. */
 export const DIARY_VIDEO_PER_ENTRY = 1;
 
-/**
- * Sealed parts one video may have: 80 × 4 MiB. Reading accepts more than the
- * page records (RECORD_PARTS_MAX in lib/diary/video.ts), so a recording made
- * by a newer page still opens after a rollback.
- */
+/** Sealed parts one video may have: 80 × 4 MiB (RECORD_PARTS_MAX in lib/diary/video.ts). */
 export const DIARY_VIDEO_PARTS_MAX = 80;
 
 /** The longest recording the page makes. */

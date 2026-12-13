@@ -40,7 +40,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, type IncomingMessage } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -82,12 +82,14 @@ import {
 } from '@/lib/diary/crypto.mjs';
 import { fragmentStart, fragmentTime, readInit } from '@/lib/diary/fmp4';
 import { DIARY_DEV_HOST } from '@/lib/diary/headers.mjs';
+import { presign } from '@/lib/diary/presign';
 import {
   diaryEntryPlainSchema,
   type DiaryAudioType,
   type DiaryVideoRef,
 } from '@/lib/diary/schema';
 import type { PhotoRecord } from '@/lib/diary/store';
+import { RECORDER_TYPES } from '@/lib/diary/video';
 import { diaryPhotoRecordSchema } from '@/lib/validation';
 import { freePort, launchBrowser, startServer, type Server } from '@/tests/e2e/server';
 import {
@@ -150,20 +152,66 @@ type FakeR2 = {
   failedPuts: number;
   /** While true, a request through a signed link (X-Amz-Signature) answers 403, as R2 does to a bad one. */
   linksFail: boolean;
+  /** While true, a PUT through a signed link (an upload slot) answers 403. */
+  slotsFail: boolean;
   stop(): void;
 };
+
+/** The fake bucket's secret key, as the server is given it (R2_SECRET_ACCESS_KEY). */
+const R2_SECRET = 'e2e';
+
+/**
+ * Whether a request through a signed link (SigV4 in the query) carries a
+ * signature the server's key made for exactly this method, path and signed
+ * header values, and is within its expiry: what R2 checks. A body of another
+ * length than the slot signed sends another `content-length`, so it fails.
+ */
+function signedRightly(req: IncomingMessage, url: URL, key: string): boolean {
+  const q = url.searchParams;
+  const date = q.get('X-Amz-Date') ?? '';
+  const at = new Date(
+    date.replace(/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/, '$1-$2-$3T$4:$5:$6Z')
+  );
+  const seconds = Number(q.get('X-Amz-Expires'));
+  if (Number.isNaN(at.getTime()) || Date.now() > at.getTime() + seconds * 1000)
+    return false;
+  const [accessKeyId, , region] = (q.get('X-Amz-Credential') ?? '').split('/');
+  const names = (q.get('X-Amz-SignedHeaders') ?? '').split(';');
+  const method = req.method;
+  if (method !== 'GET' && method !== 'PUT') return false;
+  const expected = presign({
+    method,
+    endpoint: `http://${req.headers.host}`,
+    path: `/${key}`,
+    region,
+    accessKeyId,
+    secretAccessKey: R2_SECRET,
+    seconds,
+    now: at,
+    headers: Object.fromEntries(
+      names.filter((n) => n !== 'host').map((n) => [n, String(req.headers[n] ?? '')])
+    ),
+  });
+  return (
+    new URL(expected).searchParams.get('X-Amz-Signature') === q.get('X-Amz-Signature')
+  );
+}
 
 const escapeXml = (s: string) =>
   s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 
 /**
- * The S3 calls the diary makes (PUT, GET, DELETE `/<bucket>/<key>`, and
- * ListObjectsV2 as `GET /<bucket>?list-type=2&prefix=`, one page; path style),
- * in memory, so photos never reach Cloudflare or Backblaze. Signatures are not
- * checked; a PUT's Content-MD5, when sent, is, and its ETag is the MD5 of
- * what it stored, as on R2 and B2. The page reads through signed links from
- * the diary's origin, so every answer carries the CORS headers the bucket's
- * rule gives that origin, and a preflight (OPTIONS) answers 204.
+ * The S3 calls the diary makes (PUT, GET, HEAD, DELETE `/<bucket>/<key>`,
+ * ListObjectsV2 as `GET /<bucket>?list-type=2&prefix=`, one page, and
+ * DeleteObjects as `POST /<bucket>?delete`; path style),
+ * in memory, so photos never reach Cloudflare or Backblaze. The server's own
+ * calls are not checked; a request through a signed link (the page's reads
+ * and upload slots) is, as R2 does (signedRightly), and answers 403 when
+ * wrong. A PUT's Content-MD5, when sent, is checked, and its ETag is the MD5
+ * of what it stored, as on R2 and B2; `If-None-Match: *` on a key that is
+ * there answers 412. The page reads and writes through signed links from the
+ * diary's origin, so every answer carries the CORS headers the bucket's rule
+ * gives that origin, and a preflight (OPTIONS) answers 204.
  */
 async function startFakeR2(): Promise<FakeR2> {
   const objects = new Map<string, Buffer>();
@@ -180,13 +228,37 @@ async function startFakeR2(): Promise<FakeR2> {
       res.setHeader('Access-Control-Allow-Methods', 'GET, PUT');
       res.setHeader('Access-Control-Allow-Headers', 'content-type, if-none-match');
     }
+    const signed = url.searchParams.has('X-Amz-Signature');
     if (req.method === 'OPTIONS') res.writeHead(204).end();
-    else if (r2.linksFail && url.searchParams.has('X-Amz-Signature'))
+    else if (
+      signed &&
+      (r2.linksFail ||
+        (r2.slotsFail && req.method === 'PUT') ||
+        !signedRightly(req, url, key))
+    )
       res
         .writeHead(403, { 'Content-Type': 'application/xml' })
         .end(
           '<?xml version="1.0" encoding="UTF-8"?><Error><Code>SignatureDoesNotMatch</Code></Error>'
         );
+    else if (req.method === 'PUT' && req.headers['if-none-match'] === '*' && stored)
+      res
+        .writeHead(412, { 'Content-Type': 'application/xml' })
+        .end(
+          '<?xml version="1.0" encoding="UTF-8"?><Error><Code>PreconditionFailed</Code></Error>'
+        );
+    else if (req.method === 'HEAD')
+      res
+        .writeHead(
+          stored ? 200 : 404,
+          stored
+            ? {
+                'Content-Type': 'application/octet-stream',
+                'Content-Length': stored.length,
+              }
+            : {}
+        )
+        .end();
     else if (req.method === 'GET' && url.searchParams.get('list-type') === '2') {
       const bucketName = key.replace(/\/$/, '');
       const prefix = url.searchParams.get('prefix') ?? '';
@@ -233,6 +305,19 @@ async function startFakeR2(): Promise<FakeR2> {
     } else if (req.method === 'DELETE') {
       objects.delete(key);
       res.writeHead(204).end();
+    } else if (req.method === 'POST' && url.searchParams.has('delete')) {
+      // DeleteObjects, quiet: every listed key goes, and no error is listed.
+      const bucketName = key.replace(/\/$/, '');
+      for (const [, at] of body.toString().matchAll(/<Key>([^<]*)<\/Key>/g))
+        objects.delete(
+          `${bucketName}/${at.replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&')}`
+        );
+      res
+        .writeHead(200, { 'Content-Type': 'application/xml' })
+        .end(
+          '<?xml version="1.0" encoding="UTF-8"?>' +
+            '<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"></DeleteResult>'
+        );
     } else if (req.method === 'GET' && stored) {
       res
         .writeHead(200, {
@@ -258,6 +343,7 @@ async function startFakeR2(): Promise<FakeR2> {
     putsFail: false,
     failedPuts: 0,
     linksFail: false,
+    slotsFail: false,
     stop: () => {
       fake.closeAllConnections();
       fake.close();
@@ -2549,6 +2635,38 @@ function recordingTap(): void {
   };
 }
 
+type Made = Window & { __made: string[] };
+
+/**
+ * Runs in the page before its scripts, before recordingTap (whose recorder
+ * extends this one): every MediaRecorder the page makes is listed in
+ * `__made` by its mimeType, and one of the first type the page tries
+ * (`first`), or of every type (`every`), hands the page nothing: its chunks
+ * are stopped before any other listener sees them (its listener is the
+ * first one added; Chrome runs a target's listeners in that order whether
+ * they capture or not), as WebKit records nothing for a level its frame does
+ * not fit, with no error.
+ */
+function silentRecorders(which: 'first' | 'every'): void {
+  const w = window as unknown as Made;
+  w.__made = [];
+  const Base = window.MediaRecorder;
+  if (!Base) return;
+  let first: string | undefined;
+  window.MediaRecorder = class extends Base {
+    constructor(stream: MediaStream, options?: MediaRecorderOptions) {
+      super(stream, options);
+      const mime = options?.mimeType ?? '';
+      w.__made.push(mime);
+      first ??= mime;
+      if (which === 'every' || mime === first)
+        this.addEventListener('dataavailable', (e) => e.stopImmediatePropagation(), {
+          capture: true,
+        });
+    }
+  };
+}
+
 /** What the page's MediaRecorder made since `__recorded` was last emptied. */
 function recordedBytes(page: Page): Promise<Buffer> {
   return page
@@ -2572,10 +2690,16 @@ function recordedBytes(page: Page): Promise<Buffer> {
 async function openVideoDiary(
   engine: Engine,
   /** A canvas camera of this size in place of the engine's own (Chrome's fake device, WebKit's portrait 720p). */
-  camera?: { width: number; height: number }
+  camera?: { width: number; height: number },
+  /** Recorders that record nothing: of the first type the page tries, or of every type (silentRecorders). */
+  silence?: 'first' | 'every'
 ): Promise<{ context: BrowserContext; page: Page; errors: string[] }> {
   await local.raw.send(['FLUSHALL']);
   bucket.objects.clear();
+  // A case that failed mid-outage must not leave the next one's saves failing.
+  bucket.putsFail = false;
+  bucket.linksFail = false;
+  bucket.slotsFail = false;
   let context: BrowserContext;
   if (engine === 'chrome') {
     cameraChrome ??= await launchBrowser([
@@ -2600,6 +2724,7 @@ async function openVideoDiary(
     if (!camera) await context.addInitScript(cameraStandIn);
   }
   if (camera) await context.addInitScript(cameraStandIn, camera);
+  if (silence) await context.addInitScript(silentRecorders, silence);
   await context.addInitScript(recordingTap);
   await context.addInitScript(muteMedia);
   const { page, errors } = await diaryPage(context);
@@ -2694,10 +2819,15 @@ async function videoRun(engine: Engine): Promise<void> {
   );
   await shot(page, name('locked'));
 
-  // Each part's upload is held back a little, so the progress shows. The
-  // recorder runs on the real clock, so the waits below are real too.
-  const slowParts = (route: Route) => sleep(700).then(() => route.continue());
-  await page.route('**/api/diary/files/**', slowParts);
+  // Each file's write to the bucket (through its upload slot) is held back a
+  // little, so the progress shows. The recorder runs on the real clock, so
+  // the waits below are real too.
+  const toBucket = (url: URL) => url.origin === new URL(bucket.url).origin;
+  const slowParts = (route: Route) =>
+    route.request().method() === 'PUT'
+      ? sleep(700).then(() => route.continue())
+      : route.fallback();
+  await page.route(toBucket, slowParts);
 
   // Unlock: the countdown runs, then it records.
   await unlockButton(page).click();
@@ -2718,7 +2848,7 @@ async function videoRun(engine: Engine): Promise<void> {
   }
   await shot(page, name('saving'));
   await page.waitForURL(`${origin}/`, { timeout: 30_000 });
-  await page.unroute('**/api/diary/files/**', slowParts);
+  await page.unroute(toBucket, slowParts);
   const tile = videoGroups(page).first();
   await tile.waitFor();
   await entryShot(page, tile, name('tile'));
@@ -2901,7 +3031,12 @@ async function videoRun(engine: Engine): Promise<void> {
   await unlock(page, errors);
   const state = async () => ({
     objects: [...bucket.objects.keys()].sort(),
-    pending: await local.raw.send(['ZRANGE', 'diary:photo-pending', '0', '-1']),
+    pending: (await local.raw.send([
+      'ZRANGE',
+      'diary:photo-pending',
+      '0',
+      '-1',
+    ])) as string[],
     bytes: await local.raw.send(['GET', 'diary:photo-bytes']),
   });
   const before = await state();
@@ -2912,7 +3047,19 @@ async function videoRun(engine: Engine): Promise<void> {
   await stopButton(page).click();
   await page.getByText(SAVE_FAILED).waitFor({ timeout: 30_000 });
   await shot(page, name('failed'));
-  assert.deepEqual(await state(), before);
+  // Nothing is stored and the server's own write undid its count. The upload
+  // slot the bucket refused stays pending and counted, as its link may still
+  // write until it expires (the purge of expired uploads drops it): exactly
+  // that one record, and exactly its bytes.
+  const failed = await state();
+  assert.deepEqual(failed.objects, before.objects);
+  assert.deepEqual(before.pending, []);
+  assert.equal(failed.pending.length, 1, `pending: ${String(failed.pending)}`);
+  const slot = (await fileRecords())[failed.pending[0]];
+  assert.ok(slot, 'the kept slot has no record');
+  assert.equal(slot.e, null);
+  assert.equal(slot.k, 'v');
+  assert.equal(Number(failed.bytes), Number(before.bytes) + slot.b);
   const copy = page.getByRole('link', { name: 'save a copy' });
   assert.match((await copy.getAttribute('href')) ?? '', /^blob:/);
   assert.match(
@@ -2997,9 +3144,12 @@ async function videoRun(engine: Engine): Promise<void> {
     (await storedVideo(key, resumedRef.parts)).equals(await recordedBytes(page)),
     'the held video was stored differently from what was recorded'
   );
+  // The resumed save left nothing pending: only the two refused slots of the
+  // outage above are, until they expire.
+  assert.equal(kept.pending.length, 2);
   assert.deepEqual(
     await local.raw.send(['ZRANGE', 'diary:photo-pending', '0', '-1']),
-    []
+    kept.pending
   );
   errors.splice(seen);
 
@@ -3052,7 +3202,16 @@ async function videoRun(engine: Engine): Promise<void> {
   await page.clock.fastForward('14:00');
   await page.getByRole('button', { name: 'record', exact: true }).click();
   await stopButton(page).waitFor({ timeout: 15_000 });
-  await sleep(1000);
+  // The recorder has handed over its first chunk: the jump below would
+  // otherwise also run out the 3 s in which a recorder must give data
+  // (EMPTY_RECORDING_MS) and drop it for the next type.
+  await until(
+    () =>
+      page.evaluate(() =>
+        (window as unknown as Recorded).__recorded.some((b) => b.size > 0)
+      ),
+    'the recorder gave nothing'
+  );
   await page.clock.fastForward('05:00');
   await page.waitForURL(`${origin}/`, { timeout: 30_000 });
   await until(
@@ -4455,6 +4614,395 @@ for (const engine of ['chrome', 'webkit'] as const)
       }
     }
   );
+
+// Direct uploads (plan step 7): the record screen asks the server for an
+// upload slot per file (a small JSON request) and writes the sealed bytes
+// straight to the bucket through the slot's signed link; when the bucket
+// refuses that link the slot is dropped and the rest of the save goes
+// through PUT /api/diary/files/<id> as before.
+
+/** A request the page made to the diary's file routes or the bucket. */
+type FileRequest = {
+  method: string;
+  origin: string;
+  path: string;
+  signed: boolean;
+  type: string;
+  body: Buffer | null;
+  url: string;
+  headers: Record<string, string>;
+};
+
+/** Every request `page` makes to `/api/diary/files/<id>` or to the bucket, in order. */
+function fileRequests(page: Page): FileRequest[] {
+  const seen: FileRequest[] = [];
+  const bucketOrigin = new URL(bucket.url).origin;
+  page.on('request', (req) => {
+    const url = new URL(req.url());
+    if (
+      !(url.origin === origin && url.pathname.startsWith('/api/diary/files/')) &&
+      url.origin !== bucketOrigin
+    )
+      return;
+    seen.push({
+      method: req.method(),
+      origin: url.origin,
+      path: url.pathname,
+      signed: url.searchParams.has('X-Amz-Signature'),
+      type: req.headers()['content-type'] ?? '',
+      body: req.postDataBuffer(),
+      url: req.url(),
+      headers: req.headers(),
+    });
+  });
+  return seen;
+}
+
+/** Every object under the diary's files in the bucket is sealed: no MP4, WebM or JPEG shows through. */
+function bucketHoldsCiphertext(): void {
+  for (const [key, body] of bucket.objects) {
+    if (!key.startsWith(`${BUCKET}/diary/photos/`)) continue;
+    for (const plain of ['ftyp', 'moof', 'mdat', 'webm'])
+      assert.ok(!body.includes(plain), `${key} holds ${plain}`);
+    assert.ok(
+      !body.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff])),
+      `${key} is a JPEG`
+    );
+  }
+}
+
+for (const engine of ['chrome', 'webkit'] as const)
+  test(
+    `direct uploads: a recording goes to the bucket through upload slots, and through the server when the bucket refuses them, in ${engineName(engine)}`,
+    { skip: engine === 'webkit' && WEBKIT_MISSING, timeout: 300_000 },
+    async () => {
+      const { context, page, errors } = await openVideoDiary(engine);
+      try {
+        await unlock(page, errors, createButton(page));
+        const bucketOrigin = new URL(bucket.url).origin;
+        const objectPath = (id: string) => `/${BUCKET}/diary/photos/${id}`;
+        const sent = fileRequests(page);
+
+        // 1. Slots: the server gets JSON only, every file goes straight to the bucket.
+        const take = await recordTake(page, 3000);
+        const { key } = await ownerKey();
+        const video = await openedVideo(key, take);
+        assert.ok(video.ref.poster, 'the take has no first frame');
+        const files = [...video.ref.parts, video.ref.poster.id];
+        const toServer = sent.filter((r) => r.origin === origin);
+        assert.deepEqual(
+          toServer.map((r) => `${r.method} ${r.type}`),
+          files.map(() => 'POST application/json'),
+          'requests to /api/diary/files/ other than a slot each'
+        );
+        for (const r of toServer) {
+          const asked = JSON.parse(String(r.body)) as Record<string, unknown>;
+          assert.equal(
+            typeof asked.b,
+            'number',
+            `a slot asked without a size: ${String(r.body)}`
+          );
+          assert.ok(
+            String(r.body).length < 200,
+            `a slot request of ${r.body?.length} bytes`
+          );
+        }
+        const puts = sent.filter((r) => r.origin === bucketOrigin && r.method === 'PUT');
+        assert.deepEqual(
+          puts.map((r) => [r.path, r.signed]),
+          files.map((id) => [objectPath(id), true]),
+          'the files were not written to the bucket through their slots, in order'
+        );
+        for (const [i, id] of files.entries())
+          assert.deepEqual(
+            puts[i].body,
+            bucket.objects.get(`${BUCKET}/diary/photos/${id}`),
+            `${id} is stored differently from what was sent`
+          );
+        assert.ok(
+          video.bytes.equals(await recordedBytes(page)),
+          'the stored video differs from what was recorded'
+        );
+        bucketHoldsCiphertext();
+        // The slot signs the length and that the key is new: once used, the
+        // same link writes neither the same bytes again nor one byte more.
+        const used = puts[0];
+        assert.ok(used.body);
+        const again = (body: Buffer) =>
+          fetch(used.url, {
+            method: 'PUT',
+            headers: {
+              'Content-Type': used.headers['content-type'],
+              'If-None-Match': used.headers['if-none-match'],
+            },
+            body: new Uint8Array(body),
+          }).then((res) => res.status);
+        assert.equal(await again(used.body), 412);
+        assert.equal(await again(Buffer.concat([used.body, Buffer.from([0])])), 403);
+
+        // 2. The bucket refusing slots: the first slot is dropped, and every
+        // file of the save goes through the server's PUT.
+        bucket.slotsFail = true;
+        sent.length = 0;
+        await page.evaluate(() => ((window as unknown as Recorded).__recorded = []));
+        const viaServer = await openedVideo(key, await recordTake(page, 3000));
+        assert.ok(viaServer.ref.poster, 'the take has no first frame');
+        // The timeline's reads (the first take's poster) are not the save's.
+        const writes = sent.filter((r) => r.method !== 'GET');
+        const refused = writes[1];
+        assert.deepEqual(
+          writes.slice(0, 3).map((r) => [r.origin, r.method, r.signed]),
+          [
+            [origin, 'POST', false],
+            [bucketOrigin, 'PUT', true],
+            [origin, 'DELETE', false],
+          ],
+          'a refused slot is not dropped first'
+        );
+        const legacy = writes.slice(3);
+        assert.deepEqual(
+          legacy.map((r) => `${r.origin} ${r.method} ${r.type}`),
+          [...viaServer.ref.parts, viaServer.ref.poster.id].map(
+            () => `${origin} PUT application/octet-stream`
+          ),
+          'after the refusal, files did not go through the server'
+        );
+        assert.deepEqual(
+          legacy.map((r) => r.path),
+          [...viaServer.ref.parts, viaServer.ref.poster.id].map(
+            (id) => `/api/diary/files/${id}`
+          )
+        );
+        const dropped = refused.path.split('/').pop() ?? '';
+        assert.equal(bucket.objects.has(`${BUCKET}/diary/photos/${dropped}`), false);
+        // Its link may still write, so the dropped slot stays pending and
+        // counted until the purge of expired uploads deletes it.
+        assert.equal(
+          (await fileRecords())[dropped]?.e,
+          null,
+          'the refused slot was forgotten while its link still works'
+        );
+        assert.deepEqual(
+          await local.raw.send(['ZRANGE', 'diary:photo-pending', '0', '-1']),
+          [dropped]
+        );
+        assert.ok(
+          viaServer.bytes.equals(await recordedBytes(page)),
+          'the video stored through the server differs from what was recorded'
+        );
+        bucketHoldsCiphertext();
+        // The refused slot, as the page's errors list it.
+        assert.deepEqual(
+          errors.filter((e) => !/^403 PUT \/|status of 403/.test(e)),
+          []
+        );
+      } finally {
+        bucket.slotsFail = false;
+        await context.close();
+      }
+    }
+  );
+
+// Recording quality (plan step 8): 1080p HEVC or H.264 High where the
+// browser records and plays it; a type that records nothing is dropped for
+// the next.
+
+/** The page's usable recorder types for a camera of `pixels` (as recorder.tsx asks), best first. */
+function usableInPage(page: Page, pixels: number): Promise<string[]> {
+  return page.evaluate(
+    ({ types, pixels }) =>
+      types
+        .filter(
+          (t) =>
+            t.maxPixels >= pixels &&
+            MediaRecorder.isTypeSupported(t.mime) &&
+            document.createElement('video').canPlayType(t.plays) !== ''
+        )
+        .map((t) => t.mime),
+    {
+      types: RECORDER_TYPES.map(({ mime, plays, maxPixels }) => ({
+        mime,
+        plays,
+        // Infinity does not cross into the page.
+        maxPixels: Math.min(maxPixels, Number.MAX_SAFE_INTEGER),
+      })),
+      pixels,
+    }
+  );
+}
+
+/** The video codec a fragmented MP4 names, e.g. `hvc1.1.6.L120.B0` or `avc1.640028`; null when not one. */
+function videoCodec(bytes: Buffer): string | null {
+  const mime = readInit(bytes)?.mime;
+  return mime ? (/codecs="([^,"]+)/.exec(mime)?.[1] ?? null) : null;
+}
+
+/** The codec a MediaRecorder type names first, e.g. `hvc1.1.6.L120.B0`. */
+const codecOf = (mime: string) => /codecs=([^,]+)/.exec(mime)?.[1] ?? mime;
+
+for (const engine of ['chrome', 'webkit'] as const)
+  test(
+    `recording: a take is 1080p HEVC or H.264 at level 4.0 (High in Chrome), not empty, and plays through the stream player, in ${engineName(engine)}`,
+    { skip: engine === 'webkit' && WEBKIT_MISSING, timeout: 300_000 },
+    async () => {
+      // Chrome's own fake camera, asked for 1080p by the page; WebKit's stand-in at 1080p.
+      const { context, page, errors } = await openVideoDiary(
+        engine,
+        engine === 'webkit' ? HD_1080 : undefined
+      );
+      try {
+        await unlock(page, errors, createButton(page));
+        const take = await recordTake(page, 4000);
+        const video = await openedVideo((await ownerKey()).key, take);
+        assert.equal(`${video.ref.w}x${video.ref.h}`, '1920x1080');
+        assert.ok(
+          video.bytes.length > 100_000,
+          `the take is ${video.bytes.length} bytes`
+        );
+        const codec = videoCodec(video.bytes);
+        // WebKit writes Constrained Baseline for any avc1 string, at its level.
+        assert.match(
+          codec ?? '',
+          engine === 'chrome' ? /^(hvc1\.|avc1\.64..28$)/ : /^(hvc1\.|avc1\.....28$)/,
+          `recorded ${codec}`
+        );
+        assert.equal(
+          codecOf((await usableInPage(page, 1920 * 1080))[0]).slice(0, 4),
+          codec?.slice(0, 4),
+          'not recorded with the first usable type'
+        );
+
+        // Played through MediaSource, never a whole-file Blob.
+        await page.evaluate(() => {
+          const w = window as unknown as Window & { __sources: string[] };
+          w.__sources = [];
+          const make = URL.createObjectURL.bind(URL);
+          URL.createObjectURL = (o: Blob | MediaSource) => {
+            w.__sources.push(o instanceof Blob ? `Blob ${o.type}` : o.constructor.name);
+            return make(o);
+          };
+        });
+        const tile = videoGroups(page).first();
+        const s: Streamed = {
+          context,
+          page,
+          errors,
+          tile,
+          parts: video.ref.parts,
+          asked: [],
+          frame: (await watchTile(page, tile)).frame,
+        };
+        await playButton(tile).click();
+        const seen = await toTheEnd(s, 'the 1080p take');
+        assert.equal(seen.frame?.width, 1920);
+        const sources = await page.evaluate(
+          () => (window as unknown as Window & { __sources: string[] }).__sources
+        );
+        assert.ok(
+          sources.some((s) => /MediaSource$/.test(s)) &&
+            !sources.some((s) => s.startsWith('Blob video/')),
+          `played from ${sources.join(', ')}`
+        );
+        assert.deepEqual(errors, []);
+      } finally {
+        await context.close();
+      }
+    }
+  );
+
+for (const engine of ['chrome', 'webkit'] as const) {
+  test(
+    `recording: a type that records nothing is dropped for the next, which saves the take, in ${engineName(engine)}`,
+    { skip: engine === 'webkit' && WEBKIT_MISSING, timeout: 300_000 },
+    async (t) => {
+      const { context, page, errors } = await openVideoDiary(engine, undefined, 'first');
+      try {
+        await unlock(page, errors, createButton(page));
+        await page.getByRole('button', { name: 'record', exact: true }).click();
+        await stopButton(page).waitFor({ timeout: 15_000 });
+        await previewLive(page);
+        const { w, h } = await page
+          .locator('video')
+          .first()
+          .evaluate((v: HTMLVideoElement) => ({ w: v.videoWidth, h: v.videoHeight }));
+        const usable = await usableInPage(page, w * h);
+        if (usable.length < 2) {
+          t.skip(`${engineName(engine)} records only ${usable.join(', ')}`);
+          return;
+        }
+        // The first type's 3 s of nothing, then 3 s of the second.
+        await sleep(6000);
+        await stopButton(page).click();
+        await page.waitForURL(`${origin}/`, { timeout: 60_000 });
+        assert.deepEqual(
+          await page.evaluate(() => (window as unknown as Made).__made),
+          usable.slice(0, 2)
+        );
+        assert.equal(await local.raw.send(['ZCARD', 'diary:timeline']), 1);
+        const video = await openedVideo((await ownerKey()).key, await newestEntry());
+        const second = RECORDER_TYPES.find((r) => r.mime === usable[1]);
+        assert.ok(second);
+        assert.equal(video.ref.t, second.t);
+        if (second.t === 'video/mp4')
+          assert.equal(
+            videoCodec(video.bytes)?.slice(0, 4),
+            codecOf(second.mime).slice(0, 4)
+          );
+        const made = await recordedBytes(page);
+        assert.ok(
+          video.bytes.equals(made),
+          `the stored video (${video.bytes.length} bytes, ${videoCodec(video.bytes)}) differs from what the second recorder made (${made.length} bytes, ${videoCodec(made)})`
+        );
+        assert.ok(video.ref.ms >= 2000 && video.ref.ms < 4500, `${video.ref.ms} ms long`);
+        assert.deepEqual(errors, []);
+      } finally {
+        await context.close();
+      }
+    }
+  );
+
+  test(
+    `recording: when no type records, the screen says this browser can't record and the camera turns off, in ${engineName(engine)}`,
+    { skip: engine === 'webkit' && WEBKIT_MISSING, timeout: 300_000 },
+    async () => {
+      const { context, page, errors } = await openVideoDiary(engine, undefined, 'every');
+      try {
+        await unlock(page, errors, createButton(page));
+        await page.getByRole('button', { name: 'record', exact: true }).click();
+        await stopButton(page).waitFor({ timeout: 15_000 });
+        await previewLive(page);
+        const { w, h } = await page
+          .locator('video')
+          .first()
+          .evaluate((v: HTMLVideoElement) => ({ w: v.videoWidth, h: v.videoHeight }));
+        const usable = await usableInPage(page, w * h);
+        await page
+          .getByText("this browser can't record video.")
+          .waitFor({ timeout: 3000 * usable.length + 10_000 });
+        assert.deepEqual(
+          await page.evaluate(() => (window as unknown as Made).__made),
+          usable
+        );
+        assert.deepEqual(
+          await page.evaluate(() => [
+            ...new Set((window as unknown as Recorded).__tracks.map((t) => t.readyState)),
+          ]),
+          ['ended']
+        );
+        assert.equal(await local.raw.send(['ZCARD', 'diary:timeline']), 0);
+        assert.deepEqual(
+          [...bucket.objects.keys()].filter((k) =>
+            k.startsWith(`${BUCKET}/diary/photos/`)
+          ),
+          []
+        );
+        assert.deepEqual(errors, []);
+      } finally {
+        await context.close();
+      }
+    }
+  );
+}
 
 const AVCONVERT = '/usr/bin/avconvert';
 const AVCONVERT_MISSING =

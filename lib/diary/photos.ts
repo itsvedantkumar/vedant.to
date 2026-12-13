@@ -35,13 +35,17 @@
  * R2 write fails, and a file an entry was refused with (discardPending), are
  * undone: record, pending entry, byte count and budget first, then the
  * object. When that delete fails too (R2 down), the ciphertext stays in R2
- * with no record, counting toward no cap.
+ * with no record, counting toward no cap. The owner's page may instead write
+ * a file's sealed bytes to R2 itself, through a slot (reserveSealed) that is
+ * reserved and charged first; an entry claims such a file only once its
+ * object is there at the size reserved (missingFiles).
  */
 
 import {
   DeleteObjectCommand,
   DeleteObjectsCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   PutObjectCommand,
   type S3Client,
 } from '@aws-sdk/client-s3';
@@ -433,6 +437,104 @@ export async function storeSealed(
     return { ok: false, why: 'storage' };
   }
   return { ok: true };
+}
+
+/** How long an upload slot from reserveSealed works, in seconds. */
+export const FILE_SLOT_SEC = 120;
+
+/**
+ * How long after its slot was given an owner's pending file outlives a
+ * DELETE: the slot's link, plus a minute for R2's clock to differ from ours.
+ * Dropped sooner, a write that lands late would leave an object that counts
+ * toward nothing and that no purge would ever find; kept, the purge deletes it.
+ */
+export const FILE_SLOT_KEEP_MS = (FILE_SLOT_SEC + 60) * 1000;
+
+/**
+ * Reserves file `id` (`b` sealed bytes, already sealed in the owner's page)
+ * as pending for uploader `agent`, and answers a link that writes its bytes
+ * straight to R2 for FILE_SLOT_SEC, so they skip this function. The order of
+ * storeSealed: a bounded purge of expired uploads, then the record, which
+ * refuses a taken id and charges the diary's cap and the uploader's daily
+ * budget before any link exists. The link is a PUT of that one object only,
+ * signed with its exact length, an octet-stream type and `If-None-Match: *`,
+ * so it cannot write more than was charged, nor overwrite a stored object.
+ * Nothing is reserved (`storage`) when R2's keys are not set. Whether the
+ * bytes arrived is checked when an entry claims the file (missingFiles); a
+ * slot never used is purged with the other expired uploads. Throws when
+ * Redis fails.
+ */
+export async function reserveSealed(
+  storage: PhotoStorage,
+  file: { id: string; b: number; t: PhotoRecord['t']; w: number; h: number; k?: 'v' },
+  agent: string,
+  now = new Date()
+): Promise<
+  | { ok: true; url: string }
+  | { ok: false; why: 'exists' | 'full' | 'budget' | 'uninitialized' | 'storage' }
+> {
+  const { signer } = storage;
+  // Before anything is written: with no way to sign, there is nothing to undo.
+  if (!signer) return { ok: false, why: 'storage' };
+  const at = now.getTime();
+  const cleanup = await purgeStalePhotos(storage, at, PURGE_ON_SAVE, {
+    trash: false,
+  }).catch(() => null);
+  if (!cleanup || cleanup.failed > 0) console.error('[diary] photo cleanup failed');
+  const { id, b, t, w, h, k } = file;
+  const added = await addPendingPhoto(id, { b, t, w, h, at, k }, agent);
+  if (added !== 'added') return { ok: false, why: added };
+  const url = presign({
+    method: 'PUT',
+    endpoint: signer.endpoint,
+    path: `/${storage.bucket}/${photoObjectKey(id)}`,
+    region: 'auto',
+    accessKeyId: signer.accessKeyId,
+    secretAccessKey: signer.secretAccessKey,
+    seconds: FILE_SLOT_SEC,
+    now,
+    headers: {
+      'content-length': String(b),
+      'content-type': 'application/octet-stream',
+      'if-none-match': '*',
+    },
+  });
+  return { ok: true, url };
+}
+
+/** HeadObject requests missingFiles keeps in flight at once. */
+const HEADS_IN_FLIGHT = 16;
+
+/**
+ * The ids among `files` whose R2 object is absent or not exactly `b` bytes,
+ * in their order: what an entry may not claim. One HeadObject per file,
+ * HEADS_IN_FLIGHT at a time. Throws when R2 fails for any other reason.
+ */
+export async function missingFiles(
+  storage: PhotoStorage,
+  files: { id: string; b: number }[]
+): Promise<string[]> {
+  const missing = new Array<boolean>(files.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < files.length) {
+      const i = next++;
+      const { id, b } = files[i];
+      try {
+        const head = await storage.client.send(
+          new HeadObjectCommand({ Bucket: storage.bucket, Key: photoObjectKey(id) })
+        );
+        missing[i] = head.ContentLength !== b;
+      } catch (err) {
+        if (err instanceof Error && err.name === 'NotFound') missing[i] = true;
+        else throw err;
+      }
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(HEADS_IN_FLIGHT, files.length) }, worker)
+  );
+  return files.filter((_, i) => missing[i]).map((f) => f.id);
 }
 
 /**

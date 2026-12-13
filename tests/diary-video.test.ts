@@ -4,6 +4,7 @@
 // routes themselves); the sealing is the real lib/diary/crypto.mjs, so every
 // stored part is opened back to the bytes it came from.
 import { test, type TestContext } from 'node:test';
+import { setImmediate as settle } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import {
@@ -21,11 +22,17 @@ import { readSealed, readSealedBytes, readSealedParts } from '@/components/diary
 import { isoIn } from '@/lib/diary/day';
 import { diaryEntryPlainSchema } from '@/lib/diary/schema';
 import {
+  EMPTY_RECORDING_MS,
   RECORDER_TYPES,
+  RECORD_PARTS_MAX,
   VIDEO_PART_PLAIN,
-  pickRecorderType,
+  recorderTypes,
   saveTake,
+  startRecorder,
   unsent,
+  videoBits,
+  type RecorderLike,
+  type RecorderType,
   type Take,
 } from '@/lib/diary/video';
 
@@ -38,6 +45,7 @@ const key = await importDataKey(newDataKeyBytes());
 
 type Seen = {
   method: string;
+  origin: string;
   path: string;
   query: URLSearchParams;
   headers: Headers;
@@ -51,10 +59,24 @@ type Server = {
   send: typeof fetch;
   seen: Seen[];
   files: Map<string, Uint8Array>;
+  /** Slots handed out and not dropped: id → the sealed length signed into the link. */
+  slotted: Map<string, number>;
   entries: Map<string, Stored>;
+  /** Every request carrying a file's bytes: to storage, or through the old route. */
   puts: () => Seen[];
+  /** Slot requests: POST /api/diary/files/<id>. */
+  slots: () => Seen[];
+  /** Writes through a slot's link, straight to storage. */
+  stores: () => Seen[];
+  /** Uploads through the old route: PUT /api/diary/files/<id>?…. */
+  legacy: () => Seen[];
+  deletes: () => Seen[];
+  /** Entry posts: POST /api/diary/entries. */
   posts: () => Seen[];
 };
+
+/** The storage origin the stand-in's slots link to. */
+const BUCKET = 'https://bucket.test';
 
 const json = (body: unknown, status: number) =>
   new Response(JSON.stringify(body), {
@@ -63,20 +85,26 @@ const json = (body: unknown, status: number) =>
   });
 
 /**
- * The diary's routes as the page sees them. `answer` may override any request
+ * The diary's routes as the page sees them, and the storage its slots link
+ * to: a link writes only its own id, once, exactly the length its slot
+ * named, with the headers the slot gave. `answer` may override any request
  * (by its place among all requests, 1-based); 'network' throws as fetch does.
+ * `slots: false` is a server from before slots: POST on a file answers 404.
  */
 function server(
   answer?: (req: Seen, n: number) => Response | 'network' | undefined,
-  room = { used: 0, max: 8 * 1024 ** 3 }
+  room = { used: 0, max: 8 * 1024 ** 3 },
+  { slots = true } = {}
 ): Server {
   const seen: Seen[] = [];
   const files = new Map<string, Uint8Array>();
+  const slotted = new Map<string, number>();
   const entries = new Map<string, Stored>();
   const send = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input), 'https://diary.test');
     const req: Seen = {
       method: init?.method ?? 'GET',
+      origin: url.origin,
       path: url.pathname,
       query: url.searchParams,
       headers: new Headers(init?.headers),
@@ -87,12 +115,49 @@ function server(
     const custom = answer?.(req, seen.length);
     if (custom === 'network') throw new TypeError('Failed to fetch');
     if (custom) return custom;
+    if (req.origin === BUCKET) {
+      const id = idOf(req);
+      const body = req.body as Uint8Array;
+      if (
+        req.method !== 'PUT' ||
+        !req.query.has('X-Amz-Signature') ||
+        slotted.get(id) !== body.byteLength ||
+        req.headers.get('content-type') !== 'application/octet-stream' ||
+        req.headers.get('if-none-match') !== '*'
+      )
+        return new Response('SignatureDoesNotMatch', { status: 403 });
+      if (files.has(id)) return new Response('PreconditionFailed', { status: 412 });
+      files.set(id, body);
+      return new Response(null, { status: 200 });
+    }
     if (req.path === '/api/diary/room') return json(room, 200);
     const file = /^\/api\/diary\/files\/([A-Za-z0-9_-]{16})$/.exec(req.path);
     if (file && req.method === 'PUT') {
-      if (files.has(file[1])) return json({ error: 'exists' }, 409);
+      if (files.has(file[1]) || slotted.has(file[1]))
+        return json({ error: 'exists' }, 409);
       files.set(file[1], req.body as Uint8Array);
       return json({ ok: true }, 201);
+    }
+    if (file && req.method === 'POST' && slots) {
+      if (files.has(file[1]) || slotted.has(file[1]))
+        return json({ error: 'exists' }, 409);
+      const { b } = JSON.parse(String(req.body));
+      slotted.set(file[1], b);
+      return json(
+        {
+          url: `${BUCKET}/diary-bucket/diary/photos/${file[1]}?X-Amz-Signature=sig`,
+          headers: { 'Content-Type': 'application/octet-stream', 'If-None-Match': '*' },
+        },
+        201
+      );
+    }
+    if (file && req.method === 'DELETE' && slots) {
+      const claimed = [...entries.values()].some((e) => e.files.includes(file[1]));
+      if (!claimed) {
+        slotted.delete(file[1]);
+        files.delete(file[1]);
+      }
+      return new Response(null, { status: 204 });
     }
     if (req.path === '/api/diary/entries' && req.method === 'POST') {
       const body = JSON.parse(String(req.body));
@@ -104,10 +169,33 @@ function server(
     }
     return json({ error: 'not found' }, 404);
   }) as typeof fetch;
-  const puts = () => seen.filter((r) => r.method === 'PUT');
-  const posts = () => seen.filter((r) => r.method === 'POST');
-  return { send, seen, files, entries, puts, posts };
+  const onFiles = (r: Seen) =>
+    r.origin === 'https://diary.test' && r.path.startsWith('/api/diary/files/');
+  return {
+    send,
+    seen,
+    files,
+    slotted,
+    entries,
+    puts: () => seen.filter((r) => r.method === 'PUT'),
+    slots: () => seen.filter((r) => r.method === 'POST' && onFiles(r)),
+    stores: () => seen.filter((r) => r.method === 'PUT' && r.origin === BUCKET),
+    legacy: () => seen.filter((r) => r.method === 'PUT' && onFiles(r)),
+    deletes: () => seen.filter((r) => r.method === 'DELETE'),
+    posts: () => seen.filter((r) => r.path === '/api/diary/entries'),
+  };
 }
+
+/** A slot request: POST /api/diary/files/<id>. */
+const isSlot = (req: Seen) =>
+  req.method === 'POST' && req.path.startsWith('/api/diary/files/');
+
+/** What a slot request asked for: `{ t, w?, h?, b }`. */
+const slotBody = (req: Seen): Record<string, unknown> => JSON.parse(String(req.body));
+
+/** A request as one line, ids as `<id>`, storage as `<bucket>`. */
+const line = (r: Seen) =>
+  `${r.method} ${r.origin === BUCKET ? '<bucket>' : ''}${r.path.replace(/[^/]{16}$/, '<id>')}?${r.query}`;
 
 const idOf = (req: Seen) => req.path.split('/').pop()!;
 
@@ -161,29 +249,104 @@ async function openEntry(srv: Server) {
   };
 }
 
-test('pickRecorderType asks for MP4 with AAC, then WebM, else nothing', () => {
-  assert.equal(
-    pickRecorderType(() => true),
-    RECORDER_TYPES[0]
+const [HEVC, H264, WEBM] = RECORDER_TYPES;
+const all = () => true;
+
+test('recorderTypes prefers HEVC, then H.264 High, then WebM, each with AAC or Opus', () => {
+  assert.deepEqual(
+    RECORDER_TYPES.map((r) => [r.mime, r.t, r.plays]),
+    [
+      [
+        'video/mp4;codecs=hvc1.1.6.L120.B0,mp4a.40.2',
+        'video/mp4',
+        'video/mp4; codecs="hvc1.1.6.L120.B0"',
+      ],
+      [
+        'video/mp4;codecs=avc1.640028,mp4a.40.2',
+        'video/mp4',
+        'video/mp4; codecs="avc1.640028"',
+      ],
+      ['video/webm;codecs=vp8,opus', 'video/webm', 'video/webm; codecs="vp8"'],
+    ]
   );
-  assert.equal(RECORDER_TYPES[0].mime, 'video/mp4;codecs=avc1.640028,mp4a.40.2');
-  assert.equal(pickRecorderType((m) => m.startsWith('video/webm'))?.t, 'video/webm');
-  assert.equal(
-    pickRecorderType(() => false),
-    null
+  assert.deepEqual(recorderTypes(all, all, 0), [HEVC, H264, WEBM]);
+});
+
+test('recorderTypes keeps a type only when it both records and plays back', () => {
+  // HEVC that records but cannot be played back here is left out.
+  assert.deepEqual(
+    recorderTypes(all, (p) => !p.includes('hvc1'), 0),
+    [H264, WEBM]
+  );
+  // Recording support is asked with the recorder's string, playback with `plays`.
+  const asked: string[] = [];
+  recorderTypes(
+    (m) => (asked.push(m), m.startsWith('video/webm')),
+    (p) => (asked.push(p), true),
+    0
+  );
+  assert.deepEqual(asked, [HEVC.mime, H264.mime, WEBM.mime, WEBM.plays]);
+  assert.deepEqual(
+    recorderTypes((m) => m.startsWith('video/webm'), all, 0),
+    [WEBM]
+  );
+  assert.deepEqual(
+    recorderTypes(() => false, all, 0),
+    []
+  );
+  assert.deepEqual(
+    recorderTypes(all, () => false, 0),
+    []
   );
 });
+
+// WebKit records nothing, with no error, when the frame is larger than the
+// codec string's level holds: a camera that answers above 1080p must not get
+// an MP4 type.
+test('recorderTypes drops a type whose level cannot hold the frame', () => {
+  assert.deepEqual(recorderTypes(all, all, 1920 * 1080), [HEVC, H264, WEBM]);
+  assert.deepEqual(recorderTypes(all, all, 1080 * 1920), [HEVC, H264, WEBM]);
+  assert.deepEqual(recorderTypes(all, all, 2048 * 1080), [HEVC, WEBM]);
+  assert.deepEqual(recorderTypes(all, all, 1920 * 1440), [WEBM]);
+  assert.deepEqual(recorderTypes(all, all, 3840 * 2160), [WEBM]);
+});
+
+for (const [type, name, bits] of [
+  [HEVC, 'HEVC', [4_000_000, 4_000_000, 2_500_000, 1_500_000]],
+  [H264, 'H.264', [6_000_000, 6_000_000, 3_750_000, 2_250_000]],
+  [WEBM, 'WebM', [6_000_000, 6_000_000, 3_750_000, 2_250_000]],
+] as const)
+  test(`videoBits for ${name} at 1920×1080, 1080×1920, 1280×720 and 640×480`, () => {
+    assert.deepEqual(
+      [
+        [1920, 1080],
+        [1080, 1920],
+        [1280, 720],
+        [640, 480],
+      ].map(([w, h]) => videoBits(type, w, h)),
+      bits
+    );
+  });
 
 // WebKit writes an empty recording, with no error, when the frame is larger
 // than the level named in the codec string allows (level 3.0 holds 720 × 576);
 // a phone camera gives 720p or 1080p. Level 4.0 holds 1080p.
 test('no recorder type names an H.264 level below 4.0', () => {
+  assert.ok(RECORDER_TYPES.some(({ mime }) => mime.includes('avc1.')));
   for (const { mime } of RECORDER_TYPES)
     for (const [, level] of mime.matchAll(/avc1\.[0-9A-F]{4}([0-9A-F]{2})/gi))
       assert.ok(
         parseInt(level, 16) >= 0x28,
         `${mime} names level ${parseInt(level, 16) / 10}`
       );
+});
+
+test("each MP4 type's largest frame is its level's: H.264 4.0 and HEVC 4.0", () => {
+  // H.264 Table A-1: level 4.0 MaxFS 8 192 macroblocks of 16 × 16.
+  assert.equal(H264.maxPixels, 8192 * 256);
+  // H.265 Table A.8: level 4 MaxLumaPs 2 228 224.
+  assert.equal(HEVC.maxPixels, 2_228_224);
+  assert.equal(WEBM.maxPixels, Infinity);
 });
 
 for (const [size, sealed] of [
@@ -213,40 +376,210 @@ for (const [size, sealed] of [
   });
 }
 
-test('a recording longer than 40 parts is too big, and nothing is sent', async () => {
+test('a recording longer than 80 parts is too big, and nothing is sent', async () => {
+  assert.equal(RECORD_PARTS_MAX, 80);
   const take = takeOf(1, false);
-  take.blob = { size: 40 * P + 1, type: 'video/mp4' } as unknown as Blob;
+  take.blob = { size: 80 * P + 1, type: 'video/mp4' } as unknown as Blob;
   const srv = server();
   const { result } = await save(take, srv);
   assert.deepEqual(result, { ok: false, why: 'too-big' });
   assert.equal(srv.seen.length, 0);
 });
 
-test('the happy path: room, each part, the poster, then the sealed entry, all with the proof', async () => {
+test('a recording of 80 parts is not too big: it goes on to ask for room', async () => {
+  const take = takeOf(1, false);
+  take.blob = { size: 80 * P, type: 'video/mp4' } as unknown as Blob;
+  const srv = server(undefined, { used: 0, max: 0 });
+  const { result } = await save(take, srv);
+  assert.deepEqual(result, { ok: false, why: 'full' });
+  assert.deepEqual(
+    srv.seen.map((r) => r.path),
+    ['/api/diary/room']
+  );
+});
+
+/**
+ * MediaRecorder as startRecorder drives it; the test hands over chunks with
+ * give(). stop() ends it the way a browser does: a last chunk, then 'stop'.
+ */
+class FakeRecorder extends EventTarget implements RecorderLike {
+  state: RecordingState = 'inactive';
+  slice: number | undefined;
+  type: RecorderType;
+  constructor(type: RecorderType) {
+    super();
+    this.type = type;
+  }
+  start(timeslice?: number) {
+    this.state = 'recording';
+    this.slice = timeslice;
+  }
+  stop() {
+    if (this.state === 'inactive') return;
+    this.state = 'inactive';
+    queueMicrotask(() => {
+      this.give(0);
+      this.dispatchEvent(new Event('stop'));
+    });
+  }
+  give(bytes: number) {
+    this.dispatchEvent(
+      Object.assign(new Event('dataavailable'), {
+        data: new Blob([new Uint8Array(bytes)]),
+      })
+    );
+  }
+}
+
+/** startRecorder over `types`, recording what it reported. `refuse` makes `make` throw. */
+function recordWith(types: readonly RecorderType[], refuse = new Set<RecorderType>()) {
+  const made: FakeRecorder[] = [];
+  const log: string[] = [];
+  const chunks: Blob[] = [];
+  startRecorder(
+    types,
+    (type) => {
+      if (refuse.has(type)) throw new DOMException('no', 'NotSupportedError');
+      const rec = new FakeRecorder(type);
+      made.push(rec);
+      return rec;
+    },
+    {
+      started: (rec, type) => {
+        assert.equal(rec.type, type);
+        assert.equal(rec.state, 'recording');
+        log.push(`started ${type.t}`);
+      },
+      data: (chunk) => {
+        chunks.push(chunk);
+        log.push(`data ${chunk.size}`);
+      },
+      stopped: (type) => log.push(`stopped ${type.t}`),
+      none: () => log.push('none'),
+    }
+  );
+  return { made, log, chunks };
+}
+
+test('startRecorder keeps a recorder that hands over bytes, and reports its stop once', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { made, log } = recordWith([HEVC, WEBM]);
+  assert.equal(made.length, 1);
+  assert.equal(made[0].slice, 1000);
+  made[0].give(0);
+  made[0].give(500);
+  t.mock.timers.tick(EMPTY_RECORDING_MS * 2);
+  assert.equal(made.length, 1, 'no second recorder');
+  assert.equal(made[0].state, 'recording');
+  made[0].give(700);
+  made[0].stop();
+  await settle();
+  assert.deepEqual(log, [
+    'started video/mp4',
+    'data 500',
+    'data 700',
+    'stopped video/mp4',
+  ]);
+});
+
+test('startRecorder stops a recorder that gave nothing in 3 s, drops it, and starts the next type', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { made, log, chunks } = recordWith([HEVC, H264, WEBM]);
+  made[0].give(0);
+  t.mock.timers.tick(EMPTY_RECORDING_MS - 1);
+  assert.equal(made.length, 1, 'still waiting');
+  t.mock.timers.tick(1);
+  assert.equal(made[0].state, 'inactive', 'the silent one is stopped');
+  assert.equal(made.length, 2);
+  assert.equal(made[1].type, H264);
+  // Whatever the dropped recorder hands over late is not part of the take,
+  // and its stop finishes nothing.
+  made[0].give(900);
+  await settle();
+  made[1].give(400);
+  made[1].stop();
+  await settle();
+  assert.deepEqual(log, [
+    'started video/mp4',
+    'started video/mp4',
+    'data 400',
+    'stopped video/mp4',
+  ]);
+  assert.equal(chunks.length, 1);
+});
+
+test('startRecorder walks the whole list, skipping types that throw, then says none', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { made, log } = recordWith([HEVC, H264, WEBM], new Set([H264]));
+  t.mock.timers.tick(EMPTY_RECORDING_MS);
+  assert.deepEqual(
+    made.map((r) => r.type),
+    [HEVC, WEBM]
+  );
+  t.mock.timers.tick(EMPTY_RECORDING_MS);
+  await settle();
+  assert.deepEqual(
+    made.map((r) => r.state),
+    ['inactive', 'inactive']
+  );
+  assert.deepEqual(log, ['started video/mp4', 'started video/webm', 'none']);
+});
+
+test('startRecorder says none at once when no type is given or none starts', () => {
+  assert.deepEqual(recordWith([]).log, ['none']);
+  assert.deepEqual(recordWith([HEVC], new Set([HEVC])).log, ['none']);
+});
+
+test('a take stopped before 3 s with nothing in it is not restarted', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { made, log } = recordWith([HEVC, WEBM]);
+  t.mock.timers.tick(1000);
+  made[0].stop();
+  await settle();
+  t.mock.timers.tick(EMPTY_RECORDING_MS);
+  assert.equal(made.length, 1);
+  assert.deepEqual(log, ['started video/mp4', 'stopped video/mp4']);
+});
+
+test('the happy path: room, a slot then a write to storage for each part and the poster, then the sealed entry', async () => {
   const take = takeOf(P + 500);
   const srv = server();
   const { result, progress } = await save(take, srv);
   assert.deepEqual(result, { ok: true });
 
+  assert.deepEqual(srv.seen.map(line), [
+    'GET /api/diary/room?',
+    'POST /api/diary/files/<id>?',
+    'PUT <bucket>/diary-bucket/diary/photos/<id>?X-Amz-Signature=sig',
+    'POST /api/diary/files/<id>?',
+    'PUT <bucket>/diary-bucket/diary/photos/<id>?X-Amz-Signature=sig',
+    'POST /api/diary/files/<id>?',
+    'PUT <bucket>/diary-bucket/diary/photos/<id>?X-Amz-Signature=sig',
+    'POST /api/diary/entries?',
+  ]);
+  const slots = srv.slots();
+  const stores = srv.stores();
+  assert.deepEqual(slots.map(idOf), stores.map(idOf));
   assert.deepEqual(
-    srv.seen.map((r) => `${r.method} ${r.path.replace(/[^/]{16}$/, '<id>')}?${r.query}`),
-    [
-      'GET /api/diary/room?',
-      'PUT /api/diary/files/<id>?t=video%2Fmp4',
-      'PUT /api/diary/files/<id>?t=video%2Fmp4',
-      'PUT /api/diary/files/<id>?t=image%2Fjpeg&w=640&h=360',
-      'POST /api/diary/entries?',
-    ]
+    slots.map(slotBody),
+    stores.map((req, i) => ({
+      ...(i < 2 ? { t: 'video/mp4' } : { t: 'image/jpeg', w: 640, h: 360 }),
+      b: (req.body as Uint8Array).byteLength,
+    }))
   );
-  for (const req of [...srv.puts(), ...srv.posts()])
+  // The server's routes get JSON only; the proof never leaves for storage.
+  for (const req of srv.seen.filter((r) => r.origin !== BUCKET))
+    assert.ok(req.body === null || typeof req.body === 'string', line(req));
+  for (const req of [...slots, ...srv.posts()]) {
     assert.equal(req.headers.get(DIARY_PROOF_HEADER), PROOF);
-  for (const req of srv.puts()) {
-    assert.equal(req.headers.get('content-type'), 'application/octet-stream');
+    assert.equal(req.headers.get('content-type'), 'application/json');
+  }
+  for (const req of stores) {
+    assert.equal(req.headers.get(DIARY_PROOF_HEADER), null);
     assert.ok((req.body as Uint8Array).byteLength <= SEALED_MAX);
   }
-  assert.equal(srv.posts()[0].headers.get('content-type'), 'application/json');
 
-  const [p1, p2, poster] = srv.puts();
+  const [p1, p2, poster] = stores;
   const posterPlain = await openBytes(
     key,
     poster.body as Uint8Array<ArrayBuffer>,
@@ -281,35 +614,44 @@ test('the happy path: room, each part, the poster, then the sealed entry, all wi
   ]);
 });
 
-test('a part refused with a 503, or lost to the network, is sent again under a new id', async () => {
-  const take = takeOf(2 * P, false);
-  // Requests: 1 room, 2 part 1, 3 part 2 (503), 4 part 2 again (network), 5 part 2 a third time.
-  const srv = server((_, n) =>
-    n === 3 ? json({ error: 'x' }, 503) : n === 4 ? 'network' : undefined
-  );
-  const waits = pauses();
-  const { result } = await save(take, srv, waits);
-  assert.deepEqual(result, { ok: true });
-  assert.deepEqual(waits.asked, [1000, 3000]);
-  const ids = srv.puts().map(idOf);
-  assert.equal(new Set(ids).size, 4);
-  const { plain } = await openEntry(srv);
-  assert.deepEqual(plain.video![0].parts, [ids[0], ids[3]]);
-  const last = srv.puts()[3];
-  assert.deepEqual(
-    await openBytes(key, last.body as Uint8Array<ArrayBuffer>, videoAad(ids[3])),
-    take.bytes.subarray(P)
-  );
-});
+for (const slots of [true, false]) {
+  test(`a part refused with a 503, or lost to the network, is sent again under a new id (${slots ? 'slots' : 'old route'})`, async () => {
+    const take = takeOf(2 * P, false);
+    // Slots: 1 room, 2 slot 1, 3 write 1, 4 slot 2 (503), 5 slot 2 again (network), 6 slot 2 a third time.
+    // Old route: 1 room, 2 slot (404), 3 part 1, 4 part 2 (503), 5 part 2 again (network), 6 part 2 a third time.
+    const srv = server(
+      (_, n) => (n === 4 ? json({ error: 'x' }, 503) : n === 5 ? 'network' : undefined),
+      undefined,
+      { slots }
+    );
+    const waits = pauses();
+    const { result } = await save(take, srv, waits);
+    assert.deepEqual(result, { ok: true });
+    assert.deepEqual(waits.asked, [1000, 3000]);
+    const tried = slots ? srv.slots() : srv.legacy();
+    const ids = tried.map(idOf);
+    assert.equal(new Set(ids).size, 4);
+    const { plain } = await openEntry(srv);
+    assert.deepEqual(plain.video![0].parts, [ids[0], ids[3]]);
+    const last = srv.puts().at(-1)!;
+    assert.equal(idOf(last), ids[3]);
+    assert.deepEqual(
+      await openBytes(key, last.body as Uint8Array<ArrayBuffer>, videoAad(ids[3])),
+      take.bytes.subarray(P)
+    );
+  });
+}
 
 test('after three failures it gives up, and the next try resumes at the part that failed', async () => {
   const take = takeOf(2 * P, false);
+  // 1 room, 2 slot 1, 3 write 1, then every slot refused.
   const down = server((req, n) =>
-    req.method === 'PUT' && n > 2 ? json({ error: 'x' }, 503) : undefined
+    isSlot(req) && n > 3 ? json({ error: 'x' }, 503) : undefined
   );
   const { result } = await save(take, down);
   assert.deepEqual(result, { ok: false, why: 'failed' });
-  assert.equal(down.puts().length, 4);
+  assert.equal(down.slots().length, 4);
+  assert.equal(down.puts().length, 1);
   assert.deepEqual(take.sent.parts, [idOf(down.puts()[0])]);
   assert.equal(down.entries.size, 0);
 
@@ -350,18 +692,123 @@ for (const [name, response, why] of [
     () => json({ error: 'daily storage budget used up' }, 429),
     'budget',
   ],
+  ['a taken id (409 exists)', () => json({ error: 'exists' }, 409), 'failed'],
 ] as const) {
-  test(`a part refused for ${name} stops the save as ${why}, without retrying`, async () => {
-    const take = takeOf(10, false);
-    const srv = server((req) => (req.method === 'PUT' ? response() : undefined));
+  for (const slots of [true, false]) {
+    test(`a part refused for ${name} stops the save as ${why}, without retrying (${slots ? 'slots' : 'old route'})`, async () => {
+      const take = takeOf(10, false);
+      const srv = server(
+        (req) => ((slots ? isSlot(req) : req.method === 'PUT') ? response() : undefined),
+        undefined,
+        { slots }
+      );
+      const waits = pauses();
+      const { result } = await save(take, srv, waits);
+      assert.deepEqual(result, { ok: false, why });
+      assert.equal(srv.slots().length, 1);
+      assert.equal(srv.puts().length, slots ? 0 : 1);
+      assert.deepEqual(srv.deletes(), []);
+      assert.deepEqual(waits.asked, []);
+      assert.equal(srv.posts().length, 0);
+    });
+  }
+}
+
+for (const [name, fail] of [
+  ['refuses', () => new Response('SignatureDoesNotMatch', { status: 403 })],
+  ['cannot be reached', () => 'network' as const],
+] as const) {
+  test(`storage that ${name} on the first write drops that slot, and the part and the rest go up through the old route at once`, async () => {
+    const take = takeOf(P + 500);
+    let failed = false;
+    const srv = server((req) => {
+      if (req.origin !== BUCKET || failed) return undefined;
+      failed = true;
+      return fail();
+    });
     const waits = pauses();
-    const { result } = await save(take, srv, waits);
-    assert.deepEqual(result, { ok: false, why });
-    assert.equal(srv.puts().length, 1);
+    const { result, progress } = await save(take, srv, waits);
+    assert.deepEqual(result, { ok: true });
+    assert.deepEqual(srv.seen.map(line), [
+      'GET /api/diary/room?',
+      'POST /api/diary/files/<id>?',
+      'PUT <bucket>/diary-bucket/diary/photos/<id>?X-Amz-Signature=sig',
+      'DELETE /api/diary/files/<id>?',
+      'PUT /api/diary/files/<id>?t=video%2Fmp4',
+      'PUT /api/diary/files/<id>?t=video%2Fmp4',
+      'PUT /api/diary/files/<id>?t=image%2Fjpeg&w=640&h=360',
+      'POST /api/diary/entries?',
+    ]);
     assert.deepEqual(waits.asked, []);
-    assert.equal(srv.posts().length, 0);
+    const [slot] = srv.slots();
+    const [dropped] = srv.deletes();
+    assert.equal(idOf(dropped), idOf(slot));
+    assert.equal(dropped.headers.get(DIARY_PROOF_HEADER), PROOF);
+    assert.equal(srv.slotted.has(idOf(slot)), false);
+
+    const [p1, p2, poster] = srv.legacy();
+    assert.notEqual(idOf(p1), idOf(slot));
+    assert.deepEqual(
+      await openBytes(key, p1.body as Uint8Array<ArrayBuffer>, videoAad(idOf(p1))),
+      take.bytes.subarray(0, P)
+    );
+    const { sealed, plain } = await openEntry(srv);
+    assert.deepEqual(sealed.files, [idOf(p1), idOf(p2), idOf(poster)]);
+    assert.deepEqual(plain.video![0].parts, [idOf(p1), idOf(p2)]);
+    assert.deepEqual(progress, [
+      [1, 4],
+      [2, 4],
+      [3, 4],
+      [4, 4],
+    ]);
   });
 }
+
+for (const status of [404, 405]) {
+  test(`a server without slots (POST answers ${status}) takes the whole save through the old route`, async () => {
+    const take = takeOf(P + 500);
+    const srv = server((req) =>
+      isSlot(req) ? json({ error: 'not found' }, status) : undefined
+    );
+    const waits = pauses();
+    const { result } = await save(take, srv, waits);
+    assert.deepEqual(result, { ok: true });
+    assert.deepEqual(srv.seen.map(line), [
+      'GET /api/diary/room?',
+      'POST /api/diary/files/<id>?',
+      'PUT /api/diary/files/<id>?t=video%2Fmp4',
+      'PUT /api/diary/files/<id>?t=video%2Fmp4',
+      'PUT /api/diary/files/<id>?t=image%2Fjpeg&w=640&h=360',
+      'POST /api/diary/entries?',
+    ]);
+    assert.deepEqual(waits.asked, []);
+    const { sealed } = await openEntry(srv);
+    assert.deepEqual(sealed.files, srv.legacy().map(idOf));
+  });
+}
+
+test('the old route, once taken, stays for the rest of the save: files expired sends everything again through it', async () => {
+  const take = takeOf(10, false);
+  let failed = false;
+  let expired = false;
+  const srv = server((req) => {
+    if (req.origin === BUCKET && !failed) {
+      failed = true;
+      return new Response(null, { status: 403 });
+    }
+    if (req.path === '/api/diary/entries' && !expired) {
+      expired = true;
+      return json({ error: 'files expired' }, 409);
+    }
+  });
+  const { result } = await save(take, srv);
+  assert.deepEqual(result, { ok: true });
+  assert.equal(srv.slots().length, 1);
+  assert.equal(srv.stores().length, 1);
+  assert.equal(srv.legacy().length, 2);
+  const { sealed } = await openEntry(srv);
+  assert.deepEqual(sealed.files, [idOf(srv.legacy()[1])]);
+});
 
 test('a recording larger than the room left is full before anything is sent', async () => {
   const take = takeOf(1000, false);
@@ -384,7 +831,9 @@ test('a resumed save counts only the parts still to send against the room left',
 test('a poster that keeps failing is left out; the video still saves', async () => {
   const take = takeOf(10);
   const srv = server((req) =>
-    req.query.get('t') === 'image/jpeg' ? json({ error: 'x' }, 503) : undefined
+    isSlot(req) && slotBody(req).t === 'image/jpeg'
+      ? json({ error: 'x' }, 503)
+      : undefined
   );
   const { result } = await save(take, srv);
   assert.deepEqual(result, { ok: true });
@@ -397,7 +846,7 @@ test('files expired: every part goes up again once, under new ids', async () => 
   const take = takeOf(P + 10);
   let expired = false;
   const srv = server((req) => {
-    if (req.method === 'POST' && !expired) {
+    if (req.path === '/api/diary/entries' && !expired) {
       expired = true;
       return json({ error: 'files expired' }, 409);
     }
@@ -413,7 +862,7 @@ test('files expired: every part goes up again once, under new ids', async () => 
 test('files expired twice is a failure', async () => {
   const take = takeOf(10, false);
   const srv = server((req) =>
-    req.method === 'POST' ? json({ error: 'files expired' }, 409) : undefined
+    req.path === '/api/diary/entries' ? json({ error: 'files expired' }, 409) : undefined
   );
   const { result } = await save(take, srv);
   assert.deepEqual(result, { ok: false, why: 'failed' });
@@ -427,7 +876,7 @@ test('an entry post whose answer was lost, then "exists" on the retry, is saved'
   let lost = false;
   srv.send = (async (input: string | URL | Request, init?: RequestInit) => {
     const res = await inner(input, init);
-    if (init?.method === 'POST' && !lost) {
+    if (String(input) === '/api/diary/entries' && !lost) {
       lost = true;
       return json({ error: 'gateway' }, 504);
     }
@@ -445,7 +894,7 @@ test('a full diary or an ended session at the entry stops the save', async () =>
     [() => json({ error: 'locked' }, 401), 'ended'],
   ] as const) {
     const take = takeOf(10, false);
-    const srv = server((req) => (req.method === 'POST' ? res() : undefined));
+    const srv = server((req) => (req.path === '/api/diary/entries' ? res() : undefined));
     const { result } = await save(take, srv);
     assert.deepEqual(result, { ok: false, why });
   }
@@ -475,14 +924,14 @@ test('two overlapping saves of one take send each part once and post one entry, 
 test('an abort stops after the request in flight; a later save resumes without re-sending stored parts', async () => {
   const take = takeOf(3 * P, false);
   const stop = new AbortController();
-  // Requests: 1 room, 2 part 1, 3 part 2 (the save is aborted while it is in flight).
+  // Requests: 1 room, 2 slot 1, 3 write 1, 4 slot 2, 5 write 2 (the save is aborted while it is in flight).
   const down = server((_, n) => {
-    if (n === 3) stop.abort();
+    if (n === 5) stop.abort();
     return undefined;
   });
   const { result } = await save(take, down, pauses(), stop.signal);
   assert.equal(result.ok, false);
-  assert.equal(down.seen.length, 3, 'nothing is sent after the request in flight');
+  assert.equal(down.seen.length, 5, 'nothing is sent after the request in flight');
   for (const req of down.seen) assert.equal(req.signal, stop.signal);
   assert.equal(down.posts().length, 0);
   assert.deepEqual(take.sent.parts, down.puts().map(idOf));
@@ -499,9 +948,7 @@ test('an abort stops after the request in flight; a later save resumes without r
 test('an abort during a retry wait stops the save before the next attempt', async () => {
   const take = takeOf(10, false);
   const stop = new AbortController();
-  const srv = server((req) =>
-    req.method === 'PUT' ? json({ error: 'x' }, 503) : undefined
-  );
+  const srv = server((req) => (isSlot(req) ? json({ error: 'x' }, 503) : undefined));
   const { result } = await save(
     take,
     srv,
@@ -512,7 +959,48 @@ test('an abort during a retry wait stops the save before the next attempt', asyn
     stop.signal
   );
   assert.equal(result.ok, false);
-  assert.equal(srv.puts().length, 1);
+  assert.equal(srv.slots().length, 1);
+  assert.equal(srv.puts().length, 0);
+});
+
+test('a slot answered after an abort is not written to', async () => {
+  const take = takeOf(10, false);
+  const stop = new AbortController();
+  const srv = server((req) => {
+    if (isSlot(req)) stop.abort();
+    return undefined;
+  });
+  const { result } = await save(take, srv, pauses(), stop.signal);
+  assert.equal(result.ok, false);
+  assert.deepEqual(srv.seen.map(line), [
+    'GET /api/diary/room?',
+    'POST /api/diary/files/<id>?',
+  ]);
+  assert.deepEqual(take.sent.parts, []);
+});
+
+test('a write to storage aborted in flight drops no slot and takes no other route; the next save sends the part', async () => {
+  const take = takeOf(10, false);
+  const stop = new AbortController();
+  const down = server((req) => {
+    if (req.origin !== BUCKET) return undefined;
+    stop.abort();
+    throw new DOMException('This operation was aborted', 'AbortError');
+  });
+  const { result } = await save(take, down, pauses(), stop.signal);
+  assert.equal(result.ok, false);
+  assert.deepEqual(down.seen.map(line), [
+    'GET /api/diary/room?',
+    'POST /api/diary/files/<id>?',
+    'PUT <bucket>/diary-bucket/diary/photos/<id>?X-Amz-Signature=sig',
+  ]);
+  assert.deepEqual(take.sent.parts, []);
+
+  const up = server();
+  const { result: again } = await save(take, up);
+  assert.deepEqual(again, { ok: true });
+  assert.equal(up.stores().length, 1);
+  assert.deepEqual(take.sent.parts, [idOf(up.stores()[0])]);
 });
 
 /** Six video parts of 100 random bytes, sealed as the page stores them; their ids and plain bytes. */

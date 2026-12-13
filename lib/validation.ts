@@ -375,6 +375,19 @@ export const diaryOwnerFileQuerySchema = z.object({
 });
 
 /**
+ * `POST /api/diary/files/<id>`: a slot for one sealed file the page writes
+ * straight to storage: its kind as on the upload's query, and `b`, its exact
+ * sealed length, from the smallest sealed file (a 12-byte iv and a 16-byte
+ * tag around one byte) to the upload cap.
+ */
+export const diaryOwnerFileSlotBodySchema = z.strictObject({
+  t: z.enum([...DIARY_VIDEO_TYPES, 'image/jpeg']),
+  w: z.number().int().min(0).max(100_000).default(0),
+  h: z.number().int().min(0).max(100_000).default(0),
+  b: z.number().int().min(29).max(DIARY_PHOTO_UPLOAD_MAX),
+});
+
+/**
  * `GET /api/diary/files?ids=<id>,<id>…`: the files the page wants read links
  * for, at most 100 a call (100 ids and their commas fit in 1 700 characters).
  */
