@@ -310,17 +310,20 @@ day's 1 GiB, refusing a taken id) and answers a 2-minute signed `PUT` link to th
 that signs its exact length, its type and `If-None-Match: *`. The page then sends the sealed
 bytes straight to R2. When storage refuses or cannot be reached, the page deletes that slot
 (`DELETE /api/diary/files/<id>`) and sends the rest through `PUT /api/diary/files/<id>`, the
-route every part used before; a server without slots gets the same. Each part is
-an ordinary file in the photo store: a record in `diary:photos` with `k: "v"`, an R2 object at
-`diary/photos/<id>`, pending until claimed. The first frame (a JPEG of at most 640 px, sealed as
-a photo) is uploaded the same way. Then `POST /api/diary/entries` checks that every file's
-object is in R2 at the recorded size (`files expired` otherwise) and stores the sealed entry,
-whose text lists `video: [{ t, parts, ms, w, h, poster }]`: the part ids in order, the duration
-in milliseconds, the picture size and the first frame. The same script that claims photos
-claims the parts, so delete, trash, purge, the size cap, the export and the backup treat a
-video as they treat any file. Parts are at most 80 and an entry has one video. An entry's
-place in the timeline is never later than the server's clock, so a device with a fast clock
-cannot pin an entry to the top.
+route every part used before, each under a new id; a server without slots gets the same. A
+slot deleted while its link could still write (within 3 minutes of being given: the 2 minutes
+plus one for clocks) stays pending and counted, and the purge of expired uploads deletes it
+with whatever a late write left; an older pending owner file is dropped and refunded at once.
+Each part is an ordinary file in the photo store: a record in `diary:photos` with `k: "v"`, an
+R2 object at `diary/photos/<id>`, pending until claimed. The first frame (a JPEG of at most
+640 px, sealed as a photo) is uploaded the same way. Then `POST /api/diary/entries` checks that
+every file's object is in R2 at the recorded size (`files expired` otherwise) and stores the
+sealed entry, whose text lists `video: [{ t, parts, ms, w, h, poster }]`: the part ids in
+order, the duration in milliseconds, the picture size and the first frame. The same script that
+claims photos claims the parts, so delete, trash, purge, the size cap, the export and the
+backup treat a video as they treat any file. Parts are at most 80 and an entry has one video.
+An entry's place in the timeline is never later than the server's clock, so a device with a
+fast clock cannot pin an entry to the top.
 
 How it plays: the timeline shows the first frame with a play button and the length. As the
 tile nears the screen the page asks `GET /api/diary/files?ids=…` (owner session only) for
@@ -495,6 +498,7 @@ test (unit, real-Redis integration, or browser e2e):
 | Filling storage through slots without sending bytes                                      | each slot is charged to the 100 GiB cap and the day's 1 GiB when it is given; unclaimed ones are purged after 65 minutes (`tests/diary-routes.test.ts`)                                                                                                                                                                                                                                                            |
 | Claiming a part that was never uploaded, or one of another size                          | 409 `files expired`: each object is checked in R2 before the claim (`tests/diary-routes.test.ts`)                                                                                                                                                                                                                                                                                                                  |
 | Deleting a stored video's part through the slot route                                    | only pending owner files are dropped; a claimed or agent file is left alone (`tests/diary-routes.test.ts`)                                                                                                                                                                                                                                                                                                         |
+| Deleting a slot, then writing through its link: bytes no cap or purge would see          | a slot is dropped only once its link is dead (3 minutes); before that it stays pending and counted, and the purge after 65 minutes deletes whatever was written (`tests/diary-routes.test.ts`)                                                                                                                                                                                                                     |
 | One link fills storage with video                                                        | 60 files an hour, 1 GiB a day, the 100 GiB cap (`tests/diary-mcp.test.ts`)                                                                                                                                                                                                                                                                                                                                         |
 | The public site gains camera access, or the diary gains analytics                        | `camera=(self), microphone=(self)` on the diary host only; the site's header is unchanged; CSP unchanged (`tests/security-headers.test.ts`, `tests/proxy.test.ts`)                                                                                                                                                                                                                                                 |
 | Camera or decrypted video outliving a lock                                               | tracks stopped and blob URLs revoked on lock (`tests/e2e/diary.test.ts`)                                                                                                                                                                                                                                                                                                                                           |

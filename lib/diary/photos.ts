@@ -443,6 +443,14 @@ export async function storeSealed(
 export const FILE_SLOT_SEC = 120;
 
 /**
+ * How long after its slot was given an owner's pending file outlives a
+ * DELETE: the slot's link, plus a minute for R2's clock to differ from ours.
+ * Dropped sooner, a write that lands late would leave an object that counts
+ * toward nothing and that no purge would ever find; kept, the purge deletes it.
+ */
+export const FILE_SLOT_KEEP_MS = (FILE_SLOT_SEC + 60) * 1000;
+
+/**
  * Reserves file `id` (`b` sealed bytes, already sealed in the owner's page)
  * as pending for uploader `agent`, and answers a link that writes its bytes
  * straight to R2 for FILE_SLOT_SEC, so they skip this function. The order of

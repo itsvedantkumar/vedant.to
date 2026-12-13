@@ -3591,18 +3591,74 @@ test('upload slots: a full diary, a spent daily budget or no R2 keys refuse a sl
   assert.deepEqual(photoState(), before);
 });
 
-test('upload slots: dropping a file undoes a pending upload and leaves a claimed or an agent’s one alone', async () => {
+/** Sets the clock Date sees to `ms`. */
+function clockAt(ms: number) {
+  mock.timers.reset();
+  mock.timers.enable({ apis: ['Date'], now: ms });
+}
+
+test('upload slots: a file dropped while its link still works stays counted, and the purge deletes a late write', async () => {
+  const device = dev.newAuthenticator(0);
+  const { session, key } = await setUp(device);
+  process.env.R2_BACKUP_BUCKET_NAME = PHOTO_BUCKET;
+  await withR2Keys(async () => {
+    const before = photoState();
+    const start = Date.now();
+    clockAt(start);
+    const written = await slotPart(session, key);
+    const reserved = await sealedPart(key);
+    const slot = { t: 'video/mp4', b: reserved.body.length };
+    assert.equal((await postSlot(reserved.id, slot, session)).status, 201);
+    const kept = photoState();
+
+    // The page drops a slot whose write failed, but its link still works:
+    // the answer is the same, yet the record stays pending and counted.
+    for (const at of [start, start + diaryPhotos.FILE_SLOT_KEEP_MS - 1_000]) {
+      clockAt(at);
+      for (const id of [written.id, reserved.id]) {
+        const res = await dropFile(id, session);
+        assert.equal(res.status, 204, id);
+        assert.equal(await res.text(), '');
+        assert.equal(res.headers.get('cache-control'), 'no-store');
+        assert.ok(await diaryStore.pendingPhoto(id), id);
+      }
+      assert.deepEqual(photoState(), kept);
+    }
+
+    // A write that lands late is still the purge's to delete, record and bytes.
+    const late = `${PHOTO_BUCKET}/diary/photos/${reserved.id}`;
+    r2.objects.set(late, reserved.body);
+    const storage = diaryPhotos.photoStorage();
+    assert.ok(storage);
+    const purgeAt = start + diaryStore.PHOTO_PENDING_MS + 6 * 60_000;
+    const purged = await diaryPhotos.purgeStalePhotos(storage, purgeAt, 10, {
+      trash: false,
+    });
+    assert.deepEqual(purged, { purged: 2, failed: 0 });
+    const after = photoState();
+    assert.deepEqual(
+      [after.records, after.pending, after.bytes, after.objects],
+      [before.records, before.pending, before.bytes, before.objects]
+    );
+    assert.equal(r2.objects.has(late), false);
+  });
+});
+
+test('upload slots: dropping a file after its link died undoes a pending upload and leaves a claimed or an agent’s one alone', async () => {
   const device = dev.newAuthenticator(0);
   const { session, key } = await setUp(device);
   const { parts } = await recordVideo(session, key, 2);
   const agentPhoto = await storePhoto(key);
   await withR2Keys(async () => {
     const before = photoState();
+    const start = Date.now();
+    clockAt(start);
 
     const written = await slotPart(session, key);
     const reserved = await sealedPart(key);
     const slot = { t: 'video/mp4', b: 500 };
     assert.equal((await postSlot(reserved.id, slot, session)).status, 201);
+    clockAt(start + diaryPhotos.FILE_SLOT_KEEP_MS + 1_000);
     for (const id of [written.id, reserved.id]) {
       const res = await dropFile(id, session);
       assert.equal(res.status, 204, id);

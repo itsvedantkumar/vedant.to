@@ -4751,14 +4751,16 @@ for (const engine of ['chrome', 'webkit'] as const)
         );
         const dropped = refused.path.split('/').pop() ?? '';
         assert.equal(bucket.objects.has(`${BUCKET}/diary/photos/${dropped}`), false);
+        // Its link may still write, so the dropped slot stays pending and
+        // counted until the purge of expired uploads deletes it.
         assert.equal(
-          (await fileRecords())[dropped],
-          undefined,
-          'the refused slot is kept'
+          (await fileRecords())[dropped]?.e,
+          null,
+          'the refused slot was forgotten while its link still works'
         );
         assert.deepEqual(
           await local.raw.send(['ZRANGE', 'diary:photo-pending', '0', '-1']),
-          []
+          [dropped]
         );
         assert.ok(
           viaServer.bytes.equals(await recordedBytes(page)),

@@ -7,12 +7,13 @@ import {
 } from '@/lib/diary/guard';
 import {
   discardPending,
+  FILE_SLOT_KEEP_MS,
   photoStorage,
   readCapped,
   reserveSealed,
   storeSealed,
 } from '@/lib/diary/photos';
-import { OWNER_UPLOADER } from '@/lib/diary/store';
+import { OWNER_UPLOADER, pendingPhoto } from '@/lib/diary/store';
 import {
   DIARY_PHOTO_UPLOAD_MAX,
   diaryIdSchema,
@@ -136,8 +137,12 @@ export async function POST(req: NextRequest, { params }: Context): Promise<NextR
 /**
  * Drops the owner's pending upload `id`, as when its slot's write failed and
  * the page sends the file another way: its record, byte count and budget,
- * then its object (discardPending). A file an entry claimed, another
- * uploader's, or an unknown id is left alone; the answer is 204 either way.
+ * then its object (discardPending). One given less than FILE_SLOT_KEEP_MS
+ * ago is left pending and counted, as its link may still write: the purge of
+ * expired uploads deletes it, and whatever a late write put there, after the
+ * hour. A file an entry claimed, another uploader's, or an unknown id is left
+ * alone, and so is any file when Redis cannot be read (logged, as
+ * discardPending logs its failures); the answer is 204 either way.
  */
 export async function DELETE(
   req: NextRequest,
@@ -150,7 +155,13 @@ export async function DELETE(
   const storage = photoStorage();
   if (!storage) return diaryError(503, 'video unavailable');
 
-  await discardPending(storage, [id.data], OWNER_UPLOADER);
+  // A record's `at` is fixed when its slot is given, and a taken id gets no
+  // second slot, so the age read here is still its age when it is dropped.
+  const pending = await pendingPhoto(id.data).catch(() => undefined);
+  if (pending === undefined) console.error('[diary] discarding files failed');
+  else if (!pending || Date.now() - pending.at >= FILE_SLOT_KEEP_MS) {
+    await discardPending(storage, [id.data], OWNER_UPLOADER);
+  }
   const res = new NextResponse(null, { status: 204 });
   res.headers.set('Cache-Control', 'no-store');
   if (auth.refresh) res.headers.append('Set-Cookie', auth.refresh);
