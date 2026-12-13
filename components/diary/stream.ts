@@ -22,6 +22,8 @@ const RETRY_MS = [1000, 3000];
 const JUMP_TRIES = 3;
 /** A seek still pending this long after its moment was appended is started again. */
 const KICK_MS = 250;
+/** How long the source may take to open once the first part is in, before the file plays whole instead. */
+const SOURCE_OPEN_MS = 3000;
 
 type Source = typeof MediaSource;
 /** WebKit's MediaSource that the browser may pause (`streaming` false) to save power. */
@@ -61,6 +63,66 @@ export function guessPart(t: number, seconds: number, parts: number): number {
   return seconds > 0 ? Math.min(parts - 1, Math.floor((t / seconds) * parts)) : 0;
 }
 
+/** What the loader learned of each part it read: where its first whole fragment starts (-1: none) and that fragment's time. */
+export type Learned = { off: number[]; start: number[] };
+
+/** The loader's next want: the first moment not buffered and where it stands. */
+export type Want = {
+  /** The playhead. */
+  now: number;
+  /** The first moment from the playhead that is not buffered. */
+  t: number;
+  seconds: number;
+  parts: number;
+  /** The part after the last one appended. */
+  cursor: number;
+  /** Time of the latest fragment start appended in the current run. */
+  runFrom: number;
+  /** Where the buffered range holding the current run ends; null when none holds it. */
+  edge: number | null;
+};
+
+/**
+ * The part to read first for `w`, the lowest part a step back may go to,
+ * and the time a part's first fragment must start by to fill `w.t`.
+ */
+export function pickPart(
+  w: Want,
+  learned: Learned
+): { k: number; floor: number; by: number } {
+  // Where a buffered range ends, a fragment that starts within JOIN after t
+  // fills it: buffered ends where the shorter track ends (audio stops up to
+  // a frame before the video's next fragment). The playhead itself must be
+  // covered exactly: a seek into a gap before a range never completes.
+  const by = w.t === w.now ? w.t : w.t + JOIN;
+  const g = guessPart(w.t, w.seconds, w.parts);
+  if (w.cursor < w.parts && by >= w.runFrom) {
+    // At the open run's edge the next part carries on from it, wherever a
+    // guess by length lands (a recording's bitrate is not even: a quiet
+    // first minute puts the guess parts ahead). Further on: jump ahead.
+    const atEdge = w.edge !== null && Math.abs(w.t - w.edge) < JOIN;
+    return { k: atEdge || g <= w.cursor + 1 ? w.cursor : g, floor: w.cursor, by };
+  }
+  // Before the open run, or the run already reached the end.
+  let floor = 0;
+  for (let i = 0; i < w.parts; i++)
+    if (learned.off[i] >= 0 && learned.start[i] <= by) floor = i;
+  return { k: Math.max(floor, g), floor, by };
+}
+
+/**
+ * After reading part `k`: `k` itself when its first fragment fills the
+ * moment (starts by `by`) or it is the floor; else the next part down to
+ * read, past the parts already read that cannot fill it.
+ */
+export function stepBack(k: number, floor: number, by: number, learned: Learned): number {
+  const misses = (i: number) => learned.off[i] === -1 || learned.start[i] > by;
+  if (k <= floor || !misses(k)) return k;
+  let next = k - 1;
+  while (next > floor && learned.off[next] !== undefined && misses(next)) next--;
+  return next;
+}
+
 function ranges(b: TimeRanges): [number, number][] {
   const out: [number, number][] = [];
   for (let i = 0; i < b.length; i++) out.push([b.start(i), b.end(i)]);
@@ -75,15 +137,20 @@ export type StreamOptions = {
   read(i: number, signal: AbortSignal): Promise<Uint8Array<ArrayBuffer> | 'ended'>;
   onFirstFrame(): void;
   onEnded(): void;
-  /** 'unsupported': this file cannot stream here (play it as a Blob); 'failed': a part could not be read. */
-  onFailed(why: 'unsupported' | 'failed'): void;
+  /**
+   * This file cannot stream here: play it whole. `opened` holds the parts
+   * already read and opened, by index, so they are not read again.
+   */
+  onUnsupported(opened: Map<number, Uint8Array<ArrayBuffer>>): void;
+  /** A part could not be read, or the element failed after its first frame. */
+  onFailed(): void;
 };
 
 /**
  * Plays a recording in `el` from its parts. Attaches the source synchronously
- * so the caller can call `el.play()` in the same tap. After onEnded or
- * onFailed the stream is already closed; close() stops it at any time
- * (idempotent): no part is read after it.
+ * so the caller can call `el.play()` in the same tap. After onEnded,
+ * onUnsupported or onFailed the stream is already closed; close() stops it
+ * at any time (idempotent): no part is read after it.
  */
 export function openStream(el: HTMLVideoElement, o: StreamOptions): { close(): void } {
   const Source = mediaSource()!;
@@ -132,10 +199,18 @@ export function openStream(el: HTMLVideoElement, o: StreamOptions): { close(): v
     reading.clear();
   }
 
-  function fail(why: 'unsupported' | 'failed') {
+  function fail() {
     if (closed) return;
     close();
-    o.onFailed(why);
+    o.onFailed();
+  }
+
+  /** Media Source refused the file before a frame showed: it plays whole instead. */
+  function unsupported() {
+    if (closed) return;
+    const opened = new Map(kept);
+    close();
+    o.onUnsupported(opened);
   }
 
   function ended() {
@@ -147,7 +222,7 @@ export function openStream(el: HTMLVideoElement, o: StreamOptions): { close(): v
   /** A part could not be read: fail now unless frames are still playing, then at the next stall. */
   function partFailed() {
     if (closed) return;
-    if (!shown || el.readyState < el.HAVE_FUTURE_DATA) fail('failed');
+    if (!shown || el.readyState < el.HAVE_FUTURE_DATA) fail();
     else broken = true;
   }
 
@@ -283,37 +358,38 @@ export function openStream(el: HTMLVideoElement, o: StreamOptions): { close(): v
 
   /** One step of the loader: reads and appends the part for the first moment not buffered. True when it appended. */
   async function turn(buffer: SourceBuffer): Promise<boolean> {
-    if (broken || ms.streaming === false) return false;
     const now = el.currentTime;
-    const to = fileEnd === null ? now + AHEAD : Math.min(now + AHEAD, fileEnd);
-    const t = uncovered(ranges(buffer.buffered), now, to);
-    if (t === null) return false;
-    const g = guessPart(t, o.seconds, o.parts);
-    // Where a buffered range ends, a fragment that starts within JOIN after t
-    // fills it: buffered ends where the shorter track ends (audio stops up to
-    // a frame before the video's next fragment). The playhead itself must be
-    // covered exactly: a seek into a gap before a range never completes.
-    const fills = t === now ? t : t + JOIN;
-    let k: number;
-    let floor: number;
-    if (cursor < o.parts && fills >= runFrom) {
-      // At or after the open run: keep going, or jump ahead when the moment is further.
-      k = g <= cursor + 1 ? cursor : g;
-      floor = cursor;
-    } else {
-      // Before the open run, or the run already reached the end.
-      floor = 0;
-      for (let i = 0; i < o.parts; i++) if (off[i] >= 0 && start[i] <= fills) floor = i;
-      k = Math.max(floor, g);
+    const r = ranges(buffer.buffered);
+    // An append after the end of stream opens the source again (a seek back
+    // into a stretch a jump skipped), and the element then waits at the end
+    // for more instead of ending: end it again once all from the playhead to
+    // the file's end is in, whichever part came last.
+    if (
+      fileEnd !== null &&
+      ms.readyState === 'open' &&
+      uncovered(r, now, fileEnd - JOIN) === null &&
+      (r.at(-1)?.[1] ?? 0) >= fileEnd - JOIN
+    ) {
+      buffer.abort();
+      cursor = o.parts;
+      ms.endOfStream();
+      return false;
     }
+    if (broken || ms.streaming === false) return false;
+    const to = fileEnd === null ? now + AHEAD : Math.min(now + AHEAD, fileEnd);
+    const t = uncovered(r, now, to);
+    if (t === null) return false;
+    const learned = { off, start };
+    const edge = r.find(([s, e]) => s - JOIN <= runFrom && runFrom < e)?.[1] ?? null;
+    const want = { now, t, seconds: o.seconds, parts: o.parts, cursor, runFrom, edge };
+    const pick = pickPart(want, learned);
+    let k = pick.k;
     let bytes = await get(k);
-    while (
-      bytes !== 'ended' &&
-      !closed &&
-      (off[k] === -1 || start[k] > fills) &&
-      k > floor
-    )
-      bytes = await get(--k);
+    while (bytes !== 'ended' && !closed) {
+      const next = stepBack(k, pick.floor, pick.by, learned);
+      if (next === k) break;
+      bytes = await get((k = next));
+    }
     if (bytes === 'ended' || closed) return false;
     const fresh = k !== cursor;
     if (fresh) {
@@ -365,23 +441,38 @@ export function openStream(el: HTMLVideoElement, o: StreamOptions): { close(): v
   }
 
   on(el, 'waiting', () => {
-    if (broken) return fail('failed');
+    if (broken) return fail();
     if (sb) stepOver(ranges(sb.buffered));
     wake();
   });
-  on(el, 'error', () => fail('failed'));
+  // Before the first frame an error is the file this engine cannot decode
+  // after all (it said it could): play it whole. After it, a broken stream.
+  on(el, 'error', () => (shown ? fail() : unsupported()));
   on(ms, 'startstreaming', wake);
 
-  const opened = Promise.withResolvers<void>();
-  ms.addEventListener('sourceopen', () => opened.resolve(), { once: true });
+  /** true once the source opens; false when it has not SOURCE_OPEN_MS after the wait began. */
+  const opened = Promise.withResolvers<boolean>();
+  ms.addEventListener('sourceopen', () => opened.resolve(true), { once: true });
   void (async () => {
+    let part0: Uint8Array<ArrayBuffer> | 'ended';
     try {
-      const part0 = await get(0);
-      if (part0 === 'ended' || closed) return;
+      part0 = await get(0);
+    } catch {
+      return fail();
+    }
+    if (part0 === 'ended' || closed) return;
+    // From here to the first append, any refusal is Media Source's, not the
+    // part's: the file may still play whole.
+    try {
       const init = readInit(part0);
-      if (!init || !Source.isTypeSupported(init.mime)) return fail('unsupported');
+      if (!init || !Source.isTypeSupported(init.mime)) return unsupported();
       ({ video, timescale } = init);
-      if (ms.readyState !== 'open') await opened.promise;
+      if (ms.readyState !== 'open') {
+        const timer = setTimeout(() => opened.resolve(false), SOURCE_OPEN_MS);
+        const open = await opened.promise;
+        clearTimeout(timer);
+        if (!open) return unsupported();
+      }
       if (closed) return;
       const buffer = ms.addSourceBuffer(init.mime);
       buffer.mode = 'segments';
@@ -389,7 +480,8 @@ export function openStream(el: HTMLVideoElement, o: StreamOptions): { close(): v
       base = (first < 0 ? null : fragmentTime(part0, first, video, timescale)) ?? 0;
       buffer.timestampOffset = -base;
       if (o.seconds > 0) ms.duration = o.seconds;
-      if (!(await append(buffer, part0, false)) || closed) return;
+      if (!(await append(buffer, part0, false))) return unsupported();
+      if (closed) return;
       appended(buffer, 0);
       // The first range may start a little after 0 (in WebKit's takes about
       // 20 ms in, at the first whole sound frame); both engines play across
@@ -399,7 +491,7 @@ export function openStream(el: HTMLVideoElement, o: StreamOptions): { close(): v
       sb = buffer;
       wake();
     } catch {
-      fail('failed');
+      unsupported();
     }
   })();
 

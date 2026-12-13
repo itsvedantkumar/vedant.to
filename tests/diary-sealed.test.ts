@@ -12,11 +12,13 @@ import {
   newDataKeyBytes,
   photoAad,
   sealBytes,
+  videoAad,
 } from '@/lib/diary/crypto.mjs';
 import {
   fileLink,
   forgetLinks,
   readSealedBytes,
+  readVideoPart,
   warmLinks,
 } from '@/components/diary/sealed';
 
@@ -238,4 +240,29 @@ test('a links answer that arrives after forgetLinks is not cached', async (t) =>
   assert.equal(await fileLink(a), linkOf(a));
   assert.equal(await fileLink(a), linkOf(a));
   assert.equal(net.linkAsks().length, 2);
+});
+
+test('a video part read without a live link asks for every part’s link in one request', async (t) => {
+  const parts = ids(6);
+  const plain = new Uint8Array(randomBytes(64));
+  let now = 1_000_000;
+  t.mock.method(Date, 'now', () => now);
+  const net = network(t, {
+    storage: (url) => {
+      const id = parts.find((p) => url.includes(`/${p}?`))!;
+      return new Response(sealedFor.get(id));
+    },
+  });
+  const sealedFor = new Map<string, Uint8Array<ArrayBuffer>>();
+  for (const id of parts) sealedFor.set(id, await sealBytes(key, plain, videoAad(id)));
+  // The tile came near: its links were asked for, and they ran out before the tap.
+  warmLinks(parts);
+  assert.equal(await fileLink(parts[0]), linkOf(parts[0]));
+  now += (TTL - 30) * 1000;
+  for (const i of [0, 1, 2, 5])
+    assert.deepEqual(await readVideoPart(key, parts, i), plain);
+  assert.deepEqual(net.linkAsks(), [
+    `/api/diary/files?ids=${parts.join(',')}`,
+    `/api/diary/files?ids=${parts.join(',')}`,
+  ]);
 });

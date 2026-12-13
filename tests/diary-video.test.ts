@@ -639,6 +639,65 @@ test('opening a video fails when a part fails, and stops the others', async (t) 
   assert.ok(route.asked.every((a) => a.signal?.aborted));
 });
 
+test('opening a video reads only the parts it was not handed already opened', async (t) => {
+  const { ids, plain, sealed } = await sealedParts();
+  const route = heldRoute(t);
+  const progress: number[] = [];
+  const opened = readSealedParts(
+    key,
+    ids,
+    'video/mp4',
+    (done) => progress.push(done),
+    undefined,
+    new Map([[0, new Blob([plain[0]])]])
+  );
+  for (const id of ids.slice(1)) await route.answer(id, new Response(sealed.get(id)));
+  assert.deepEqual(
+    route.asked.map((a) => a.path),
+    ids.slice(1).map((id) => `/api/diary/video/${id}`)
+  );
+  const blob = await opened;
+  assert.ok(blob instanceof Blob);
+  assert.deepEqual(
+    new Uint8Array(await blob.arrayBuffer()),
+    new Uint8Array(Buffer.concat(plain))
+  );
+  assert.deepEqual(progress, [2, 3, 4, 5, 6]);
+});
+
+test('opening a video keeps each part as a Blob as it opens, not as its bytes', async (t) => {
+  const { ids, plain, sealed } = await sealedParts();
+  const route = heldRoute(t);
+  const RealBlob = globalThis.Blob;
+  /** What every Blob made while the video opens was made from. */
+  const madeFrom: BlobPart[][] = [];
+  class SeenBlob extends RealBlob {
+    constructor(parts: BlobPart[] = [], options?: BlobPropertyBag) {
+      super(parts, options);
+      madeFrom.push(parts);
+    }
+  }
+  globalThis.Blob = SeenBlob;
+  t.after(() => (globalThis.Blob = RealBlob));
+  const opened = readSealedParts(key, ids, 'video/mp4', () => {});
+  for (const id of ids) await route.answer(id, new Response(sealed.get(id)));
+  const blob = await opened;
+  globalThis.Blob = RealBlob;
+  assert.ok(blob instanceof RealBlob);
+  assert.deepEqual(
+    new Uint8Array(await blob.arrayBuffer()),
+    new Uint8Array(Buffer.concat(plain))
+  );
+  // The file is joined from one Blob per part: no part's opened bytes are
+  // held until the last part opens, so the file is not in memory twice.
+  const joined = madeFrom.at(-1)!;
+  assert.equal(joined.length, ids.length);
+  assert.ok(
+    joined.every((part) => part instanceof RealBlob),
+    `the file was joined from ${joined.map((p) => p.constructor.name).join(', ')}`
+  );
+});
+
 test('a sealed file is read from its kind’s route and opened under its own label', async (t) => {
   const id = 'PPPPPPPPPPPPPPPP';
   const plain = new Uint8Array(randomBytes(50));

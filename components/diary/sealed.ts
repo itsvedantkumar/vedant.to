@@ -144,6 +144,22 @@ export async function readSealedBytes(
   return openBytes(key, new Uint8Array(await res.arrayBuffer()), aad);
 }
 
+/**
+ * Part `i` of the video whose parts are `ids`, as readSealedBytes reads it.
+ * Without a live link for it (never asked for, or run out while the video
+ * waited or played), the links of every part are asked for with it in one
+ * request, not one request per part as each is read.
+ */
+export function readVideoPart(
+  key: CryptoKey,
+  ids: string[],
+  i: number,
+  signal?: AbortSignal
+): Promise<Uint8Array<ArrayBuffer> | 'ended'> {
+  if (!((links.get(ids[i])?.until ?? 0) > Date.now())) warmLinks(ids);
+  return readSealedBytes(key, 'video', ids[i], videoAad(ids[i]), signal);
+}
+
 /** readSealedBytes as a Blob of `type`. */
 export async function readSealed(
   key: CryptoKey,
@@ -160,6 +176,7 @@ export async function readSealed(
 /**
  * A video's sealed parts (ids in order), read at most 4 at once and joined in
  * order into one Blob of `type`, or 'ended' when the session is gone.
+ * Parts in `opened` (by index) were read already and are not read again.
  * `onProgress` hears each part as it opens. Throws on any other failure, as
  * readSealedBytes does, and with an AbortError once `signal` aborts. Once one
  * part ends or fails the others are stopped, and it settles only after every
@@ -170,40 +187,39 @@ export async function readSealedParts(
   ids: string[],
   type: string,
   onProgress: (done: number, total: number) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  opened?: ReadonlyMap<number, Blob>
 ): Promise<Blob | 'ended'> {
   signal?.throwIfAborted();
   const stop = new AbortController();
   const abort = () => stop.abort(signal?.reason);
   signal?.addEventListener('abort', abort, { once: true });
-  const parts: Uint8Array<ArrayBuffer>[] = [];
+  // One Blob per part as it opens, so its bytes can go: the file is never
+  // held twice, as bytes and as the joined Blob.
+  const parts: Blob[] = [];
+  for (const [i, blob] of opened ?? []) parts[i] = blob;
+  const todo = ids.flatMap((_, i) => (parts[i] ? [] : [i]));
   let next = 0;
-  let done = 0;
+  let done = ids.length - todo.length;
   let ended = false;
   /** The first part's failure: the others then fail with the abort it caused. */
   let failure = null as { err: unknown } | null;
   const reader = async () => {
-    while (next < ids.length) {
+    while (next < todo.length) {
       stop.signal.throwIfAborted();
-      const i = next++;
-      const bytes = await readSealedBytes(
-        key,
-        'video',
-        ids[i],
-        videoAad(ids[i]),
-        stop.signal
-      );
+      const i = todo[next++];
+      const bytes = await readVideoPart(key, ids, i, stop.signal);
       if (bytes === 'ended') {
         ended = true;
         stop.abort();
         return;
       }
-      parts[i] = bytes;
+      parts[i] = new Blob([bytes]);
       onProgress(++done, ids.length);
     }
   };
   try {
-    const readers = Array.from({ length: Math.min(PARTS_IN_FLIGHT, ids.length) }, () =>
+    const readers = Array.from({ length: Math.min(PARTS_IN_FLIGHT, todo.length) }, () =>
       reader().catch((err: unknown) => {
         failure ??= { err };
         stop.abort();

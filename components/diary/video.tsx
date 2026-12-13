@@ -9,23 +9,26 @@
 // plain MP4, a browser without Media Source Extensions) is joined whole and
 // played from a blob: URL. One video is open at a time; opening another or
 // leaving the page (lock, idle lock, delete, another view) stops it, stops
-// fetching its parts, takes its source away and revokes every blob: URL.
+// fetching its parts, takes its source away and revokes every blob: URL. A
+// session ended elsewhere stops it too: the server is asked on the tap and
+// every 30 s while it plays, since its read links outlive the session.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { clock } from '@/components/diary/clock';
 import {
   claimPlayback,
   readSealed,
-  readSealedBytes,
   readSealedParts,
+  readVideoPart,
   releasePlayback,
   useNear,
   warmLinks,
 } from '@/components/diary/sealed';
 import { canStream, openStream } from '@/components/diary/stream';
 import { INLINE_ACTION } from '@/components/diary/timeline';
-import { photoAad, videoAad } from '@/lib/diary/crypto.mjs';
+import { photoAad } from '@/lib/diary/crypto.mjs';
 import { DIARY_VIDEO_EXT, type DiaryVideoRef } from '@/lib/diary/schema';
+import { sessionEnded } from '@/lib/diary/unlock';
 import { FOCUS_RING } from '@/lib/styles';
 
 type Play =
@@ -52,6 +55,9 @@ function openOnly(close: () => void): void {
 
 const FILL = 'absolute inset-0 h-full w-full';
 
+/** How often a playing video asks whether the session still holds. */
+const SESSION_CHECK_MS = 30_000;
+
 export function EntryVideo({
   dataKey,
   video,
@@ -69,6 +75,8 @@ export function EntryVideo({
   const near = useNear(group);
   const [poster, setPoster] = useState<string | null>(null);
   const [play, setPlay] = useState<Play>({ kind: 'idle' });
+  /** The element is playing (between its play and pause events). */
+  const [moving, setMoving] = useState(false);
   /** Bumped when an opening is abandoned (closed, unmounted), so its result is dropped. */
   const runs = useRef(0);
   /** Stops the parts still to fetch of the whole-file opening in progress. */
@@ -109,6 +117,23 @@ export function EntryVideo({
   useEffect(() => {
     if (near) warmLinks(video.poster ? [...video.parts, video.poster.id] : video.parts);
   }, [near, video]);
+
+  // A session ended elsewhere (a passkey removed) stops a playing video
+  // within 30 s, not when its read links run out 5 minutes on.
+  const checking = moving && (play.kind === 'opening' || play.kind === 'ready');
+  useEffect(() => {
+    if (!checking) return;
+    let live = true;
+    const timer = window.setInterval(() => {
+      void sessionEnded().then((ended) => {
+        if (ended && live) onExpired();
+      });
+    }, SESSION_CHECK_MS);
+    return () => {
+      live = false;
+      window.clearInterval(timer);
+    };
+  }, [checking, onExpired]);
 
   const posterRef = video.poster;
   useEffect(() => {
@@ -173,24 +198,20 @@ export function EntryVideo({
     openOnly(close);
     stopAll();
     const run = runs.current;
+    const live = () => run === runs.current;
+    void sessionEnded().then((ended) => {
+      if (ended && live()) onExpired();
+    });
     const el = media.current;
     if (!el || !canStream(video.t)) return void openWhole(run);
     setPlay({ kind: 'opening', how: 'stream' });
-    const live = () => run === runs.current;
     const settled = () => {
       if (streaming.current?.el === el) streaming.current = null;
     };
     const stream = openStream(el, {
       parts: video.parts.length,
       seconds: video.ms / 1000,
-      read: (i, signal) =>
-        readSealedBytes(
-          dataKey,
-          'video',
-          video.parts[i],
-          videoAad(video.parts[i]),
-          signal
-        ),
+      read: (i, signal) => readVideoPart(dataKey, video.parts, i, signal),
       onFirstFrame: () => {
         if (live()) setPlay({ kind: 'ready', how: 'stream' });
       },
@@ -199,22 +220,29 @@ export function EntryVideo({
         settled();
         onExpired();
       },
-      onFailed: (why) => {
+      onUnsupported: (opened) => {
         if (!live()) return;
         settled();
-        if (why === 'unsupported') void openWhole(run);
-        else setPlay({ kind: 'failed' });
+        const blobs = new Map<number, Blob>();
+        for (const [i, bytes] of opened) blobs.set(i, new Blob([bytes]));
+        void openWhole(run, blobs);
+      },
+      onFailed: () => {
+        if (!live()) return;
+        settled();
+        setPlay({ kind: 'failed' });
       },
     });
     streaming.current = { el, close: stream.close };
     el.play().catch(() => {});
   }
 
-  /** Fetches every part, joins them and plays the whole file from a blob: URL. */
-  async function openWhole(run: number) {
+  /** Fetches every part not in `opened`, joins them and plays the whole file from a blob: URL. */
+  async function openWhole(run: number, opened?: ReadonlyMap<number, Blob>) {
     const stop = new AbortController();
     opening.current = stop;
-    setPlay({ kind: 'opening', how: 'blob', done: 0, total: video.parts.length });
+    const total = video.parts.length;
+    setPlay({ kind: 'opening', how: 'blob', done: opened?.size ?? 0, total });
     try {
       const blob = await readSealedParts(
         dataKey,
@@ -224,7 +252,8 @@ export function EntryVideo({
           if (run === runs.current)
             setPlay({ kind: 'opening', how: 'blob', done, total });
         },
-        stop.signal
+        stop.signal,
+        opened
       );
       if (run !== runs.current) return;
       if (blob === 'ended') return onExpired();
@@ -280,8 +309,14 @@ export function EntryVideo({
             measuring.current = false;
             el.currentTime = 0;
           }}
-          onPlay={(e) => claimPlayback(e.currentTarget)}
-          onPause={(e) => releasePlayback(e.currentTarget)}
+          onPlay={(e) => {
+            claimPlayback(e.currentTarget);
+            setMoving(true);
+          }}
+          onPause={(e) => {
+            releasePlayback(e.currentTarget);
+            setMoving(false);
+          }}
           // A stream hears its element's errors itself (stream.ts).
           onError={() =>
             setPlay((p) =>

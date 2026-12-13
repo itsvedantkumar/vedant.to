@@ -3810,6 +3810,66 @@ function near(seconds: number, expected: number, what: string, slack = 0.5): voi
   );
 }
 
+/** The sessionStorage key mediaSourceFaults reads: which fault to make, when set. */
+const MSE_FAULT_KEY = 'e2e-mse-fault';
+/** Ways Media Source may refuse a file a browser claimed it could play (an iPhone's, untested). */
+const MSE_FAULTS = [
+  'adding its source buffer throws',
+  'its first append is refused',
+  'the source never opens',
+  'the element errs before the first frame',
+] as const;
+
+/**
+ * An init script: makes Media Source fail as the sessionStorage key
+ * MSE_FAULT_KEY names (one of MSE_FAULTS), checked at each call, so a page
+ * without the key is untouched. The whole-file path does not use Media Source.
+ */
+function mediaSourceFaults(): void {
+  const fault = () => sessionStorage.getItem('e2e-mse-fault');
+  const add = MediaSource.prototype.addSourceBuffer;
+  MediaSource.prototype.addSourceBuffer = function (this: MediaSource, type: string) {
+    if (fault() === 'adding its source buffer throws')
+      throw new DOMException('e2e', 'NotSupportedError');
+    return add.call(this, type);
+  };
+  const append = SourceBuffer.prototype.appendBuffer;
+  let appends = 0;
+  SourceBuffer.prototype.appendBuffer = function (
+    this: SourceBuffer,
+    data: BufferSource
+  ) {
+    appends++;
+    if (fault() === 'its first append is refused' && appends === 1)
+      // A media segment before any init segment: the parser refuses it.
+      return append.call(this, new Uint8Array([0, 0, 0, 8, 0x6d, 0x6f, 0x6f, 0x66]));
+    append.call(this, data);
+    if (fault() === 'the element errs before the first frame' && appends === 1)
+      for (const v of document.querySelectorAll('video'))
+        if (v.src.startsWith('blob:')) v.dispatchEvent(new Event('error'));
+  };
+  const listen = EventTarget.prototype.addEventListener;
+  EventTarget.prototype.addEventListener = function (
+    this: EventTarget,
+    ...args: Parameters<EventTarget['addEventListener']>
+  ) {
+    if (
+      args[0] === 'sourceopen' &&
+      this instanceof MediaSource &&
+      fault() === 'the source never opens'
+    )
+      return;
+    listen.apply(this, args);
+  };
+  const state = Object.getOwnPropertyDescriptor(MediaSource.prototype, 'readyState')!;
+  Object.defineProperty(MediaSource.prototype, 'readyState', {
+    ...state,
+    get(this: MediaSource) {
+      return fault() === 'the source never opens' ? 'closed' : state.get!.call(this);
+    },
+  });
+}
+
 for (const engine of ['chrome', 'webkit'] as const) {
   const skip = engine === 'webkit' && WEBKIT_MISSING;
   const name = engineName(engine);
@@ -3977,12 +4037,12 @@ for (const engine of ['chrome', 'webkit'] as const) {
           await s.page.getByRole('button', { name: 'lock', exact: true }).click();
         // Ends every session (lib/webauthn/store.ts, revokeSessions). The
         // parts are read from the bucket through links that work for 5
-        // minutes (FILE_LINK_SEC), so the page hears of it on its next
-        // request to the server: the read links asked for again once those
-        // run out, moved forward here on the page's clock.
+        // minutes (FILE_LINK_SEC), so the playing tile asks the server
+        // whether the session still holds every 30 s, moved forward here on
+        // the page's clock.
         else {
           await local.raw.send(['INCR', 'ks:session:epoch']);
-          await s.page.clock.fastForward('05:00');
+          await s.page.clock.fastForward('00:30');
         }
         await unlockButton(s.page)
           .waitFor({ timeout: 30_000 })
@@ -4022,13 +4082,16 @@ for (const engine of ['chrome', 'webkit'] as const) {
         ['the WebM', Buffer.from(webm), 'video/webm', Date.now() - 60_000],
       ];
       if (plain) files.push(['the plain MP4', plain, 'video/mp4', Date.now() - 180_000]);
-      for (const [, bytes, type, at] of files)
-        await writeVideoEntry(
+      const asked = new Map<string, PartAsked[]>();
+      for (const [what, bytes, type, at] of files) {
+        const { parts } = await writeVideoEntry(
           context,
           owner,
           { at, bytes, poster: null, ref: { t: type, ms: 0, w: 0, h: 0 } },
           1
         );
+        asked.set(what, partsAsked(page, parts));
+      }
       await page.goto(`${origin}/`);
       await unlock(page, errors);
       await until(
@@ -4058,8 +4121,118 @@ for (const engine of ['chrome', 'webkit'] as const) {
           ),
           `${what} never learned its length`
         );
+        // A plain MP4 is tried as a stream first: the part read for that is
+        // the one played, not read a second time.
+        assert.equal(asked.get(what)?.length, 1, `${what} was read more than once`);
       }
       await streamDone({ context, errors } as Streamed);
+    }
+  );
+
+  for (const fault of MSE_FAULTS)
+    test(
+      `stream: when ${fault}, the whole-file path plays the video, each part read once, in ${name}`,
+      { skip, timeout: 300_000 },
+      async () => {
+        const video = await recordingIn(engine);
+        const s = await streamDiary(engine, video);
+        await s.context.addInitScript(mediaSourceFaults);
+        // Nothing of the first load left in flight: WebKit logs a read the
+        // reload cuts off as a failed fetch.
+        await s.page.waitForLoadState('networkidle');
+        await s.page.evaluate(([k, v]) => sessionStorage.setItem(k, v), [
+          MSE_FAULT_KEY,
+          fault,
+        ] as const);
+        await s.page.reload();
+        await unlock(s.page, s.errors);
+        const tile = videoGroups(s.page).first();
+        const asked = partsAsked(s.page, s.parts);
+        const played = {
+          ...s,
+          tile,
+          asked,
+          frame: (await watchTile(s.page, tile)).frame,
+        };
+        await playButton(tile).click();
+        const failed = tile.getByText(COULD_NOT_OPEN, { exact: true });
+        await until(
+          async () => (await tileSeen(s.page)).ended || (await failed.isVisible()),
+          'neither played nor failed',
+          30_000
+        ).catch(async (err: unknown) => {
+          throw new Error(`${String(err)}: ${await streamState(played)}`);
+        });
+        assert.ok(!(await failed.isVisible()), `it failed: ${await streamState(played)}`);
+        // The fault's own error event (no MediaError behind it) is not the Blob's.
+        await s.page.evaluate(() => {
+          const seen = (window as unknown as Watching).__e2eTile;
+          if (seen?.error === 'media error undefined undefined') seen.error = '';
+        });
+        await toTheEnd(played, `the video when ${fault}`);
+        assert.deepEqual(
+          asked.map((a) => a.i).sort(),
+          s.parts.map((_, i) => i),
+          'each part read once'
+        );
+        await streamDone(played);
+      }
+    );
+
+  test(
+    `stream: played to its end, sought back into a stretch it skipped and dragged to the very end, it ends again, in ${name}`,
+    { skip, timeout: 300_000 },
+    async () => {
+      const video = await recordingIn(engine, { ms: LONG_TAKE_MS });
+      const s = await streamDiary(engine, video, partAfter(1500));
+      await playButton(s.tile).click();
+      await firstFrame(s);
+      const v = s.tile.locator('video');
+      const duration = await v.evaluate((el: HTMLVideoElement) => el.duration);
+      await seekShows(s, 0.9 * duration);
+      const ended = async (what: string) => {
+        await until(async () => (await tileSeen(s.page)).ended, what, 20_000).catch(
+          async (err: unknown) => {
+            const at = await v.evaluate((el: HTMLVideoElement) => ({
+              time: el.currentTime,
+              duration: el.duration,
+              ready: el.readyState,
+              buffered: Array.from({ length: el.buffered.length }, (_, i) => [
+                el.buffered.start(i),
+                el.buffered.end(i),
+              ]),
+            }));
+            throw new Error(
+              `${String(err)} ${JSON.stringify(at)}: ${await streamState(s)}`
+            );
+          }
+        );
+        await s.page.evaluate(() => {
+          const w = window as unknown as Watching;
+          if (w.__e2eTile) w.__e2eTile.ended = false;
+        });
+      };
+      await v.evaluate((el: HTMLVideoElement) => void el.play());
+      await ended('it did not play to its end after the seek');
+      const back = 0.5 * duration;
+      assert.ok(
+        await v.evaluate(
+          (el: HTMLVideoElement, at: number) =>
+            !Array.from({ length: el.buffered.length }, (_, i) => i).some(
+              (i) => el.buffered.start(i) <= at && at < el.buffered.end(i)
+            ),
+          back
+        ),
+        `${back} s was buffered before the seek back: ${await streamState(s)}`
+      );
+      await seekShows(s, back);
+      // Playing first: play() on an element that has ended starts it over.
+      await v.evaluate((el: HTMLVideoElement) => {
+        void el.play();
+        el.currentTime = el.duration;
+      });
+      await ended('dragged to the very end, it did not end');
+      await streamDone(s);
     }
   );
 
