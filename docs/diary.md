@@ -37,7 +37,8 @@ flowchart LR
   mcp --> redis
   mcp -->|"encrypted photo, audio or video"| r2
   mcp -->|"download, public https only"| web
-  api -->|"encrypted photo, audio or video, read and write"| r2
+  api -->|"signs read links and upload slots; reads and writes sealed files when a link fails"| r2
+  browser <-->|"sealed files by signed read links and upload slots"| r2
   api --> redis
   setup --> redis
   backup --> redis
@@ -314,6 +315,8 @@ route every part used before, each under a new id; a server without slots gets t
 slot deleted while its link could still write (within 3 minutes of being given: the 2 minutes
 plus one for clocks) stays pending and counted, and the purge of expired uploads deletes it
 with whatever a late write left; an older pending owner file is dropped and refunded at once.
+Until that purge, a part whose slot write failed counts twice against the caps: the kept slot
+and the part sent again.
 Each part is an ordinary file in the photo store: a record in `diary:photos` with `k: "v"`, an
 R2 object at `diary/photos/<id>`, pending until claimed. The first frame (a JPEG of at most
 640 px, sealed as a photo) is uploaded the same way. Then `POST /api/diary/entries` checks that
@@ -333,11 +336,14 @@ it arrives: the page opens part 0, reads its codec from the file, and feeds the 
 order to a `MediaSource` (`ManagedMediaSource` on iPhone), so the first frame shows after
 part 0. A seek past what has arrived jumps to the part that holds that moment
 (`components/diary/stream.ts`, `lib/diary/fmp4.ts`). A part that fails is tried again after
-1 s and 3 s, then the tile says `(couldn't open this video)`. A WebM, an agent's plain MP4 or
+1 s and 3 s. Still failing, the tile says `(couldn't open this video)`: at once before the
+first frame, else at the next stall, so what has arrived plays on. A WebM, an agent's plain MP4 or
 a browser without Media Source reads every part, with a progress line, and plays the joined
 file from a blob. When a link cannot be used (storage refusing, no CORS rule) the page reads
 the same ciphertext through `GET /api/diary/video/<id>` as before; photos and audio read the
-same way. One video is open at a time; opening another, locking or leaving the page pauses
+same way. After such a failure, or when the links request itself fails, the page asks for no
+links for 60 s and reads through the routes (a lock ends that wait). One video is open at a
+time; opening another, locking or leaving the page pauses
 it, takes its source away and forgets the links. A browser that cannot play it offers a
 download.
 
@@ -484,7 +490,7 @@ test (unit, real-Redis integration, or browser e2e):
 | An oversized entry, or a time in the future that pins it to the top                      | 8 000-byte body; a later time is stored as the server's now (`tests/diary-routes.test.ts`)                                                                                                                                                                                                                                                                                                                         |
 | Claiming files that are not waiting, or one twice                                        | 409 `files expired`; a repeated id is a 400 (`tests/diary-routes.test.ts`)                                                                                                                                                                                                                                                                                                                                         |
 | An agent or stranger reads video                                                         | video route needs the diary session; agents get `(1 video)` (`tests/diary-routes.test.ts`, `tests/diary-mcp.test.ts`)                                                                                                                                                                                                                                                                                              |
-| A photo or audio id through the video route, or the reverse                              | 404 by the record's kind; three different bound labels (`tests/diary-routes.test.ts`, `tests/diary-photo-crypto.test.ts`)                                                                                                                                                                                                                                                                                          |
+| A photo or audio id through the video route, or the reverse                              | 404 by the record's kind; three different bound labels (`tests/diary-routes.test.ts`, `tests/diary-photo-crypto.test.ts`). `GET /api/diary/files` does not check kinds: a read link for one kind's file opens only under that kind's label, so for links the three labels are the whole separation                                                                                                                 |
 | A deleted or unclaimed video part through the video route                                | 404 (`tests/diary-routes.test.ts`)                                                                                                                                                                                                                                                                                                                                                                                 |
 | A stranger, a CMS session or an agent link asks for read links                           | 404 off host, 401 without the diary session (`tests/diary-routes.test.ts`)                                                                                                                                                                                                                                                                                                                                         |
 | Read links for deleted, pending or unknown files, or for thousands of ids                | only live files get a link; at most 100 ids a call (`tests/diary-routes.test.ts`, `tests/integration/diary-store.test.ts`)                                                                                                                                                                                                                                                                                         |
@@ -521,7 +527,7 @@ only, zero third-party or analytics requests from the page.
 | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Host routing, headers, 404 for everything else | `proxy.ts` (`diaryProxy`), `next.config.mjs`                                                                                                                                                                                                                                                                                                                                   |
 | Page                                           | `app/diary/` (reached only by the `beforeFiles` rewrite of `/` in `next.config.mjs`), `components/diary/`                                                                                                                                                                                                                                                                      |
-| Session API (browser)                          | `app/api/diary/{unlock,init,keys,lock,entries,agents,enroll,passkeys}`, `lib/diary/guard.ts`                                                                                                                                                                                                                                                                                   |
+| Session API (browser)                          | `app/api/diary/{unlock,init,keys,lock,entries,agents,enroll,passkeys,files,room}`, `lib/diary/guard.ts` (files and room: see Video)                                                                                                                                                                                                                                            |
 | Diary passkeys                                 | `lib/diary/credentials.ts`, `lib/diary/enroll.ts`                                                                                                                                                                                                                                                                                                                              |
 | First passkey's setup code                     | `app/auth/keystatic/diary/` (CMS page), `app/api/auth/diary-setup`                                                                                                                                                                                                                                                                                                             |
 | Agent link (MCP)                               | `app/api/diary/mcp/`, `lib/diary/agent.ts`                                                                                                                                                                                                                                                                                                                                     |
