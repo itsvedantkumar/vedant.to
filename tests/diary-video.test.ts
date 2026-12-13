@@ -4,6 +4,7 @@
 // routes themselves); the sealing is the real lib/diary/crypto.mjs, so every
 // stored part is opened back to the bytes it came from.
 import { test, type TestContext } from 'node:test';
+import { setImmediate as settle } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import {
@@ -21,11 +22,17 @@ import { readSealed, readSealedBytes, readSealedParts } from '@/components/diary
 import { isoIn } from '@/lib/diary/day';
 import { diaryEntryPlainSchema } from '@/lib/diary/schema';
 import {
+  EMPTY_RECORDING_MS,
   RECORDER_TYPES,
+  RECORD_PARTS_MAX,
   VIDEO_PART_PLAIN,
-  pickRecorderType,
+  recorderTypes,
   saveTake,
+  startRecorder,
   unsent,
+  videoBits,
+  type RecorderLike,
+  type RecorderType,
   type Take,
 } from '@/lib/diary/video';
 
@@ -161,29 +168,104 @@ async function openEntry(srv: Server) {
   };
 }
 
-test('pickRecorderType asks for MP4 with AAC, then WebM, else nothing', () => {
-  assert.equal(
-    pickRecorderType(() => true),
-    RECORDER_TYPES[0]
+const [HEVC, H264, WEBM] = RECORDER_TYPES;
+const all = () => true;
+
+test('recorderTypes prefers HEVC, then H.264 High, then WebM, each with AAC or Opus', () => {
+  assert.deepEqual(
+    RECORDER_TYPES.map((r) => [r.mime, r.t, r.plays]),
+    [
+      [
+        'video/mp4;codecs=hvc1.1.6.L120.B0,mp4a.40.2',
+        'video/mp4',
+        'video/mp4; codecs="hvc1.1.6.L120.B0"',
+      ],
+      [
+        'video/mp4;codecs=avc1.640028,mp4a.40.2',
+        'video/mp4',
+        'video/mp4; codecs="avc1.640028"',
+      ],
+      ['video/webm;codecs=vp8,opus', 'video/webm', 'video/webm; codecs="vp8"'],
+    ]
   );
-  assert.equal(RECORDER_TYPES[0].mime, 'video/mp4;codecs=avc1.640028,mp4a.40.2');
-  assert.equal(pickRecorderType((m) => m.startsWith('video/webm'))?.t, 'video/webm');
-  assert.equal(
-    pickRecorderType(() => false),
-    null
+  assert.deepEqual(recorderTypes(all, all, 0), [HEVC, H264, WEBM]);
+});
+
+test('recorderTypes keeps a type only when it both records and plays back', () => {
+  // HEVC that records but cannot be played back here is left out.
+  assert.deepEqual(
+    recorderTypes(all, (p) => !p.includes('hvc1'), 0),
+    [H264, WEBM]
+  );
+  // Recording support is asked with the recorder's string, playback with `plays`.
+  const asked: string[] = [];
+  recorderTypes(
+    (m) => (asked.push(m), m.startsWith('video/webm')),
+    (p) => (asked.push(p), true),
+    0
+  );
+  assert.deepEqual(asked, [HEVC.mime, H264.mime, WEBM.mime, WEBM.plays]);
+  assert.deepEqual(
+    recorderTypes((m) => m.startsWith('video/webm'), all, 0),
+    [WEBM]
+  );
+  assert.deepEqual(
+    recorderTypes(() => false, all, 0),
+    []
+  );
+  assert.deepEqual(
+    recorderTypes(all, () => false, 0),
+    []
   );
 });
+
+// WebKit records nothing, with no error, when the frame is larger than the
+// codec string's level holds: a camera that answers above 1080p must not get
+// an MP4 type.
+test('recorderTypes drops a type whose level cannot hold the frame', () => {
+  assert.deepEqual(recorderTypes(all, all, 1920 * 1080), [HEVC, H264, WEBM]);
+  assert.deepEqual(recorderTypes(all, all, 1080 * 1920), [HEVC, H264, WEBM]);
+  assert.deepEqual(recorderTypes(all, all, 2048 * 1080), [HEVC, WEBM]);
+  assert.deepEqual(recorderTypes(all, all, 1920 * 1440), [WEBM]);
+  assert.deepEqual(recorderTypes(all, all, 3840 * 2160), [WEBM]);
+});
+
+for (const [type, name, bits] of [
+  [HEVC, 'HEVC', [4_000_000, 4_000_000, 2_500_000, 1_500_000]],
+  [H264, 'H.264', [6_000_000, 6_000_000, 3_750_000, 2_250_000]],
+  [WEBM, 'WebM', [6_000_000, 6_000_000, 3_750_000, 2_250_000]],
+] as const)
+  test(`videoBits for ${name} at 1920×1080, 1080×1920, 1280×720 and 640×480`, () => {
+    assert.deepEqual(
+      [
+        [1920, 1080],
+        [1080, 1920],
+        [1280, 720],
+        [640, 480],
+      ].map(([w, h]) => videoBits(type, w, h)),
+      bits
+    );
+  });
 
 // WebKit writes an empty recording, with no error, when the frame is larger
 // than the level named in the codec string allows (level 3.0 holds 720 × 576);
 // a phone camera gives 720p or 1080p. Level 4.0 holds 1080p.
 test('no recorder type names an H.264 level below 4.0', () => {
+  assert.ok(RECORDER_TYPES.some(({ mime }) => mime.includes('avc1.')));
   for (const { mime } of RECORDER_TYPES)
     for (const [, level] of mime.matchAll(/avc1\.[0-9A-F]{4}([0-9A-F]{2})/gi))
       assert.ok(
         parseInt(level, 16) >= 0x28,
         `${mime} names level ${parseInt(level, 16) / 10}`
       );
+});
+
+test("each MP4 type's largest frame is its level's: H.264 4.0 and HEVC 4.0", () => {
+  // H.264 Table A-1: level 4.0 MaxFS 8 192 macroblocks of 16 × 16.
+  assert.equal(H264.maxPixels, 8192 * 256);
+  // H.265 Table A.8: level 4 MaxLumaPs 2 228 224.
+  assert.equal(HEVC.maxPixels, 2_228_224);
+  assert.equal(WEBM.maxPixels, Infinity);
 });
 
 for (const [size, sealed] of [
@@ -213,13 +295,169 @@ for (const [size, sealed] of [
   });
 }
 
-test('a recording longer than 40 parts is too big, and nothing is sent', async () => {
+test('a recording longer than 80 parts is too big, and nothing is sent', async () => {
+  assert.equal(RECORD_PARTS_MAX, 80);
   const take = takeOf(1, false);
-  take.blob = { size: 40 * P + 1, type: 'video/mp4' } as unknown as Blob;
+  take.blob = { size: 80 * P + 1, type: 'video/mp4' } as unknown as Blob;
   const srv = server();
   const { result } = await save(take, srv);
   assert.deepEqual(result, { ok: false, why: 'too-big' });
   assert.equal(srv.seen.length, 0);
+});
+
+test('a recording of 80 parts is not too big: it goes on to ask for room', async () => {
+  const take = takeOf(1, false);
+  take.blob = { size: 80 * P, type: 'video/mp4' } as unknown as Blob;
+  const srv = server(undefined, { used: 0, max: 0 });
+  const { result } = await save(take, srv);
+  assert.deepEqual(result, { ok: false, why: 'full' });
+  assert.deepEqual(
+    srv.seen.map((r) => r.path),
+    ['/api/diary/room']
+  );
+});
+
+/**
+ * MediaRecorder as startRecorder drives it; the test hands over chunks with
+ * give(). stop() ends it the way a browser does: a last chunk, then 'stop'.
+ */
+class FakeRecorder extends EventTarget implements RecorderLike {
+  state: RecordingState = 'inactive';
+  slice: number | undefined;
+  type: RecorderType;
+  constructor(type: RecorderType) {
+    super();
+    this.type = type;
+  }
+  start(timeslice?: number) {
+    this.state = 'recording';
+    this.slice = timeslice;
+  }
+  stop() {
+    if (this.state === 'inactive') return;
+    this.state = 'inactive';
+    queueMicrotask(() => {
+      this.give(0);
+      this.dispatchEvent(new Event('stop'));
+    });
+  }
+  give(bytes: number) {
+    this.dispatchEvent(
+      Object.assign(new Event('dataavailable'), {
+        data: new Blob([new Uint8Array(bytes)]),
+      })
+    );
+  }
+}
+
+/** startRecorder over `types`, recording what it reported. `refuse` makes `make` throw. */
+function recordWith(types: readonly RecorderType[], refuse = new Set<RecorderType>()) {
+  const made: FakeRecorder[] = [];
+  const log: string[] = [];
+  const chunks: Blob[] = [];
+  startRecorder(
+    types,
+    (type) => {
+      if (refuse.has(type)) throw new DOMException('no', 'NotSupportedError');
+      const rec = new FakeRecorder(type);
+      made.push(rec);
+      return rec;
+    },
+    {
+      started: (rec, type) => {
+        assert.equal(rec.type, type);
+        assert.equal(rec.state, 'recording');
+        log.push(`started ${type.t}`);
+      },
+      data: (chunk) => {
+        chunks.push(chunk);
+        log.push(`data ${chunk.size}`);
+      },
+      stopped: (type) => log.push(`stopped ${type.t}`),
+      none: () => log.push('none'),
+    }
+  );
+  return { made, log, chunks };
+}
+
+test('startRecorder keeps a recorder that hands over bytes, and reports its stop once', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { made, log } = recordWith([HEVC, WEBM]);
+  assert.equal(made.length, 1);
+  assert.equal(made[0].slice, 1000);
+  made[0].give(0);
+  made[0].give(500);
+  t.mock.timers.tick(EMPTY_RECORDING_MS * 2);
+  assert.equal(made.length, 1, 'no second recorder');
+  assert.equal(made[0].state, 'recording');
+  made[0].give(700);
+  made[0].stop();
+  await settle();
+  assert.deepEqual(log, [
+    'started video/mp4',
+    'data 500',
+    'data 700',
+    'stopped video/mp4',
+  ]);
+});
+
+test('startRecorder stops a recorder that gave nothing in 3 s, drops it, and starts the next type', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { made, log, chunks } = recordWith([HEVC, H264, WEBM]);
+  made[0].give(0);
+  t.mock.timers.tick(EMPTY_RECORDING_MS - 1);
+  assert.equal(made.length, 1, 'still waiting');
+  t.mock.timers.tick(1);
+  assert.equal(made[0].state, 'inactive', 'the silent one is stopped');
+  assert.equal(made.length, 2);
+  assert.equal(made[1].type, H264);
+  // Whatever the dropped recorder hands over late is not part of the take,
+  // and its stop finishes nothing.
+  made[0].give(900);
+  await settle();
+  made[1].give(400);
+  made[1].stop();
+  await settle();
+  assert.deepEqual(log, [
+    'started video/mp4',
+    'started video/mp4',
+    'data 400',
+    'stopped video/mp4',
+  ]);
+  assert.equal(chunks.length, 1);
+});
+
+test('startRecorder walks the whole list, skipping types that throw, then says none', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { made, log } = recordWith([HEVC, H264, WEBM], new Set([H264]));
+  t.mock.timers.tick(EMPTY_RECORDING_MS);
+  assert.deepEqual(
+    made.map((r) => r.type),
+    [HEVC, WEBM]
+  );
+  t.mock.timers.tick(EMPTY_RECORDING_MS);
+  await settle();
+  assert.deepEqual(
+    made.map((r) => r.state),
+    ['inactive', 'inactive']
+  );
+  assert.deepEqual(log, ['started video/mp4', 'started video/webm', 'none']);
+});
+
+test('startRecorder says none at once when no type is given or none starts', () => {
+  assert.deepEqual(recordWith([]).log, ['none']);
+  assert.deepEqual(recordWith([HEVC], new Set([HEVC])).log, ['none']);
+});
+
+test('a take stopped before 3 s with nothing in it is not restarted', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { made, log } = recordWith([HEVC, WEBM]);
+  t.mock.timers.tick(1000);
+  made[0].stop();
+  await settle();
+  t.mock.timers.tick(EMPTY_RECORDING_MS);
+  assert.equal(made.length, 1);
+  assert.deepEqual(log, ['started video/mp4', 'stopped video/mp4']);
 });
 
 test('the happy path: room, each part, the poster, then the sealed entry, all with the proof', async () => {
