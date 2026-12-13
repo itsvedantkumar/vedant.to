@@ -179,12 +179,12 @@ test('an entry may be one video alone, and entries without video parse as before
   );
 });
 
-test('an entry holds one video of at most forty well-formed parts', () => {
+test('an entry holds one video of at most eighty well-formed parts', () => {
   assert.equal(DIARY_VIDEO_PER_ENTRY, 1);
-  assert.equal(DIARY_VIDEO_PARTS_MAX, 40);
+  assert.equal(DIARY_VIDEO_PARTS_MAX, 80);
   for (const video of [
     [videoRef(), videoRef()],
-    [videoRef(41)],
+    [videoRef(81)],
     [videoRef(0)],
     [{ ...videoRef(1), parts: ['short'] }],
     [{ ...videoRef(1), t: 'audio/ogg' }],
@@ -198,7 +198,7 @@ test('an entry holds one video of at most forty well-formed parts', () => {
     );
   }
   assert.equal(
-    diaryEntryPlainSchema.safeParse({ ...base, text: '', video: [videoRef(40)] }).success,
+    diaryEntryPlainSchema.safeParse({ ...base, text: '', video: [videoRef(80)] }).success,
     true
   );
   assert.deepEqual(DIARY_VIDEO_EXT, { 'video/mp4': 'mp4', 'video/webm': 'webm' });
@@ -210,7 +210,7 @@ test('a recorded entry with the longest video fits the stored size', async () =>
     ...base,
     text: '',
     via: 'record',
-    video: [{ ...videoRef(40), poster: photoRef() }],
+    video: [{ ...videoRef(80), poster: photoRef() }],
   };
   assert.equal(diaryEntryPlainSchema.safeParse(plain).success, true);
   const sealed = await seal(key, JSON.stringify(plain), 'diary/entry/v2|x');
@@ -224,7 +224,7 @@ test('a stored file record may mark a video part, and nothing else', () => {
   assert.equal(diaryPhotoRecordSchema.safeParse({ ...record, k: 'a' }).success, false);
 });
 
-test("the owner's sealed entry lists between one and forty-one files, each once", () => {
+test("the owner's sealed entry lists between one and eighty-one files, each once", () => {
   const body = (files: string[]) => ({
     id: newEntryId(),
     iv: 'A'.repeat(16),
@@ -234,8 +234,8 @@ test("the owner's sealed entry lists between one and forty-one files, each once"
   });
   const ok = (b: unknown) => diaryEntryCreateBodySchema.safeParse(b).success;
   assert.equal(ok(body([newEntryId()])), true);
-  assert.equal(ok(body(Array.from({ length: 41 }, newEntryId))), true);
-  assert.equal(ok(body(Array.from({ length: 42 }, newEntryId))), false);
+  assert.equal(ok(body(Array.from({ length: 81 }, newEntryId))), true);
+  assert.equal(ok(body(Array.from({ length: 82 }, newEntryId))), false);
   assert.equal(ok(body([])), false);
   assert.equal(ok(body(['short'])), false);
   const same = newEntryId();

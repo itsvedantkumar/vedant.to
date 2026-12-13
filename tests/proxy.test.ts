@@ -218,6 +218,48 @@ async function assertDiaryPage(path: string) {
   assertOffRecord(res, path);
 }
 
+test('with R2 set, the diary pages may also fetch from the storage API, and nothing else may', async () => {
+  const keys = {
+    R2_ACCOUNT_ID: 'f'.repeat(32),
+    R2_ACCESS_KEY_ID: 'k'.repeat(32),
+    R2_SECRET_ACCESS_KEY: 's'.repeat(64),
+  };
+  Object.assign(process.env, keys);
+  try {
+    const storage = `https://${keys.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`;
+    for (const path of ['/', '/record']) {
+      const csp =
+        (await inProduction(() => proxy(onDiary(path)))).headers.get(
+          'content-security-policy'
+        ) ?? '';
+      assert.ok(csp.includes(`; connect-src 'self' ${storage}; `), `${path}: ${csp}`);
+      assert.match(csp, /media-src blob:;/, path);
+      assert.equal(csp.split(storage).length, 2, `${path}: one mention`);
+    }
+    // The nonce-less policy (API answers, 404s) and the CMS's stay as they were.
+    for (const path of ['/api/diary/entries', '/blog']) {
+      const csp =
+        (await inProduction(() => proxy(onDiary(path)))).headers.get(
+          'content-security-policy'
+        ) ?? '';
+      assert.equal(
+        csp,
+        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        path
+      );
+    }
+    const cookie = await signSession({ m: 'passkey', cid: 'abc' }, SECRET);
+    const cms = await proxy(
+      request('/keystatic', { ...NAVIGATE, cookie: `${SESSION_COOKIE}=${cookie}` })
+    );
+    assert.doesNotMatch(cms.headers.get('content-security-policy') ?? '', /r2\./);
+  } finally {
+    for (const name of Object.keys(keys)) delete process.env[name];
+  }
+  // Without R2 the page's connect-src is 'self' alone (assertDiaryPage above).
+  await assertDiaryPage('/');
+});
+
 test('the diary host answers 404 for everything that is not the diary', async () => {
   for (const path of [
     '/ingest/e',

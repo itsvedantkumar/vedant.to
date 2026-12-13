@@ -847,5 +847,30 @@ describe(
       await store.addPendingPhoto(id('p'), photo(123), AGENT);
       assert.deepEqual(await store.photoRoom(), { used: 123, max: 8 * 1024 ** 3 });
     });
+
+    test('liveFiles keeps the claimed files only, in order, as livePhoto does', async () => {
+      assert.deepEqual(await store.liveFiles([]), []);
+      assert.deepEqual(await store.liveFiles([id('u')]), []);
+      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
+      for (const p of ['p', 'q', 'r', 's']) {
+        await store.addPendingPhoto(id(p), photo(10), AGENT);
+      }
+      await store.addEntry(id('a'), 1_000, sealed('a'), [id('q'), id('p')]);
+      await store.addEntry(id('b'), 2_000, sealed('b'), [id('r')]);
+      assert.equal(await store.deleteEntry(id('b')), true);
+      // A record that no longer parses counts as gone.
+      await local.raw.send(['HSET', 'diary:photos', id('x'), '{"v":9}']);
+
+      // p, q live; r trashed; s pending; u unknown; x unreadable.
+      const asked = [id('s'), id('q'), id('u'), id('r'), id('p'), id('x')];
+      assert.deepEqual(await store.liveFiles(asked), [id('q'), id('p')]);
+      for (const one of asked) {
+        assert.equal(
+          (await store.liveFiles([one])).length,
+          (await store.livePhoto(one)) ? 1 : 0,
+          one
+        );
+      }
+    });
   }
 );

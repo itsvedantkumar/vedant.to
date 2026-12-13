@@ -230,6 +230,34 @@ export class FakeRedis {
     return opts.withScores ? page.flat() : page.map(([m]) => m);
   }
 
+  /** One score per member, null for a member not in the set (or no set at all). */
+  async zmscore(key: string, members: string[]): Promise<(number | null)[]> {
+    this.calls.push('zmscore');
+    const zset = this.zsets.get(key);
+    return members.map((m) => zset?.get(m) ?? null);
+  }
+
+  /** Queued reads answered in order on exec(), as a pipeline is. */
+  pipeline() {
+    const queued: (() => Promise<unknown>)[] = [];
+    const p = {
+      hmget: (key: string, ...fields: string[]) => (
+        queued.push(() => this.hmget(key, ...fields)),
+        p
+      ),
+      zmscore: (key: string, members: string[]) => (
+        queued.push(() => this.zmscore(key, members)),
+        p
+      ),
+      exec: async () => {
+        const out: unknown[] = [];
+        for (const run of queued) out.push(await run());
+        return out;
+      },
+    };
+    return p;
+  }
+
   /** Queued commands applied back to back on exec(), as MULTI/EXEC does. */
   multi() {
     const queued: (() => Promise<unknown>)[] = [];

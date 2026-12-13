@@ -3,7 +3,7 @@
 // a stand-in for the routes' answers (tests/diary-routes.test.ts proves the
 // routes themselves); the sealing is the real lib/diary/crypto.mjs, so every
 // stored part is opened back to the bytes it came from.
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import {
@@ -17,7 +17,7 @@ import {
   sealBytes,
   videoAad,
 } from '@/lib/diary/crypto.mjs';
-import { readSealedParts } from '@/components/diary/sealed';
+import { readSealed, readSealedBytes, readSealedParts } from '@/components/diary/sealed';
 import { isoIn } from '@/lib/diary/day';
 import { diaryEntryPlainSchema } from '@/lib/diary/schema';
 import {
@@ -166,12 +166,24 @@ test('pickRecorderType asks for MP4 with AAC, then WebM, else nothing', () => {
     pickRecorderType(() => true),
     RECORDER_TYPES[0]
   );
-  assert.equal(RECORDER_TYPES[0].mime, 'video/mp4;codecs=avc1.42E01E,mp4a.40.2');
+  assert.equal(RECORDER_TYPES[0].mime, 'video/mp4;codecs=avc1.640028,mp4a.40.2');
   assert.equal(pickRecorderType((m) => m.startsWith('video/webm'))?.t, 'video/webm');
   assert.equal(
     pickRecorderType(() => false),
     null
   );
+});
+
+// WebKit writes an empty recording, with no error, when the frame is larger
+// than the level named in the codec string allows (level 3.0 holds 720 × 576);
+// a phone camera gives 720p or 1080p. Level 4.0 holds 1080p.
+test('no recorder type names an H.264 level below 4.0', () => {
+  for (const { mime } of RECORDER_TYPES)
+    for (const [, level] of mime.matchAll(/avc1\.[0-9A-F]{4}([0-9A-F]{2})/gi))
+      assert.ok(
+        parseInt(level, 16) >= 0x28,
+        `${mime} names level ${parseInt(level, 16) / 10}`
+      );
 });
 
 for (const [size, sealed] of [
@@ -503,35 +515,220 @@ test('an abort during a retry wait stops the save before the next attempt', asyn
   assert.equal(srv.puts().length, 1);
 });
 
-test('opening a video stops at the part in flight when it is aborted', async (t) => {
-  const ids = ['AAAAAAAAAAAAAAAA', 'BBBBBBBBBBBBBBBB', 'CCCCCCCCCCCCCCCC'];
+/** Six video parts of 100 random bytes, sealed as the page stores them; their ids and plain bytes. */
+async function sealedParts(n = 6) {
+  const ids = Array.from({ length: n }, (_, i) => String.fromCharCode(65 + i).repeat(16));
+  const plain = ids.map(() => new Uint8Array(randomBytes(100)));
   const sealed = new Map<string, Uint8Array<ArrayBuffer>>();
-  for (const id of ids)
-    sealed.set(id, await sealBytes(key, new Uint8Array(randomBytes(100)), videoAad(id)));
-  const stop = new AbortController();
-  const asked: { id: string; signal: AbortSignal | null }[] = [];
+  for (const [i, id] of ids.entries())
+    sealed.set(id, await sealBytes(key, plain[i], videoAad(id)));
+  return { ids, plain, sealed };
+}
+
+/** The links route giving no read links, so every file is read through its route. */
+const NO_LINKS = '/api/diary/files?';
+const noLinks = () => Response.json({ links: {}, ttl: 300 });
+
+/**
+ * A stand-in for the video route (no read links): each request waits until
+ * `answer(id)` is called for it, and fails with the abort when its signal
+ * aborts; `asked` lists them in order, `most` how many were open at once.
+ */
+function heldRoute(t: TestContext) {
+  const asked: { path: string; signal: AbortSignal | null }[] = [];
+  const held = new Map<string, PromiseWithResolvers<(res: Response) => void>>();
+  const slot = (id: string) => {
+    let s = held.get(id);
+    if (!s) held.set(id, (s = Promise.withResolvers()));
+    return s;
+  };
+  let open = 0;
+  let most = 0;
   t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
-    const id = input.split('/').pop()!;
-    asked.push({ id, signal: init?.signal ?? null });
-    return new Response(sealed.get(id));
+    if (input.startsWith(NO_LINKS)) return noLinks();
+    asked.push({ path: input, signal: init?.signal ?? null });
+    open++;
+    most = Math.max(most, open);
+    const { promise, resolve, reject } = Promise.withResolvers<Response>();
+    init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+    slot(input.split('/').pop()!).resolve(resolve);
+    try {
+      return await promise;
+    } finally {
+      open--;
+    }
   });
+  return {
+    asked,
+    most: () => most,
+    /** Waits for the request for `id`, then answers it with `res`. */
+    answer: async (id: string, res: Response) => (await slot(id).promise)(res),
+  };
+}
+
+test('opening a video reads at most 4 parts at once and joins them in order', async (t) => {
+  const { ids, plain, sealed } = await sealedParts();
+  const route = heldRoute(t);
   const progress: number[] = [];
-  await assert.rejects(
-    readSealedParts(
-      key,
-      ids,
-      (id) => `/api/diary/video/${id}`,
-      videoAad,
-      'video/mp4',
-      (done) => {
-        progress.push(done);
-        // The tile is closed once the first part has opened.
-        if (done === 1) stop.abort();
-      },
-      stop.signal
-    ),
-    { name: 'AbortError' }
+  const opened = readSealedParts(key, ids, 'video/mp4', (done, total) => {
+    assert.equal(total, ids.length);
+    progress.push(done);
+  });
+  // The fourth part answers first: the file is still joined in part order.
+  for (const i of [3, 0, 2, 1, 5, 4])
+    await route.answer(ids[i], new Response(sealed.get(ids[i])));
+  const blob = await opened;
+  assert.ok(blob instanceof Blob);
+  assert.equal(blob.type, 'video/mp4');
+  assert.deepEqual(
+    new Uint8Array(await blob.arrayBuffer()),
+    new Uint8Array(Buffer.concat(plain))
   );
-  assert.deepEqual(asked, [{ id: ids[0], signal: stop.signal }]);
+  assert.equal(route.most(), 4);
+  assert.deepEqual(
+    route.asked.map((a) => a.path),
+    ids.map((id) => `/api/diary/video/${id}`)
+  );
+  assert.deepEqual(progress, [1, 2, 3, 4, 5, 6]);
+});
+
+test('opening a video asks for no part after it is aborted, and stops those in flight', async (t) => {
+  const { ids, sealed } = await sealedParts();
+  const route = heldRoute(t);
+  const stop = new AbortController();
+  const progress: number[] = [];
+  const opened = readSealedParts(
+    key,
+    ids,
+    'video/mp4',
+    (done) => {
+      progress.push(done);
+      // The tile is closed once the first part has opened.
+      if (done === 1) stop.abort();
+    },
+    stop.signal
+  );
+  await route.answer(ids[0], new Response(sealed.get(ids[0])));
+  // Settled means settled: no read of it is left to ask for a part later.
+  await assert.rejects(opened, { name: 'AbortError' });
+  assert.deepEqual(
+    route.asked.map((a) => a.path),
+    ids.slice(0, 4).map((id) => `/api/diary/video/${id}`)
+  );
+  assert.ok(route.asked.every((a) => a.signal?.aborted));
   assert.deepEqual(progress, [1]);
+});
+
+test('opening a video answers ended when the session is gone, and asks for nothing more', async (t) => {
+  const { ids } = await sealedParts();
+  const route = heldRoute(t);
+  const opened = readSealedParts(key, ids, 'video/mp4', () => {});
+  await route.answer(ids[1], new Response('{"error":"unauthorized"}', { status: 401 }));
+  assert.equal(await opened, 'ended');
+  assert.equal(route.asked.length, 4);
+  assert.ok(route.asked.every((a) => a.signal?.aborted));
+});
+
+test('opening a video fails when a part fails, and stops the others', async (t) => {
+  const { ids } = await sealedParts();
+  const route = heldRoute(t);
+  const opened = readSealedParts(key, ids, 'video/mp4', () => {});
+  await route.answer(ids[2], new Response('{"error":"e2e"}', { status: 503 }));
+  await assert.rejects(opened, { message: '503' });
+  assert.equal(route.asked.length, 4);
+  assert.ok(route.asked.every((a) => a.signal?.aborted));
+});
+
+test('opening a video reads only the parts it was not handed already opened', async (t) => {
+  const { ids, plain, sealed } = await sealedParts();
+  const route = heldRoute(t);
+  const progress: number[] = [];
+  const opened = readSealedParts(
+    key,
+    ids,
+    'video/mp4',
+    (done) => progress.push(done),
+    undefined,
+    new Map([[0, new Blob([plain[0]])]])
+  );
+  for (const id of ids.slice(1)) await route.answer(id, new Response(sealed.get(id)));
+  assert.deepEqual(
+    route.asked.map((a) => a.path),
+    ids.slice(1).map((id) => `/api/diary/video/${id}`)
+  );
+  const blob = await opened;
+  assert.ok(blob instanceof Blob);
+  assert.deepEqual(
+    new Uint8Array(await blob.arrayBuffer()),
+    new Uint8Array(Buffer.concat(plain))
+  );
+  assert.deepEqual(progress, [2, 3, 4, 5, 6]);
+});
+
+test('opening a video keeps each part as a Blob as it opens, not as its bytes', async (t) => {
+  const { ids, plain, sealed } = await sealedParts();
+  const route = heldRoute(t);
+  const RealBlob = globalThis.Blob;
+  /** What every Blob made while the video opens was made from. */
+  const madeFrom: BlobPart[][] = [];
+  class SeenBlob extends RealBlob {
+    constructor(parts: BlobPart[] = [], options?: BlobPropertyBag) {
+      super(parts, options);
+      madeFrom.push(parts);
+    }
+  }
+  globalThis.Blob = SeenBlob;
+  t.after(() => (globalThis.Blob = RealBlob));
+  const opened = readSealedParts(key, ids, 'video/mp4', () => {});
+  for (const id of ids) await route.answer(id, new Response(sealed.get(id)));
+  const blob = await opened;
+  globalThis.Blob = RealBlob;
+  assert.ok(blob instanceof RealBlob);
+  assert.deepEqual(
+    new Uint8Array(await blob.arrayBuffer()),
+    new Uint8Array(Buffer.concat(plain))
+  );
+  // The file is joined from one Blob per part: no part's opened bytes are
+  // held until the last part opens, so the file is not in memory twice.
+  const joined = madeFrom.at(-1)!;
+  assert.equal(joined.length, ids.length);
+  assert.ok(
+    joined.every((part) => part instanceof RealBlob),
+    `the file was joined from ${joined.map((p) => p.constructor.name).join(', ')}`
+  );
+});
+
+test('a sealed file is read from its kind’s route and opened under its own label', async (t) => {
+  const id = 'PPPPPPPPPPPPPPPP';
+  const plain = new Uint8Array(randomBytes(50));
+  const asked: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: string) => {
+    if (input.startsWith(NO_LINKS)) return noLinks();
+    asked.push(input);
+    return new Response(await sealBytes(key, plain, photoAad(id)));
+  });
+  assert.deepEqual(await readSealedBytes(key, 'photos', id, photoAad(id)), plain);
+  const blob = await readSealed(key, 'photos', id, photoAad(id), 'image/jpeg');
+  assert.ok(blob instanceof Blob);
+  assert.equal(blob.type, 'image/jpeg');
+  assert.deepEqual(new Uint8Array(await blob.arrayBuffer()), plain);
+  // The same bytes under another kind's label do not open.
+  await assert.rejects(readSealedBytes(key, 'audio', id, videoAad(id)));
+  assert.deepEqual(asked, [
+    `/api/diary/photos/${id}`,
+    `/api/diary/photos/${id}`,
+    `/api/diary/audio/${id}`,
+  ]);
+});
+
+test('a sealed file answers ended on a 401 and throws on any other refusal', async (t) => {
+  const id = 'PPPPPPPPPPPPPPPP';
+  let status = 401;
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ error: 'x' }, { status })
+  );
+  assert.equal(await readSealedBytes(key, 'audio', id, 'x'), 'ended');
+  assert.equal(await readSealed(key, 'audio', id, 'x', 'audio/ogg'), 'ended');
+  status = 404;
+  await assert.rejects(readSealedBytes(key, 'audio', id, 'x'), { message: '404' });
 });

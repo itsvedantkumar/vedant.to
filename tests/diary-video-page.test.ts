@@ -41,7 +41,16 @@ test('a known length shows as a clock on the tile', () => {
 });
 
 test('nothing playable, and no file id, is on the page before play', () => {
-  assert.doesNotMatch(tile, /<video|blob:|AAAAAAAAAAAAAAAA|PPPPPPPPPPPPPPPP/);
+  assert.doesNotMatch(tile, /blob:|AAAAAAAAAAAAAAAA|PPPPPPPPPPPPPPPP/);
+});
+
+test('the tile holds one hidden video without a source, ready for the tap', () => {
+  const videos = tile.match(/<video[^>]*>/g) ?? [];
+  assert.equal(videos.length, 1);
+  assert.doesNotMatch(videos[0], /\ssrc=/);
+  assert.doesNotMatch(videos[0], /\scontrols/);
+  assert.match(videos[0], /aria-hidden="true"/);
+  assert.match(videos[0], /opacity-0/);
 });
 
 test('an agent video of unknown length and size shows no clock', () => {

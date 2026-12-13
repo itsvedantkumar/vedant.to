@@ -68,12 +68,7 @@ export function EntryAudio({
     const settle = (i: number, row: Row) =>
       setRows((all) => all.map((r, j) => (j === i ? row : r)));
     audio.forEach((file, i) => {
-      readSealed(
-        dataKey,
-        `/api/diary/audio/${encodeURIComponent(file.id)}`,
-        audioAad(file.id),
-        file.t
-      ).then(
+      readSealed(dataKey, 'audio', file.id, audioAad(file.id), file.t).then(
         (blob) => {
           if (!live) return;
           if (blob === 'ended') return onExpired();

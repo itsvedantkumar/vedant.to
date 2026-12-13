@@ -66,7 +66,8 @@ import {
   stalePhotos,
   type PhotoRecord,
 } from '@/lib/diary/store';
-import { r2Env } from '@/lib/env';
+import { presign } from '@/lib/diary/presign';
+import { r2Env, type R2Credentials } from '@/lib/env';
 import { r2 } from '@/lib/r2';
 
 /** The longest side a re-encoded photo keeps, in pixels. */
@@ -283,19 +284,55 @@ export async function readCapped(
   return out;
 }
 
-export type PhotoStorage = { client: S3Client; bucket: string };
+export type PhotoStorage = {
+  client: S3Client;
+  bucket: string;
+  /**
+   * R2's keys, to sign direct links with; null when they are not set, absent
+   * for a bucket that is never read through links (the second copy).
+   */
+  signer?: R2Credentials | null;
+};
 
 /**
  * Where the bytes of photos and audio files go, or null when R2 or its backup
  * bucket is not configured.
  */
 export function photoStorage(): PhotoStorage | null {
-  const bucket = r2Env().backupBucketName;
-  return r2 && bucket ? { client: r2, bucket } : null;
+  const { backupBucketName: bucket, credentials } = r2Env();
+  return r2 && bucket ? { client: r2, bucket, signer: credentials } : null;
 }
 
 /** The R2 object key of a photo or audio file's encrypted bytes. */
 export const photoObjectKey = (id: string) => `diary/photos/${id}`;
+
+/** How long a read link from readLink works, in seconds. */
+export const FILE_LINK_SEC = 300;
+
+/**
+ * A link that reads file `id`'s sealed bytes straight from R2 for
+ * FILE_LINK_SEC from `now` (GET of that one object only), or null when R2's
+ * keys are not set. The caller checks the file is live first.
+ */
+export function readLink(
+  storage: PhotoStorage,
+  id: string,
+  now = new Date()
+): string | null {
+  const { signer } = storage;
+  if (!signer) return null;
+  return presign({
+    method: 'GET',
+    endpoint: signer.endpoint,
+    // Path style, as lib/r2.ts sets forcePathStyle.
+    path: `/${storage.bucket}/${photoObjectKey(id)}`,
+    region: 'auto',
+    accessKeyId: signer.accessKeyId,
+    secretAccessKey: signer.secretAccessKey,
+    seconds: FILE_LINK_SEC,
+    now,
+  });
+}
 
 /** Expired uploads purged on each save, so they stop counting toward the cap. */
 const PURGE_ON_SAVE = 20;

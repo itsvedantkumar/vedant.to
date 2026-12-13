@@ -53,6 +53,7 @@ import {
   type Locator,
   type ElementHandle,
   type Page,
+  type Request as PageRequest,
   type Route,
 } from 'playwright-core';
 import { clock } from '@/components/diary/clock';
@@ -73,13 +74,19 @@ import {
   manageProof,
   open as openEntry,
   openBytes,
+  photoAad,
   seal,
   sealBytes,
   unwrapForPasskey,
   videoAad,
 } from '@/lib/diary/crypto.mjs';
+import { fragmentStart, fragmentTime, readInit } from '@/lib/diary/fmp4';
 import { DIARY_DEV_HOST } from '@/lib/diary/headers.mjs';
-import { diaryEntryPlainSchema, type DiaryAudioType } from '@/lib/diary/schema';
+import {
+  diaryEntryPlainSchema,
+  type DiaryAudioType,
+  type DiaryVideoRef,
+} from '@/lib/diary/schema';
 import type { PhotoRecord } from '@/lib/diary/store';
 import { diaryPhotoRecordSchema } from '@/lib/validation';
 import { freePort, launchBrowser, startServer, type Server } from '@/tests/e2e/server';
@@ -141,6 +148,8 @@ type FakeR2 = {
   putsFail: boolean;
   /** PUTs answered 503 so far. */
   failedPuts: number;
+  /** While true, a request through a signed link (X-Amz-Signature) answers 403, as R2 does to a bad one. */
+  linksFail: boolean;
   stop(): void;
 };
 
@@ -152,7 +161,9 @@ const escapeXml = (s: string) =>
  * ListObjectsV2 as `GET /<bucket>?list-type=2&prefix=`, one page; path style),
  * in memory, so photos never reach Cloudflare or Backblaze. Signatures are not
  * checked; a PUT's Content-MD5, when sent, is, and its ETag is the MD5 of
- * what it stored, as on R2 and B2.
+ * what it stored, as on R2 and B2. The page reads through signed links from
+ * the diary's origin, so every answer carries the CORS headers the bucket's
+ * rule gives that origin, and a preflight (OPTIONS) answers 204.
  */
 async function startFakeR2(): Promise<FakeR2> {
   const objects = new Map<string, Buffer>();
@@ -164,7 +175,19 @@ async function startFakeR2(): Promise<FakeR2> {
     const stored = objects.get(key);
     const body = Buffer.concat(chunks);
     const sentMd5 = req.headers['content-md5'];
-    if (req.method === 'GET' && url.searchParams.get('list-type') === '2') {
+    if (req.headers.origin) {
+      res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
+      res.setHeader('Access-Control-Allow-Methods', 'GET, PUT');
+      res.setHeader('Access-Control-Allow-Headers', 'content-type, if-none-match');
+    }
+    if (req.method === 'OPTIONS') res.writeHead(204).end();
+    else if (r2.linksFail && url.searchParams.has('X-Amz-Signature'))
+      res
+        .writeHead(403, { 'Content-Type': 'application/xml' })
+        .end(
+          '<?xml version="1.0" encoding="UTF-8"?><Error><Code>SignatureDoesNotMatch</Code></Error>'
+        );
+    else if (req.method === 'GET' && url.searchParams.get('list-type') === '2') {
       const bucketName = key.replace(/\/$/, '');
       const prefix = url.searchParams.get('prefix') ?? '';
       const contents = [...objects]
@@ -234,6 +257,7 @@ async function startFakeR2(): Promise<FakeR2> {
     objects,
     putsFail: false,
     failedPuts: 0,
+    linksFail: false,
     stop: () => {
       fake.closeAllConnections();
       fake.close();
@@ -350,8 +374,9 @@ async function openDiary(hasPrf: boolean): Promise<Opened> {
 }
 
 /**
- * The context's page on the diary, its errors collected: every non-local
- * request answered with an empty 204, any analytics request noted.
+ * The context's page on the diary, its errors collected: every request to
+ * neither the diary nor the bucket (its read links) answered with an empty
+ * 204, any analytics request noted.
  */
 async function diaryPage(
   context: BrowserContext
@@ -363,7 +388,9 @@ async function diaryPage(
   await context.route('**/*', (route) => {
     const url = new URL(route.request().url());
     if (/\/ingest\/|posthog/.test(url.href)) analytics.push(url.href);
-    return url.origin === origin ? route.continue() : route.fulfill({ status: 204 });
+    return url.origin === origin || url.origin === new URL(bucket.url).origin
+      ? route.continue()
+      : route.fulfill({ status: 204 });
   });
   const page = await context.newPage();
   const errors: string[] = [];
@@ -423,8 +450,8 @@ async function drawn(
 
 /**
  * Whether a blob: URL still loads in the page, as an image or as audio: the
- * CSP allows blob: for img-src and media-src only (connect-src is 'self'), so
- * fetch() would fail either way.
+ * CSP allows blob: for img-src and media-src only (connect-src is 'self' and
+ * the bucket), so fetch() would fail either way.
  */
 function stillOpens(
   page: Page,
@@ -447,6 +474,22 @@ function stillOpens(
     [src, as] as const
   );
 }
+
+/** A request for file `id`'s sealed bytes, through its read link (the bucket) or its route. */
+const readsFile = (id: string) => (url: URL) => url.pathname.endsWith(`/${id}`);
+
+/**
+ * Answers a read of a file's bytes with `status`, from the bucket or the
+ * route; the CORS header lets a refusal from the bucket reach the page as
+ * one, as the bucket's rule does.
+ */
+const refuseRead = (route: Route, status: number) =>
+  route.fulfill({
+    status,
+    contentType: 'application/json',
+    headers: { 'Access-Control-Allow-Origin': '*' },
+    body: '{"error":"e2e"}',
+  });
 
 async function sessionCookie(context: BrowserContext): Promise<string | undefined> {
   return (await context.cookies(origin)).find((c) => c.name === 'diary_session')?.value;
@@ -842,7 +885,7 @@ test('an agent writes through its link; the page reads it and the server holds o
 
   // Back to the diary: it loads afresh and shows both, oldest first.
   const photoFetched = page.waitForResponse((r) =>
-    r.url().includes('/api/diary/photos/')
+    r.url().includes(`/diary/photos/${uploaded.photo}`)
   );
   await page.getByRole('button', { name: 'diary', exact: true }).click();
   const day = page.getByRole('region', { name: headingDay(today, today), exact: true });
@@ -865,11 +908,13 @@ test('an agent writes through its link; the page reads it and the server holds o
   await rows.nth(1).getByText(SECOND, { exact: true }).waitFor();
   assert.equal(await rows.nth(1).locator('b').count(), 0);
 
-  // The photo: ciphertext from the server, decrypted and drawn in the page.
+  // The photo: ciphertext read straight from the bucket through a read link
+  // the server signed for 5 minutes, decrypted and drawn in the page.
   const fetched = await photoFetched;
-  assert.equal(new URL(fetched.url()).pathname, `/api/diary/photos/${uploaded.photo}`);
-  assert.match(fetched.headers()['cache-control'] ?? '', /no-store/);
-  assert.equal(fetched.headers()['content-type'], 'application/octet-stream');
+  const direct = new URL(fetched.url());
+  assert.equal(direct.origin, new URL(bucket.url).origin);
+  assert.equal(direct.pathname, `/${BUCKET}/diary/photos/${uploaded.photo}`);
+  assert.equal(direct.searchParams.get('X-Amz-Expires'), '300');
   assert.deepEqual(await fetched.body(), object);
   const thumb = day.getByRole('button', { name: /^open photo 1 of 1, / });
   const shown = await drawn(thumb.locator('img'));
@@ -1916,19 +1961,14 @@ async function audioRun(engine: Engine, t: TestContext): Promise<void> {
   assert.match(read, /\(3 audio files\)/);
   assert.ok(!read.includes('"type":"audio"'), read);
 
-  // One file whose bytes never arrive (it stays opening), one the server fails.
+  // One file whose bytes never arrive (it stays opening), one that storage
+  // and the server both fail.
   const held: unknown[] = [];
-  await context.route(`**/api/diary/audio/${saved[at('loading')].audio[0]}`, (route) => {
+  await context.route(readsFile(saved[at('loading')].audio[0]), (route) => {
     held.push(route);
   });
   const failId = saved[at('failed')].audio[0];
-  await context.route(`**/api/diary/audio/${failId}`, (route) =>
-    route.fulfill({
-      status: 500,
-      contentType: 'application/json',
-      body: '{"error":"e2e"}',
-    })
-  );
+  await context.route(readsFile(failId), (route) => refuseRead(route, 500));
 
   await page.getByRole('button', { name: 'diary', exact: true }).click();
   const day = page.getByRole('region', {
@@ -2279,6 +2319,7 @@ async function audioRun(engine: Engine, t: TestContext): Promise<void> {
   const unexpected = errors.filter(
     (e) =>
       e !== `500 GET /api/diary/audio/${failId}` &&
+      e !== `500 GET /${BUCKET}/diary/photos/${failId}` &&
       !/Failed to load resource: the server responded with a status of 500/.test(e)
   );
   assert.deepEqual(unexpected, []);
@@ -2424,14 +2465,17 @@ const SAVE_FAILED = "couldn't save the video. it's still here.";
 
 /**
  * Runs in a WebKit page before its scripts, which refuses getUserMedia under
- * Playwright: a camera made of a portrait canvas whose colour keeps turning,
- * and a quiet tone, as one stream; one camera listed.
+ * Playwright: a camera made of a canvas (default portrait 720p) whose colour
+ * keeps turning under moving squares, and a quiet tone, as one stream; one
+ * camera listed. 720p is a phone camera's smallest usual size, and the size
+ * at which an H.264 level 3.0 recorder writes nothing in WebKit. In Chrome it
+ * stands in for a 1080p camera, which Chrome's fake device is not.
  */
-function cameraStandIn(): void {
+function cameraStandIn(size = { width: 720, height: 1280 }): void {
   const open = () => {
     const canvas = document.createElement('canvas');
-    canvas.width = 360;
-    canvas.height = 640;
+    canvas.width = size.width;
+    canvas.height = size.height;
     const g = canvas.getContext('2d');
     if (!g) throw new Error('no 2d canvas');
     let hue = 0;
@@ -2439,6 +2483,15 @@ function cameraStandIn(): void {
       hue = (hue + 9) % 360;
       g.fillStyle = `hsl(${hue} 70% 50%)`;
       g.fillRect(0, 0, canvas.width, canvas.height);
+      for (let i = 0; i < 24; i++) {
+        g.fillStyle = `hsl(${(hue + i * 15) % 360} 80% 40%)`;
+        g.fillRect(
+          (i * 97 + hue * 3) % (size.width - 60),
+          (i * 53 + hue * 5) % (size.height - 60),
+          60,
+          60
+        );
+      }
     };
     paint();
     setInterval(paint, 40);
@@ -2517,7 +2570,9 @@ function recordedBytes(page: Page): Promise<Buffer> {
  * can open what the page stored and write as the owner from Node.
  */
 async function openVideoDiary(
-  engine: Engine
+  engine: Engine,
+  /** A canvas camera of this size in place of the engine's own (Chrome's fake device, WebKit's portrait 720p). */
+  camera?: { width: number; height: number }
 ): Promise<{ context: BrowserContext; page: Page; errors: string[] }> {
   await local.raw.send(['FLUSHALL']);
   bucket.objects.clear();
@@ -2542,8 +2597,9 @@ async function openVideoDiary(
       hasTouch: true,
     });
     await passkeyStandIn(context);
-    await context.addInitScript(cameraStandIn);
+    if (!camera) await context.addInitScript(cameraStandIn);
   }
+  if (camera) await context.addInitScript(cameraStandIn, camera);
   await context.addInitScript(recordingTap);
   await context.addInitScript(muteMedia);
   const { page, errors } = await diaryPage(context);
@@ -2655,6 +2711,11 @@ async function videoRun(engine: Engine): Promise<void> {
   await sleep(1500);
   await stopButton(page).click();
   await page.getByRole('progressbar').waitFor();
+  // WebKit writes nothing, with no error, for a frame its H.264 level cannot hold.
+  if (engine === 'webkit') {
+    const took = (await recordedBytes(page)).length;
+    assert.ok(took > 100_000, `the WebKit take is ${took} bytes`);
+  }
   await shot(page, name('saving'));
   await page.waitForURL(`${origin}/`, { timeout: 30_000 });
   await page.unroute('**/api/diary/files/**', slowParts);
@@ -2668,9 +2729,13 @@ async function videoRun(engine: Engine): Promise<void> {
     key.startsWith(`${BUCKET}/diary/photos/`)
   );
   assert.ok(objects.length >= 2, `${objects.length} objects`);
+  // The recording's first 32 bytes (its container header) appear in no object.
+  // A 4-byte tag like 'ftyp' is found by chance in about one 4 MiB ciphertext
+  // in a thousand; 32 bytes never are.
+  const head = (await recordedBytes(page)).subarray(0, 32);
+  assert.equal(head.length, 32);
   for (const [key, body] of objects) {
-    assert.ok(!body.includes('ftyp'), `${key} holds an MP4 header`);
-    assert.ok(!body.includes('webm'), `${key} holds a WebM header`);
+    assert.ok(!body.includes(head), `${key} holds the recording's header`);
   }
   const records = await fileRecords();
   assert.ok(Object.values(records).some((r) => r.k === 'v'));
@@ -2684,15 +2749,25 @@ async function videoRun(engine: Engine): Promise<void> {
     `timed ${first.score - startedNear} ms from the start`
   );
 
-  // 2. It plays to its end with its picture, from a blob: URL.
-  const opening = (route: Route) => sleep(1500).then(() => route.continue());
-  await page.route('**/api/diary/video/**', opening);
+  // 2. It plays to its end with its picture, from a blob: URL (a stream's
+  // MediaSource is one too). Parts still held when the hold is lifted pass
+  // through the unroute, and are then no longer the handler's to continue.
+  const opening = (route: Route) =>
+    sleep(1500)
+      .then(() => route.continue())
+      .catch(() => {});
+  // Parts are read from the bucket through their links (the route is the fallback).
+  const isPart = (url: URL) =>
+    url.origin === new URL(bucket.url).origin ||
+    url.pathname.startsWith('/api/diary/video/');
+  await page.route(isPart, opening);
   await tile.getByRole('button', { name: /^play video, / }).click();
   await tile.getByRole('status').waitFor();
   await entryShot(page, tile, name('opening'));
   const video = tile.locator('video');
-  await video.waitFor({ timeout: 30_000 });
-  await page.unroute('**/api/diary/video/**', opening);
+  // Opened: the status gives way to the video's first frame.
+  await tile.getByRole('status').waitFor({ state: 'detached', timeout: 30_000 });
+  await page.unroute(isPart, opening);
   await video.evaluate((el: HTMLVideoElement) => {
     const seen = { rose: false, ended: false, error: '' };
     (el as Watched).e2eSeen = seen;
@@ -2711,7 +2786,19 @@ async function videoRun(engine: Engine): Promise<void> {
     30_000
   ).catch(async (err: unknown) => {
     throw new Error(
-      `${String(err)}: ${JSON.stringify(await video.evaluate((el: Watched) => el.e2eSeen))}`
+      `${String(err)}: ${JSON.stringify(
+        await video.evaluate((el: Watched) => ({
+          ...el.e2eSeen,
+          time: el.currentTime,
+          duration: el.duration,
+          paused: el.paused,
+          ready: el.readyState,
+          buffered: Array.from({ length: el.buffered.length }, (_, i) => [
+            el.buffered.start(i),
+            el.buffered.end(i),
+          ]),
+        }))
+      )}`
     );
   });
   assert.equal(await video.evaluate((el: Watched) => el.e2eSeen?.rose), true);
@@ -2998,6 +3085,1409 @@ for (const engine of ['chrome', 'webkit'] as const)
     { skip: engine === 'webkit' && WEBKIT_MISSING, timeout: 300_000 },
     () => videoRun(engine)
   );
+
+/** Records one take of about `ms` on the record screen, from the open timeline; the entry it saved. */
+async function recordTake(
+  page: Page,
+  ms: number
+): Promise<{ id: string; score: number }> {
+  await page.getByRole('button', { name: 'record', exact: true }).click();
+  await stopButton(page).waitFor({ timeout: 15_000 });
+  await previewLive(page);
+  await sleep(ms);
+  await stopButton(page).click();
+  await page.waitForURL(`${origin}/`, { timeout: 60_000 });
+  return newestEntry();
+}
+
+/** A video entry opened by the owner: its reference, its whole file and its first frame. */
+type OpenedVideo = {
+  id: string;
+  /** The entry's place in the timeline (ms). */
+  at: number;
+  ref: DiaryVideoRef;
+  bytes: Buffer;
+  poster: Buffer | null;
+};
+
+/** The first video of the entry `id` (placed at `at`), opened from the store and the bucket. */
+async function openedVideo(
+  key: CryptoKey,
+  { id, score }: { id: string; score: number }
+): Promise<OpenedVideo> {
+  const [ref] = (await openedEntry(key, id)).video ?? [];
+  assert.ok(ref, `entry ${id} lists no video`);
+  let poster: Buffer | null = null;
+  if (ref.poster) {
+    const body = bucket.objects.get(`${BUCKET}/diary/photos/${ref.poster.id}`);
+    assert.ok(body, `poster ${ref.poster.id} is not in the bucket`);
+    poster = Buffer.from(
+      await openBytes(key, new Uint8Array(body), photoAad(ref.poster.id))
+    );
+  }
+  return { id, at: score, ref, bytes: await storedVideo(key, ref.parts), poster };
+}
+
+type Owner = { key: CryptoKey; proof: string };
+
+/** The headers the open page sends on a write: its origin and the manage proof. */
+const ownerHeaders = ({ proof }: Owner) => ({
+  Origin: origin,
+  [DIARY_PROOF_HEADER]: proof,
+});
+
+/** Seals `plain` under a new id and stores it as the owner's pending file, as the page does; the id. */
+async function putOwnerFile(
+  context: BrowserContext,
+  owner: Owner,
+  plain: Uint8Array<ArrayBuffer>,
+  aad: (id: string) => string,
+  query: Record<string, string>
+): Promise<string> {
+  const id = randomBytes(12).toString('base64url');
+  const res = await context.request.put(
+    `${origin}/api/diary/files/${id}?${new URLSearchParams(query)}`,
+    {
+      headers: { ...ownerHeaders(owner), 'Content-Type': 'application/octet-stream' },
+      data: Buffer.from(await sealBytes(owner.key, plain, aad(id))),
+    }
+  );
+  assert.equal(res.status(), 201, await res.text());
+  return id;
+}
+
+/**
+ * Stores `video.bytes` again as a new recorded entry at `video.at`, written as
+ * the owner from Node the way the record screen writes one: the file cut into
+ * `parts` consecutive slices of equal length (the last one shorter by the
+ * remainder), each sealed under its own id, its first frame too, then the
+ * entry that claims them. `video` may come from another engine's recording.
+ * `starts`, when given, is where each part starts instead (the first at 0).
+ */
+async function writeVideoEntry(
+  context: BrowserContext,
+  owner: Owner,
+  video: Pick<OpenedVideo, 'at' | 'bytes' | 'poster'> & {
+    ref: Omit<DiaryVideoRef, 'parts'>;
+  },
+  parts: number,
+  starts?: number[]
+): Promise<{ id: string; parts: string[] }> {
+  const { bytes, ref } = video;
+  assert.ok(bytes.length >= parts, `${bytes.length} bytes cannot make ${parts} parts`);
+  const size = Math.ceil(bytes.length / parts);
+  const from = starts ?? Array.from({ length: parts }, (_, i) => i * size);
+  assert.equal(from[0], 0);
+  assert.ok(from.every((at, i) => at < (from[i + 1] ?? bytes.length)));
+  const ids: string[] = [];
+  for (const [i, at] of from.entries())
+    ids.push(
+      await putOwnerFile(
+        context,
+        owner,
+        new Uint8Array(bytes.subarray(at, from[i + 1] ?? bytes.length)),
+        videoAad,
+        { t: ref.t }
+      )
+    );
+  assert.equal(ids.length, parts);
+  let poster: DiaryVideoRef['poster'];
+  if (video.poster && ref.poster) {
+    const { w, h } = ref.poster;
+    const id = await putOwnerFile(
+      context,
+      owner,
+      new Uint8Array(video.poster),
+      photoAad,
+      { t: 'image/jpeg', w: String(w), h: String(h) }
+    );
+    poster = { id, t: 'image/jpeg', w, h };
+  }
+  const entry: DiaryVideoRef = {
+    t: ref.t,
+    parts: ids,
+    ms: ref.ms,
+    w: ref.w,
+    h: ref.h,
+    ...(poster && { poster }),
+  };
+  const id = randomBytes(12).toString('base64url');
+  const sealed = await seal(
+    owner.key,
+    JSON.stringify({
+      v: 1,
+      text: '',
+      at: isoIn(video.at, ZONE),
+      via: 'record',
+      video: [entry],
+    }),
+    entryAad(id)
+  );
+  const res = await context.request.post(`${origin}/api/diary/entries`, {
+    headers: { ...ownerHeaders(owner), 'Content-Type': 'application/json' },
+    data: { id, ...sealed, a: video.at, files: poster ? [...ids, poster.id] : ids },
+  });
+  assert.equal(res.status(), 201, await res.text());
+  return { id, parts: ids };
+}
+
+/** Deletes the entry `id` as the owner. */
+async function deleteEntryAsOwner(
+  context: BrowserContext,
+  owner: Owner,
+  id: string
+): Promise<void> {
+  const res = await context.request.delete(`${origin}/api/diary/entries/${id}`, {
+    headers: ownerHeaders(owner),
+  });
+  assert.equal(res.status(), 200, await res.text());
+}
+
+// The delays production adds, measured on 2026-12-13 (docs: the playback
+// plan's "What was measured" table): one 4 MiB part read through the site's
+// function (India → Vercel's bom1 edge → the function in iad1 → R2 in APAC →
+// back) took 2.45 to 3.02 s, mean 2.83 s (`vercel logs requests`, V's own
+// play, 6 parts); a call to the function with no work 0.34 to 0.49 s warm
+// (curl, 5 tries); the same sealed part read straight from R2 0.26 s
+// (GetObject × 4). Injected with context.route.
+const VIA_SERVER_PART_MS = 2830;
+const API_CALL_MS = 450;
+const DIRECT_PART_MS = 260;
+/** Tap to first frame, at most, on home Wi-Fi. */
+const FIRST_FRAME_TARGET_MS = 2000;
+/** On since the direct reads landed (plan step 5); before them the timing was only printed. */
+const ASSERT_FIRST_FRAME = true;
+
+/** Holds every request in `context` that production makes slow by the time it takes there. */
+async function productionDelays(context: BrowserContext): Promise<void> {
+  const held = (ms: number) => (route: Route) => sleep(ms).then(() => route.continue());
+  const here = (url: URL, path: (p: string) => boolean) =>
+    url.origin === origin && path(url.pathname);
+  await context.route(
+    (url) => here(url, (p) => p.startsWith('/api/diary/video/')),
+    held(VIA_SERVER_PART_MS)
+  );
+  await context.route(
+    (url) => here(url, (p) => p === '/api/diary/files'),
+    held(API_CALL_MS)
+  );
+  await context.route(
+    (url) => here(url, (p) => p.startsWith('/api/diary/files/')),
+    (route) =>
+      route.request().method() === 'POST' ? held(API_CALL_MS)(route) : route.fallback()
+  );
+  // Registered after diaryPage's catch-all, so it runs first and lets the
+  // bucket's requests through (continue, not fallback).
+  await context.route(
+    (url) => url.origin === new URL(bucket.url).origin,
+    held(DIRECT_PART_MS)
+  );
+}
+
+type Timed = Window & {
+  __timing?: { frame: number; videos: number };
+  __timingClick?(): Promise<void>;
+};
+
+/**
+ * From the tap on `tile`'s play button to its video's first frame, and to the
+ * end of the last of `parts` arriving, read through the site or straight
+ * from the bucket, in ms. The tap and the frame are both timed on the page's
+ * real clock (its Date and performance.now are the installed clock's); the
+ * downloads in Node, from the moment the page reports the tap.
+ */
+async function timeFirstFrame(
+  page: Page,
+  tile: Locator,
+  parts: string[]
+): Promise<{ firstFrame: number; downloadEnd: number }> {
+  let tapped = 0;
+  await page.exposeFunction('__timingClick', () => {
+    tapped = Date.now();
+  });
+  const finished = new Map<string, number>();
+  const bucketOrigin = new URL(bucket.url).origin;
+  page.on('requestfinished', (req) => {
+    const url = new URL(req.url());
+    const part = parts.find((id) => url.pathname.endsWith(`/${id}`));
+    if (
+      part &&
+      req.method() === 'GET' &&
+      (url.origin === bucketOrigin ||
+        (url.origin === origin && url.pathname.startsWith('/api/diary/video/')))
+    )
+      finished.set(part, Date.now());
+  });
+  const button = tile.getByRole('button', { name: /^play video, / });
+  await button.evaluate((el) => {
+    const w = window as unknown as Timed;
+    const timing = { frame: -1, videos: 0 };
+    w.__timing = timing;
+    const group = el.closest('[role="group"]');
+    if (!group) throw new Error('the play button is in no tile');
+    el.addEventListener(
+      'click',
+      () => {
+        // A new event's timeStamp is the page's real now: performance.now
+        // is the installed clock's, Playwright's input events carry a
+        // timeStamp of their own, and the frame callback's `now` came out
+        // seconds before the tap in both engines.
+        const now = () => new Event('now').timeStamp;
+        const tap = now();
+        void w.__timingClick?.();
+        const at = () => {
+          if (timing.frame < 0) timing.frame = now() - tap;
+        };
+        const armed = new WeakSet<HTMLVideoElement>();
+        const arm = (v: HTMLVideoElement) => {
+          if (armed.has(v)) return;
+          armed.add(v);
+          timing.videos++;
+          if ('requestVideoFrameCallback' in v) v.requestVideoFrameCallback(at);
+          else
+            (v as HTMLVideoElement).addEventListener('loadeddata', at, {
+              once: true,
+            });
+        };
+        group.querySelectorAll('video').forEach(arm);
+        new MutationObserver(() => group.querySelectorAll('video').forEach(arm)).observe(
+          group,
+          { childList: true, subtree: true }
+        );
+      },
+      { capture: true, once: true }
+    );
+  });
+  await button.click();
+  let firstFrame = -1;
+  await until(
+    async () => {
+      firstFrame =
+        (await page.evaluate(() => (window as unknown as Timed).__timing?.frame)) ?? -1;
+      return firstFrame >= 0 && finished.size === parts.length;
+    },
+    () =>
+      `first frame ${tapped ? 'not shown' : 'never tapped'}, ${finished.size} of ${parts.length} parts read`,
+    120_000
+  ).catch(async (err: unknown) => {
+    throw new Error(
+      `${String(err)}: ${JSON.stringify(await page.evaluate(() => (window as unknown as Timed).__timing))}`
+    );
+  });
+  return { firstFrame, downloadEnd: Math.max(...finished.values()) - tapped };
+}
+
+/**
+ * Tap to first frame on a 3-part video, with production's delays injected:
+ * a take of about 12 s recorded on the record screen is stored again by the
+ * owner cut into 3 equal parts (the first entry deleted), and the new one is
+ * played at phone width. Prints `timing <engine> first-frame=<ms>
+ * download-end=<ms> parts=3`. Only with E2E_TIMING set
+ * (`npm run e2e:diary:timing`, after `npm run build`).
+ */
+async function timingRun(engine: Engine): Promise<void> {
+  const { context, page, errors } = await openVideoDiary(engine);
+  await unlock(page, errors, createButton(page));
+  const take = await recordTake(page, 12_000);
+  const owner = await ownerKey();
+  const recorded = await openedVideo(owner.key, take);
+  const written = await writeVideoEntry(context, owner, recorded, 3);
+  await deleteEntryAsOwner(context, owner, take.id);
+
+  await page.setViewportSize(PHONE);
+  await productionDelays(context);
+  await page.goto(`${origin}/`);
+  await unlock(page, errors);
+  await until(async () => (await videoGroups(page).count()) === 1, 'the 3-part video');
+  const tile = videoGroups(page).first();
+  if (recorded.poster) await drawn(tile.locator('img'));
+
+  const { firstFrame, downloadEnd } = await timeFirstFrame(page, tile, written.parts);
+  console.log(
+    `timing ${engine} first-frame=${Math.round(firstFrame)} download-end=${Math.round(downloadEnd)} parts=3`
+  );
+  if (ASSERT_FIRST_FRAME)
+    assert.ok(
+      firstFrame <= FIRST_FRAME_TARGET_MS,
+      `first frame after ${Math.round(firstFrame)} ms`
+    );
+  await context.close();
+}
+
+for (const engine of ['chrome', 'webkit'] as const)
+  test(
+    `timing: tap to first frame, ${engine}`,
+    {
+      skip: !process.env.E2E_TIMING || (engine === 'webkit' && WEBKIT_MISSING),
+      timeout: 300_000,
+    },
+    () => timingRun(engine)
+  );
+
+// The stream player (plan step 4): a sealed video plays from its first part,
+// scrubs to any part, and keeps its true length whichever engine recorded it.
+// Every case plays a take recorded once per engine on the real record screen,
+// stored again by the owner from Node cut into 6 equal parts.
+
+const STREAM_PARTS = 6;
+const engineName = (engine: Engine) => (engine === 'chrome' ? 'Chrome' : 'WebKit');
+const COULD_NOT_OPEN = "(couldn't open this video)";
+
+/** A recorded video as writeVideoEntry stores it again. */
+type Recording = Pick<OpenedVideo, 'at' | 'bytes' | 'poster'> & {
+  ref: Omit<DiaryVideoRef, 'parts'>;
+};
+
+const recordings = new Map<string, Promise<Recording>>();
+/** A camera at full HD, the size the recorder asks for from plan step 8 on. */
+const HD_1080 = { width: 1920, height: 1080 };
+
+/**
+ * A take of about 26 s for the cases that time parts. Chrome's fake camera
+ * cuts a keyframe, and so a fragment, every 5 s: in a 12 s take cut into 6
+ * parts the first fragment runs into the third part, and the one a seek to
+ * 0.9 lands in starts on the boundary of the last two. At 26 s the first
+ * fragment ends inside the second part, and the one at 20 s, which a seek to
+ * 23.4 s needs, starts inside the fifth.
+ */
+const LONG_TAKE_MS = 26_000;
+
+/** A take of about `ms` (12 s) recorded on `engine`'s record screen (from `camera`, when given), once per run. */
+function recordingIn(
+  engine: Engine,
+  {
+    camera,
+    ms = 12_000,
+  }: { camera?: { width: number; height: number }; ms?: number } = {}
+): Promise<Recording> {
+  const key = `${engine} ${camera ? `${camera.width}x${camera.height}` : 'own camera'} ${ms}`;
+  let made = recordings.get(key);
+  if (!made) {
+    made = (async () => {
+      const { context, page, errors } = await openVideoDiary(engine, camera);
+      try {
+        await unlock(page, errors, createButton(page));
+        const take = await recordTake(page, ms);
+        return await openedVideo((await ownerKey()).key, take);
+      } finally {
+        await context.close();
+      }
+    })();
+    recordings.set(key, made);
+  }
+  return made;
+}
+
+/** The boxes in `b[from, to)`: their type, where their body starts, where they end. */
+function* mp4Boxes(
+  b: Buffer,
+  from = 0,
+  to = b.length
+): Generator<[type: string, body: number, end: number]> {
+  for (let at = from; at + 8 <= to;) {
+    let size = b.readUInt32BE(at);
+    let head = 8;
+    if (size === 1) {
+      size = Number(b.readBigUInt64BE(at + 8));
+      head = 16;
+    } else if (size === 0) size = to - at;
+    if (size < head) throw new Error(`a box of ${size} bytes at ${at}`);
+    yield [b.toString('latin1', at + 4, at + 8), at + head, at + size];
+    at += size;
+  }
+}
+
+/**
+ * A fragmented MP4 as the system WebKit writes it (measured 2026-12-13 on
+ * macOS 26.4, plan "What the recorder really produces"): every fragment's
+ * decode time counted from the machine's uptime, about 389 000 s, where
+ * Playwright's WebKit build starts at 0. Each `tfdt` moves by `seconds` in
+ * its own track's timescale.
+ */
+function fromUptime(fmp4: Buffer, seconds = 389_000): Buffer {
+  const b = Buffer.from(fmp4);
+  const scale = new Map<number, number>();
+  const inside = (body: number, end: number, type: string) =>
+    [...mp4Boxes(b, body, end)].filter(([t]) => t === type);
+  for (const [type, body, end] of mp4Boxes(b)) {
+    if (type === 'moov')
+      for (const [, trak, trakEnd] of inside(body, end, 'trak')) {
+        const [[, tkhd]] = inside(trak, trakEnd, 'tkhd');
+        const [[, mdia, mdiaEnd]] = inside(trak, trakEnd, 'mdia');
+        const [[, mdhd]] = inside(mdia, mdiaEnd, 'mdhd');
+        const id = b.readUInt32BE(tkhd + (b[tkhd] === 1 ? 20 : 12));
+        scale.set(id, b.readUInt32BE(mdhd + (b[mdhd] === 1 ? 20 : 12)));
+      }
+    if (type !== 'moof') continue;
+    for (const [, traf, trafEnd] of inside(body, end, 'traf')) {
+      const [[, tfhd]] = inside(traf, trafEnd, 'tfhd');
+      const [[, tfdt]] = inside(traf, trafEnd, 'tfdt');
+      const timescale = scale.get(b.readUInt32BE(tfhd + 4));
+      assert.ok(timescale, 'a fragment of a track the file does not list');
+      const shift = BigInt(seconds) * BigInt(timescale);
+      assert.equal(b[tfdt], 1, 'a 32-bit tfdt cannot hold an uptime');
+      b.writeBigUInt64BE(b.readBigUInt64BE(tfdt + 4) + shift, tfdt + 4);
+    }
+  }
+  return b;
+}
+
+/** A request the page made for one of the video's parts (index `i`), on Node's clock. */
+type PartAsked = { i: number; at: number; done: number | null };
+
+/** Every request `page` makes for one of `ids`, from any origin, in order. */
+function partsAsked(page: Page, ids: string[]): PartAsked[] {
+  const asked: PartAsked[] = [];
+  const open = new Map<PageRequest, PartAsked>();
+  page.on('request', (req) => {
+    const { pathname } = new URL(req.url());
+    const i = ids.findIndex((id) => pathname.endsWith(`/${id}`));
+    if (i < 0 || req.method() !== 'GET') return;
+    const part = { i, at: Date.now(), done: null };
+    asked.push(part);
+    open.set(req, part);
+  });
+  page.on('requestfinished', (req) => {
+    const part = open.get(req);
+    if (part) part.done = Date.now();
+  });
+  return asked;
+}
+
+/** Answers every request in `context` for one of `ids` (from any origin) with `answer(index, route)`. */
+async function routeParts(
+  context: BrowserContext,
+  ids: string[],
+  answer: (i: number, route: Route) => Promise<void>
+): Promise<void> {
+  const index = (url: URL) => ids.findIndex((id) => url.pathname.endsWith(`/${id}`));
+  await context.route(
+    (url) => index(url) >= 0,
+    (route) => answer(index(new URL(route.request().url())), route)
+  );
+}
+
+/**
+ * Lets a part's request through after `ms`. The page may have dropped it
+ * meanwhile (a closed player aborts its reads), and then there is nothing
+ * left to let through.
+ */
+const partAfter = (ms: number) => (_: number, route: Route) =>
+  sleep(ms)
+    .then(() => route.continue())
+    .catch(() => {});
+
+type TileWatch = {
+  /** The first frame shown: its media time, the length then, and its width. */
+  frame: { time: number; duration: number; width: number } | null;
+  /** At loadedmetadata, when the controls first show a length: that length and the time. */
+  meta: { duration: number; time: number } | null;
+  rose: boolean;
+  ended: boolean;
+  error: string;
+};
+type Watching = Window & { __e2eTile?: TileWatch; __e2eFrame?(): Promise<void> };
+/** Per page, where its one `__e2eFrame` binding reports to: the tile watched last. */
+const frameHooks = new WeakMap<Page, { resolve: (at: number) => void }>();
+
+/**
+ * Starts watching the video in `tile`, the one there and any that comes: its
+ * first frame (a frame callback, else loadeddata), its time rising, its end,
+ * a media error. `frame` resolves with Node's clock when the first frame shows.
+ */
+async function watchTile(page: Page, tile: Locator): Promise<{ frame: Promise<number> }> {
+  const { promise, resolve } = Promise.withResolvers<number>();
+  let hook = frameHooks.get(page);
+  if (!hook) {
+    const made = { resolve };
+    frameHooks.set(page, (hook = made));
+    await page.exposeFunction('__e2eFrame', () => made.resolve(Date.now()));
+  }
+  hook.resolve = resolve;
+  await tile.evaluate((group) => {
+    const w = window as unknown as Watching;
+    const seen: TileWatch = {
+      frame: null,
+      meta: null,
+      rose: false,
+      ended: false,
+      error: '',
+    };
+    w.__e2eTile = seen;
+    const armed = new WeakSet<HTMLVideoElement>();
+    const arm = (v: HTMLVideoElement) => {
+      if (armed.has(v)) return;
+      armed.add(v);
+      const shown = (time: number) => {
+        if (seen.frame) return;
+        seen.frame = { time, duration: v.duration, width: v.videoWidth };
+        void w.__e2eFrame?.();
+      };
+      if ('requestVideoFrameCallback' in v)
+        v.requestVideoFrameCallback((_, meta) => shown(meta.mediaTime));
+      else
+        (v as HTMLVideoElement).addEventListener(
+          'loadeddata',
+          () => shown((v as HTMLVideoElement).currentTime),
+          { once: true }
+        );
+      v.addEventListener(
+        'loadedmetadata',
+        () => (seen.meta ??= { duration: v.duration, time: v.currentTime })
+      );
+      v.addEventListener('timeupdate', () => (seen.rose ||= v.currentTime > 0));
+      v.addEventListener('ended', () => (seen.ended = true));
+      v.addEventListener(
+        'error',
+        () => (seen.error = `media error ${v.error?.code} ${v.error?.message}`)
+      );
+    };
+    group.querySelectorAll('video').forEach(arm);
+    new MutationObserver(() => group.querySelectorAll('video').forEach(arm)).observe(
+      group,
+      { childList: true, subtree: true }
+    );
+  });
+  return { frame: promise };
+}
+
+const tileSeen = (page: Page) =>
+  page.evaluate(() => {
+    const seen = (window as unknown as Watching).__e2eTile;
+    if (!seen) throw new Error('the tile is not watched');
+    return seen;
+  });
+
+const playButton = (tile: Locator) => tile.getByRole('button', { name: /^play video, / });
+
+type Streamed = {
+  context: BrowserContext;
+  page: Page;
+  errors: string[];
+  tile: Locator;
+  parts: string[];
+  asked: PartAsked[];
+  /** Node's clock when the tile's video first shows a frame. */
+  frame: Promise<number>;
+};
+
+/**
+ * An empty diary in `engine` holding `video` alone, stored as `parts` parts
+ * by the owner from Node; reloaded and unlocked, its tile watched, nothing
+ * tapped yet. `answer` answers each part's request (default: at once).
+ */
+async function streamDiary(
+  engine: Engine,
+  video: Recording,
+  answer?: (i: number, route: Route) => Promise<void>,
+  /** Where each part starts, when not cut into equal parts. */
+  starts?: number[]
+): Promise<Streamed> {
+  const { context, page, errors } = await openVideoDiary(engine);
+  await unlock(page, errors, createButton(page));
+  const written = await writeVideoEntry(
+    context,
+    await ownerKey(),
+    video,
+    starts?.length ?? STREAM_PARTS,
+    starts
+  );
+  if (answer) await routeParts(context, written.parts, answer);
+  const asked = partsAsked(page, written.parts);
+  await page.goto(`${origin}/`);
+  await unlock(page, errors);
+  await until(async () => (await videoGroups(page).count()) === 1, 'the video');
+  const tile = videoGroups(page).first();
+  const { frame } = await watchTile(page, tile);
+  return { context, page, errors, tile, parts: written.parts, asked, frame };
+}
+
+/** What a stream case saw, for its failure messages. */
+async function streamState(s: Streamed): Promise<string> {
+  return JSON.stringify({
+    seen: await tileSeen(s.page).catch(String),
+    asked: s.asked.map((a) => a.i),
+    tile: await s.tile.innerText().catch(String),
+  });
+}
+
+/** Waits for the tile's first frame; Node's clock then. */
+async function firstFrame(s: Streamed, ms = 60_000): Promise<number> {
+  let shown = false;
+  void s.frame.then(() => (shown = true));
+  await until(async () => shown, 'no first frame', ms).catch(async (err: unknown) => {
+    throw new Error(`${String(err)}: ${await streamState(s)}`);
+  });
+  return s.frame;
+}
+
+/** Plays the tile's video (already tapped) to its end with a picture; what the tile saw. */
+async function toTheEnd(s: Streamed, what: string): Promise<TileWatch> {
+  let last = '';
+  await until(
+    async () => {
+      const seen = await tileSeen(s.page);
+      last = JSON.stringify({ seen, asked: s.asked.map((a) => a.i) });
+      return seen.ended || seen.error !== '';
+    },
+    () => `${what} did not play to its end: ${last}`,
+    90_000
+  );
+  const seen = await tileSeen(s.page);
+  assert.equal(seen.error, '', what);
+  assert.ok(seen.rose, `${what}: its time never moved`);
+  assert.ok(seen.frame && seen.frame.width > 0, `${what}: no picture`);
+  return seen;
+}
+
+/** Pauses the tile's video, seeks it to `target` s and waits until a frame there shows. */
+async function seekShows(s: Streamed, target: number): Promise<void> {
+  const v = s.tile.locator('video');
+  await v.evaluate((el: HTMLVideoElement, to: number) => {
+    el.pause();
+    el.currentTime = to;
+  }, target);
+  let at = '';
+  await until(
+    async () => {
+      const state = await v.evaluate((el: HTMLVideoElement) => ({
+        seeking: el.seeking,
+        ready: el.readyState,
+        time: el.currentTime,
+        buffered: Array.from({ length: el.buffered.length }, (_, i) => [
+          el.buffered.start(i),
+          el.buffered.end(i),
+        ]),
+      }));
+      at = JSON.stringify(state);
+      return !state.seeking && state.ready >= 2;
+    },
+    () => `no frame at ${target} s: ${at}`,
+    30_000
+  ).catch(async (err: unknown) => {
+    throw new Error(`${String(err)}: ${await streamState(s)}`);
+  });
+  near(await v.evaluate((el: HTMLVideoElement) => el.currentTime), target, 'shown at');
+}
+
+/**
+ * Every fragment of `bytes` that carries video: where it starts in the file,
+ * and its time in seconds from the first one (the moment the player shows).
+ */
+function videoFragments(bytes: Buffer): { at: number; time: number }[] {
+  const init = readInit(bytes);
+  assert.ok(init, 'not a fragmented MP4');
+  const out: { at: number; time: number }[] = [];
+  let base: number | null = null;
+  for (let at = fragmentStart(bytes); at >= 0; at = fragmentStart(bytes, at + 8)) {
+    const time = fragmentTime(bytes, at, init.video, init.timescale);
+    if (time === null) continue;
+    base ??= time;
+    out.push({ at, time: time - base });
+  }
+  return out;
+}
+
+/** A file read the page saw refused, from the route or the bucket, as the page's errors list it. */
+const refusedRead = new RegExp(
+  `^\\d{3} GET /(?:api/diary/|${BUCKET}/diary/photos/)|status of \\d{3}`
+);
+
+/** Only the refused requests a case provoked are in the page's errors; then the context closes. */
+async function streamDone(s: Streamed): Promise<void> {
+  assert.deepEqual(
+    s.errors.filter((e) => !refusedRead.test(e)),
+    []
+  );
+  await s.context.close();
+}
+
+/** Within `slack` s of `seconds`. */
+function near(seconds: number, expected: number, what: string, slack = 0.5): void {
+  assert.ok(
+    Math.abs(seconds - expected) <= slack,
+    `${what}: ${seconds} s, expected ${expected} s ± ${slack}`
+  );
+}
+
+/** The sessionStorage key mediaSourceFaults reads: which fault to make, when set. */
+const MSE_FAULT_KEY = 'e2e-mse-fault';
+/** Ways Media Source may refuse a file a browser claimed it could play (an iPhone's, untested). */
+const MSE_FAULTS = [
+  'adding its source buffer throws',
+  'its first append is refused',
+  'the source never opens',
+  'the element errs before the first frame',
+] as const;
+
+/**
+ * An init script: makes Media Source fail as the sessionStorage key
+ * MSE_FAULT_KEY names (one of MSE_FAULTS), checked at each call, so a page
+ * without the key is untouched. The whole-file path does not use Media Source.
+ */
+function mediaSourceFaults(): void {
+  const fault = () => sessionStorage.getItem('e2e-mse-fault');
+  const add = MediaSource.prototype.addSourceBuffer;
+  MediaSource.prototype.addSourceBuffer = function (this: MediaSource, type: string) {
+    if (fault() === 'adding its source buffer throws')
+      throw new DOMException('e2e', 'NotSupportedError');
+    return add.call(this, type);
+  };
+  const append = SourceBuffer.prototype.appendBuffer;
+  let appends = 0;
+  SourceBuffer.prototype.appendBuffer = function (
+    this: SourceBuffer,
+    data: BufferSource
+  ) {
+    appends++;
+    if (fault() === 'its first append is refused' && appends === 1)
+      // A media segment before any init segment: the parser refuses it.
+      return append.call(this, new Uint8Array([0, 0, 0, 8, 0x6d, 0x6f, 0x6f, 0x66]));
+    append.call(this, data);
+    if (fault() === 'the element errs before the first frame' && appends === 1)
+      for (const v of document.querySelectorAll('video'))
+        if (v.src.startsWith('blob:')) v.dispatchEvent(new Event('error'));
+  };
+  const listen = EventTarget.prototype.addEventListener;
+  EventTarget.prototype.addEventListener = function (
+    this: EventTarget,
+    ...args: Parameters<EventTarget['addEventListener']>
+  ) {
+    if (
+      args[0] === 'sourceopen' &&
+      this instanceof MediaSource &&
+      fault() === 'the source never opens'
+    )
+      return;
+    listen.apply(this, args);
+  };
+  const state = Object.getOwnPropertyDescriptor(MediaSource.prototype, 'readyState')!;
+  Object.defineProperty(MediaSource.prototype, 'readyState', {
+    ...state,
+    get(this: MediaSource) {
+      return fault() === 'the source never opens' ? 'closed' : state.get!.call(this);
+    },
+  });
+}
+
+for (const engine of ['chrome', 'webkit'] as const) {
+  const skip = engine === 'webkit' && WEBKIT_MISSING;
+  const name = engineName(engine);
+
+  test(
+    `stream: a 6-part video shows its first frame before its third part has arrived, in ${name}`,
+    { skip, timeout: 300_000 },
+    async () => {
+      const video = await recordingIn(engine, { ms: LONG_TAKE_MS });
+      const s = await streamDiary(engine, video, partAfter(1500));
+      const tapped = Date.now();
+      await playButton(s.tile).click();
+      const shown = await firstFrame(s);
+      const third = s.asked.find((a) => a.i === 2 && a.done !== null);
+      assert.ok(
+        !third?.done || shown < third.done,
+        `first frame ${shown - tapped} ms after the tap, the third part arrived after ${(third?.done ?? 0) - tapped} ms`
+      );
+      await streamDone(s);
+    }
+  );
+
+  test(
+    `stream: a 6-part video plays to its end with its picture, at its true length, in ${name}`,
+    { skip, timeout: 300_000 },
+    async () => {
+      const video = await recordingIn(engine);
+      const s = await streamDiary(engine, video);
+      await playButton(s.tile).click();
+      const seen = await toTheEnd(s, 'the 6-part video');
+      near(
+        seen.meta?.duration ?? NaN,
+        video.ref.ms / 1000,
+        'its length when first known'
+      );
+      near(
+        seen.frame?.duration ?? NaN,
+        video.ref.ms / 1000,
+        'its length at the first frame'
+      );
+      near(
+        await s.tile.locator('video').evaluate((v: HTMLVideoElement) => v.duration),
+        video.ref.ms / 1000,
+        'its length at the end'
+      );
+      await streamDone(s);
+    }
+  );
+
+  test(
+    `stream: seeking to 0.9 of a 6-part video shows that moment without reading every part, in ${name}`,
+    { skip, timeout: 300_000 },
+    async () => {
+      const video = await recordingIn(engine, { ms: LONG_TAKE_MS });
+      const s = await streamDiary(engine, video, partAfter(1500));
+      await playButton(s.tile).click();
+      await firstFrame(s);
+      const duration = await s.tile
+        .locator('video')
+        .evaluate((el: HTMLVideoElement) => el.duration);
+      near(duration, video.ref.ms / 1000, 'its length');
+      const target = 0.9 * duration;
+      await seekShows(s, target);
+      // Long enough for any part read after the seek to show up (each takes 1.5 s).
+      await sleep(3000);
+      const read = new Set(s.asked.map((a) => a.i));
+      assert.ok(
+        read.size < STREAM_PARTS,
+        `parts read for a seek to ${target} s: ${[...read].sort().join(', ')}`
+      );
+      await streamDone(s);
+    }
+  );
+
+  test(
+    `stream: a seek just before the first fragment of a part not yet read shows that moment, in ${name}`,
+    { skip: WEBKIT_MISSING, timeout: 300_000 },
+    async () => {
+      // The moment sought is 0.15 s before a fragment F, late enough that
+      // the player's guess by length is the last part; the last part starts
+      // 16 bytes before F (inside the fragment before it), so its first
+      // fragment is F, which starts just after the moment but close enough
+      // to pass for joined to it. The moment itself is in the part before.
+      // WebKit's short fragments give such an F.
+      const video = await recordingIn('webkit');
+      const late = ((STREAM_PARTS - 1) / STREAM_PARTS) * (video.ref.ms / 1000);
+      const f = videoFragments(video.bytes).find((x) => x.time - 0.15 >= late + 0.05);
+      assert.ok(f, `no fragment starts after ${late} s`);
+      const head = f.at - 16;
+      const size = Math.ceil(head / (STREAM_PARTS - 1));
+      const starts = [
+        ...Array.from({ length: STREAM_PARTS - 1 }, (_, i) => i * size),
+        head,
+      ];
+      const s = await streamDiary(engine, video, partAfter(1500), starts);
+      await playButton(s.tile).click();
+      await firstFrame(s);
+      await seekShows(s, f.time - 0.15);
+      await streamDone(s);
+    }
+  );
+
+  test(
+    `stream: a part answering 503 is tried three times, then "couldn't open this video" and try again plays it, in ${name}`,
+    { skip, timeout: 300_000 },
+    async () => {
+      const video = await recordingIn(engine);
+      let failing = true;
+      const s = await streamDiary(engine, video, (i, route) =>
+        i === 3 && failing ? refuseRead(route, 503) : partAfter(300)(i, route)
+      );
+      await playButton(s.tile).click();
+      await s.tile
+        .getByText(COULD_NOT_OPEN, { exact: true })
+        .waitFor({ timeout: 60_000 })
+        .catch(async (err: unknown) => {
+          throw new Error(`no failed tile: ${await streamState(s)}`, { cause: err });
+        });
+      const seen = await tileSeen(s.page);
+      assert.ok(seen.rose, `it failed before playing: ${await streamState(s)}`);
+      assert.ok(
+        s.asked.filter((a) => a.i === 3).length >= 3,
+        `the failing part was asked for ${s.asked.filter((a) => a.i === 3).length} times`
+      );
+      failing = false;
+      await s.page.evaluate(() => {
+        const w = window as unknown as Watching;
+        if (w.__e2eTile) Object.assign(w.__e2eTile, { ended: false, error: '' });
+      });
+      await s.tile.getByRole('button', { name: 'try again' }).click();
+      await toTheEnd(s, 'the video after try again');
+      await streamDone(s);
+    }
+  );
+
+  test(
+    `stream: a part answering 404 ends in "couldn't open this video", in ${name}`,
+    { skip, timeout: 300_000 },
+    async () => {
+      const video = await recordingIn(engine);
+      const s = await streamDiary(engine, video, (i, route) =>
+        i === 2 ? refuseRead(route, 404) : partAfter(300)(i, route)
+      );
+      await playButton(s.tile).click();
+      await s.tile
+        .getByText(COULD_NOT_OPEN, { exact: true })
+        .waitFor({ timeout: 60_000 });
+      await s.tile.getByRole('button', { name: 'try again' }).waitFor();
+      await streamDone(s);
+    }
+  );
+
+  for (const how of ['the session revoked', 'lock'] as const)
+    test(
+      `stream: ${how} mid-play shows the unlock, takes the source away and reads no more parts, in ${name}`,
+      { skip, timeout: 300_000 },
+      async () => {
+        const video = await recordingIn(engine);
+        const s = await streamDiary(engine, video, partAfter(1500));
+        await playButton(s.tile).click();
+        await firstFrame(s);
+        const el = await s.tile.locator('video').elementHandle();
+        assert.ok(el);
+        if (how === 'lock')
+          await s.page.getByRole('button', { name: 'lock', exact: true }).click();
+        // Ends every session (lib/webauthn/store.ts, revokeSessions). The
+        // parts are read from the bucket through links that work for 5
+        // minutes (FILE_LINK_SEC), so the playing tile asks the server
+        // whether the session still holds every 30 s, moved forward here on
+        // the page's clock.
+        else {
+          await local.raw.send(['INCR', 'ks:session:epoch']);
+          await s.page.clock.fastForward('00:30');
+        }
+        await unlockButton(s.page)
+          .waitFor({ timeout: 30_000 })
+          .catch(async (err: unknown) => {
+            throw new Error(`no unlock: ${await streamState(s)}`, { cause: err });
+          });
+        const locked = Date.now();
+        assert.deepEqual(
+          await el.evaluate((v: HTMLVideoElement) => ({
+            src: v.getAttribute('src'),
+            paused: v.paused,
+          })),
+          { src: null, paused: true }
+        );
+        await sleep(3000);
+        assert.deepEqual(
+          s.asked.filter((a) => a.at > locked).map((a) => a.i),
+          [],
+          'parts read after the lock'
+        );
+        await streamDone(s);
+      }
+    );
+
+  test(
+    `stream: a WebM and a single-part plain MP4 still play through the whole-file path, in ${name}`,
+    { skip, timeout: 300_000 },
+    async (t) => {
+      const video = await recordingIn(engine);
+      const webm = (await audioFixtures()).webmVideo.bytes;
+      const plain = plainMp4(video.bytes);
+      if (AVCONVERT_MISSING) t.diagnostic(AVCONVERT_MISSING);
+      const { context, page, errors } = await openVideoDiary(engine);
+      await unlock(page, errors, createButton(page));
+      const owner = await ownerKey();
+      const files: [string, Buffer, DiaryVideoRef['t'], number][] = [
+        ['the WebM', Buffer.from(webm), 'video/webm', Date.now() - 60_000],
+      ];
+      if (plain) files.push(['the plain MP4', plain, 'video/mp4', Date.now() - 180_000]);
+      const asked = new Map<string, PartAsked[]>();
+      for (const [what, bytes, type, at] of files) {
+        const { parts } = await writeVideoEntry(
+          context,
+          owner,
+          { at, bytes, poster: null, ref: { t: type, ms: 0, w: 0, h: 0 } },
+          1
+        );
+        asked.set(what, partsAsked(page, parts));
+      }
+      await page.goto(`${origin}/`);
+      await unlock(page, errors);
+      await until(
+        async () => (await videoGroups(page).count()) === files.length,
+        'the single-part videos'
+      );
+      for (const [what, , , at] of files) {
+        const tile = page.getByRole('group', {
+          name: `video, ${formatTime(at, ZONE)} entry`,
+          exact: true,
+        });
+        await tile.waitFor();
+        const s: Streamed = {
+          context,
+          page,
+          errors,
+          tile,
+          parts: [],
+          asked: [],
+          frame: (await watchTile(page, tile)).frame,
+        };
+        await playButton(tile).click();
+        await toTheEnd(s, what);
+        assert.ok(
+          Number.isFinite(
+            await tile.locator('video').evaluate((v: HTMLVideoElement) => v.duration)
+          ),
+          `${what} never learned its length`
+        );
+        // A plain MP4 is tried as a stream first: the part read for that is
+        // the one played, not read a second time.
+        assert.equal(asked.get(what)?.length, 1, `${what} was read more than once`);
+      }
+      await streamDone({ context, errors } as Streamed);
+    }
+  );
+
+  for (const fault of MSE_FAULTS)
+    test(
+      `stream: when ${fault}, the whole-file path plays the video, each part read once, in ${name}`,
+      { skip, timeout: 300_000 },
+      async () => {
+        const video = await recordingIn(engine);
+        const s = await streamDiary(engine, video);
+        await s.context.addInitScript(mediaSourceFaults);
+        // Nothing of the first load left in flight: WebKit logs a read the
+        // reload cuts off as a failed fetch.
+        await s.page.waitForLoadState('networkidle');
+        await s.page.evaluate(([k, v]) => sessionStorage.setItem(k, v), [
+          MSE_FAULT_KEY,
+          fault,
+        ] as const);
+        await s.page.reload();
+        await unlock(s.page, s.errors);
+        const tile = videoGroups(s.page).first();
+        const asked = partsAsked(s.page, s.parts);
+        const played = {
+          ...s,
+          tile,
+          asked,
+          frame: (await watchTile(s.page, tile)).frame,
+        };
+        await playButton(tile).click();
+        const failed = tile.getByText(COULD_NOT_OPEN, { exact: true });
+        await until(
+          async () => (await tileSeen(s.page)).ended || (await failed.isVisible()),
+          'neither played nor failed',
+          30_000
+        ).catch(async (err: unknown) => {
+          throw new Error(`${String(err)}: ${await streamState(played)}`);
+        });
+        assert.ok(!(await failed.isVisible()), `it failed: ${await streamState(played)}`);
+        // The fault's own error event (no MediaError behind it) is not the Blob's.
+        await s.page.evaluate(() => {
+          const seen = (window as unknown as Watching).__e2eTile;
+          if (seen?.error === 'media error undefined undefined') seen.error = '';
+        });
+        await toTheEnd(played, `the video when ${fault}`);
+        assert.deepEqual(
+          asked.map((a) => a.i).sort(),
+          s.parts.map((_, i) => i),
+          'each part read once'
+        );
+        await streamDone(played);
+      }
+    );
+
+  test(
+    `stream: played to its end, sought back into a stretch it skipped and dragged to the very end, it ends again, in ${name}`,
+    { skip, timeout: 300_000 },
+    async () => {
+      const video = await recordingIn(engine, { ms: LONG_TAKE_MS });
+      const s = await streamDiary(engine, video, partAfter(1500));
+      await playButton(s.tile).click();
+      await firstFrame(s);
+      const v = s.tile.locator('video');
+      const duration = await v.evaluate((el: HTMLVideoElement) => el.duration);
+      await seekShows(s, 0.9 * duration);
+      const ended = async (what: string) => {
+        await until(async () => (await tileSeen(s.page)).ended, what, 20_000).catch(
+          async (err: unknown) => {
+            const at = await v.evaluate((el: HTMLVideoElement) => ({
+              time: el.currentTime,
+              duration: el.duration,
+              ready: el.readyState,
+              buffered: Array.from({ length: el.buffered.length }, (_, i) => [
+                el.buffered.start(i),
+                el.buffered.end(i),
+              ]),
+            }));
+            throw new Error(
+              `${String(err)} ${JSON.stringify(at)}: ${await streamState(s)}`
+            );
+          }
+        );
+        await s.page.evaluate(() => {
+          const w = window as unknown as Watching;
+          if (w.__e2eTile) w.__e2eTile.ended = false;
+        });
+      };
+      await v.evaluate((el: HTMLVideoElement) => void el.play());
+      await ended('it did not play to its end after the seek');
+      const back = 0.5 * duration;
+      assert.ok(
+        await v.evaluate(
+          (el: HTMLVideoElement, at: number) =>
+            !Array.from({ length: el.buffered.length }, (_, i) => i).some(
+              (i) => el.buffered.start(i) <= at && at < el.buffered.end(i)
+            ),
+          back
+        ),
+        `${back} s was buffered before the seek back: ${await streamState(s)}`
+      );
+      await seekShows(s, back);
+      // Playing first: play() on an element that has ended starts it over.
+      await v.evaluate((el: HTMLVideoElement) => {
+        void el.play();
+        el.currentTime = el.duration;
+      });
+      await ended('dragged to the very end, it did not end');
+      await streamDone(s);
+    }
+  );
+
+  // A WebKit take's first range starts about 20 ms in. Seeking there before
+  // the first frame showed, with the tap's play() still pending, left WebKit
+  // "playing" with its clock stopped (readyState 4, all of it buffered, time
+  // never moving) in 8 of 20 and 2 of 10 starts on 2026-12-13; with the bug,
+  // ten starts in a row all move about once in a hundred runs.
+  test(
+    `stream: a WebKit take starts moving on each of ten taps, in ${name}`,
+    { skip: WEBKIT_MISSING, timeout: 300_000 },
+    async () => {
+      const s = await streamDiary(
+        engine,
+        await recordingIn('webkit'),
+        partAfter(500),
+        [0]
+      );
+      const video = s.tile.locator('video');
+      for (let tap = 1; tap <= 10; tap++) {
+        if (tap > 1) {
+          await s.page.reload();
+          await unlock(s.page, s.errors);
+        }
+        await playButton(s.tile).click();
+        let state = '';
+        await until(
+          async () => {
+            const now = await video.evaluate((el: HTMLVideoElement) => ({
+              time: el.currentTime,
+              paused: el.paused,
+              ready: el.readyState,
+              buffered: Array.from({ length: el.buffered.length }, (_, i) => [
+                el.buffered.start(i),
+                el.buffered.end(i),
+              ]),
+            }));
+            state = JSON.stringify(now);
+            return now.time > 1;
+          },
+          () => `tap ${tap}: the video never moved past 1 s: ${state}`,
+          15_000
+        );
+      }
+      await streamDone(s);
+    }
+  );
+}
+
+// The wrong length, both ways, as measured on 2026-12-13: a file the system
+// WebKit recorded (its times counted from the machine's uptime) showed in
+// Chrome as 389 069 s long, starting at 389 057 s; a 1080p H.264 High file
+// Chrome recorded did not open in WebKit at all, or over ranges as 3.6 to 4 s.
+const crossings = [
+  {
+    from: 'webkit',
+    to: 'chrome',
+    what: 'with its times from the uptime, as the system WebKit writes them',
+    video: async () => {
+      const take = await recordingIn('webkit');
+      return { ...take, bytes: fromUptime(take.bytes) };
+    },
+  },
+  {
+    from: 'chrome',
+    to: 'webkit',
+    what: 'at 1080p',
+    video: async () => {
+      const take = await recordingIn('chrome', { camera: HD_1080 });
+      assert.equal(`${take.ref.w}x${take.ref.h}`, '1920x1080');
+      return take;
+    },
+  },
+] as const;
+
+for (const { from, to, what, video: made } of crossings)
+  test(
+    `stream: a video recorded in ${engineName(from)} ${what} plays in ${engineName(to)} at its true length, from its start`,
+    { skip: WEBKIT_MISSING, timeout: 300_000 },
+    async () => {
+      const video = await made();
+      const s = await streamDiary(to, video);
+      await playButton(s.tile).click();
+      await firstFrame(s);
+      const { frame, meta } = await tileSeen(s.page);
+      assert.ok(frame && meta);
+      // From the moment the controls show a length, and at the first frame.
+      near(meta.duration, video.ref.ms / 1000, 'its length when first known');
+      near(frame.duration, video.ref.ms / 1000, 'its length at the first frame');
+      assert.ok(meta.time < 1, `it is placed at ${meta.time} s`);
+      assert.ok(frame.time < 1, `it starts at ${frame.time} s`);
+      await toTheEnd(s, `the ${engineName(from)} recording`);
+      await streamDone(s);
+    }
+  );
+
+// Direct reads (plan step 5): the page reads sealed files straight from the
+// bucket through read links the server signs, from each file's own route
+// when the bucket refuses a link, and asks for fresh links after a lock.
+
+const PHOTO_AND_TONE = 'a photo and a tone';
+
+for (const engine of ['chrome', 'webkit'] as const)
+  test(
+    `direct reads: photos, audio and video come from the bucket, from their routes when it refuses the links, and a lock forgets the links, in ${engineName(engine)}`,
+    { skip: engine === 'webkit' && WEBKIT_MISSING, timeout: 300_000 },
+    async () => {
+      const video = await recordingIn(engine);
+      const { context, page, errors } = await openVideoDiary(engine);
+      try {
+        await unlock(page, errors, createButton(page));
+        const link = await connectAgent(page);
+        const agent = mcpClient(link);
+        await agent.initialize();
+        const sent = await fetch(`${link}/photos`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'image/jpeg' },
+          body: new Uint8Array(await makePhoto()),
+        });
+        assert.equal(sent.status, 201);
+        const photo = ((await sent.json()) as { photo: string }).photo;
+        const audio = await uploadAudio(
+          link,
+          audioFile('tone.wav', wav({ seconds: 5 }), 'audio/wav', 'audio/wav')
+        );
+        await saveEntry(agent, {
+          text: PHOTO_AND_TONE,
+          photos: [{ upload: photo }],
+          audio: [{ upload: audio }],
+        });
+        const { parts } = await writeVideoEntry(context, await ownerKey(), video, 3);
+
+        const seen: URL[] = [];
+        page.on('request', (req) => seen.push(new URL(req.url())));
+        const bucketOrigin = new URL(bucket.url).origin;
+        const viaRoute = () =>
+          seen
+            .filter(
+              (u) =>
+                u.origin === origin &&
+                /^\/api\/diary\/(?:photos|audio|video)\//.test(u.pathname)
+            )
+            .map((u) => u.pathname);
+        const fromBucket = () =>
+          seen.filter((u) => u.origin === bucketOrigin).map((u) => u.pathname);
+        const linksAsked = (id: string) =>
+          seen.some(
+            (u) =>
+              u.origin === origin &&
+              u.pathname === '/api/diary/files' &&
+              (u.searchParams.get('ids') ?? '').split(',').includes(id)
+          );
+        /** Unlocks; then the photo is drawn, the tone plays and the video shows a frame. */
+        const showsAll = async () => {
+          await unlock(page, errors);
+          const row = page.getByRole('listitem').filter({ hasText: PHOTO_AND_TONE });
+          await drawn(
+            row.getByRole('button', { name: /^open photo 1 of 1, / }).locator('img')
+          );
+          const label = await row.locator('time').innerText();
+          await startPlaying(
+            player(
+              row.getByRole('group', { name: `audio, ${label} entry`, exact: true }),
+              `audio 1 of 1, ${label} entry`
+            )
+          );
+          const tile = videoGroups(page).first();
+          const { frame } = await watchTile(page, tile);
+          await playButton(tile).click();
+          await firstFrame({ context, page, errors, tile, parts, asked: [], frame });
+        };
+        const lock = async () => {
+          await page.getByRole('button', { name: 'lock', exact: true }).click();
+          await unlockButton(page).waitFor();
+          seen.length = 0;
+        };
+
+        // 1. Every file straight from the bucket: none through its route.
+        await page.goto(`${origin}/`);
+        seen.length = 0;
+        await showsAll();
+        assert.deepEqual(viaRoute(), []);
+        for (const id of [photo, audio, parts[0]])
+          assert.ok(
+            fromBucket().includes(`/${BUCKET}/diary/photos/${id}`),
+            `${id} was not read from the bucket: ${fromBucket().join(' ')}`
+          );
+
+        // 2. A lock forgets the links: the next unlock asks for them again.
+        await lock();
+        await showsAll();
+        assert.ok(linksAsked(photo), 'no read links asked for after the unlock');
+        assert.ok(linksAsked(parts[0]), "no read link asked for the video's parts");
+        assert.deepEqual(viaRoute(), []);
+
+        // 3. The bucket refusing the links: every file through its route.
+        await lock();
+        bucket.linksFail = true;
+        await showsAll();
+        for (const path of [
+          `/api/diary/photos/${photo}`,
+          `/api/diary/audio/${audio}`,
+          `/api/diary/video/${parts[0]}`,
+        ])
+          assert.ok(
+            viaRoute().includes(path),
+            `${path} was not read: ${viaRoute().join(' ')}`
+          );
+        assert.ok(
+          fromBucket().includes(`/${BUCKET}/diary/photos/${photo}`),
+          'the photo was not tried from the bucket first'
+        );
+        assert.deepEqual(
+          errors.filter((e) => !refusedRead.test(e)),
+          []
+        );
+      } finally {
+        bucket.linksFail = false;
+        await context.close();
+      }
+    }
+  );
+
+const AVCONVERT = '/usr/bin/avconvert';
+const AVCONVERT_MISSING =
+  !existsSync(AVCONVERT) &&
+  'avconvert is not installed: the single-part plain MP4 was not tried';
+
+/**
+ * `fmp4` rewritten by macOS's avconvert, without re-encoding, as a plain MP4
+ * (one `moov` holding every sample's place, no fragments), the way a phone
+ * saves a video an agent may send; null without avconvert.
+ */
+function plainMp4(fmp4: Buffer): Buffer | null {
+  if (AVCONVERT_MISSING) return null;
+  const dir = mkdtempSync(join(tmpdir(), 'diary-video-'));
+  try {
+    const from = join(dir, 'take.mp4');
+    const to = join(dir, 'plain.mp4');
+    writeFileSync(from, fmp4);
+    execFileSync(
+      AVCONVERT,
+      ['--source', from, '--preset', 'PresetPassthrough', '--output', to],
+      { stdio: 'pipe' }
+    );
+    const plain = readFileSync(to);
+    assert.ok(
+      plain.includes('moov') && !plain.includes('moof'),
+      'avconvert wrote fragments'
+    );
+    return plain;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 after(async () => {
   await cameraChrome?.close();

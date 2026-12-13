@@ -16,11 +16,10 @@ import {
   videoAad,
 } from '@/lib/diary/crypto.mjs';
 import { isoIn } from '@/lib/diary/day';
-import {
-  DIARY_VIDEO_PARTS_MAX,
-  type DiaryVideoRef,
-  type DiaryVideoType,
-} from '@/lib/diary/schema';
+import { type DiaryVideoRef, type DiaryVideoType } from '@/lib/diary/schema';
+
+/** Parts the page saves at most; an entry may list up to DIARY_VIDEO_PARTS_MAX. */
+export const RECORD_PARTS_MAX = 40;
 
 /** Plain bytes per part: sealed (12-byte iv, 16-byte tag) it is 4 MiB exactly. */
 export const VIDEO_PART_PLAIN = 4 * 1024 * 1024 - 28;
@@ -32,10 +31,13 @@ export const AUDIO_BITS = 96_000;
 /**
  * What the page records, in order of preference. H.264 + AAC in MP4 plays in
  * Chrome and WebKit alike; WebM (VP8 + Opus) where MP4 cannot be recorded.
- * Bare `video/mp4` in Chrome makes Opus-in-MP4: never ask for it.
+ * Bare `video/mp4` in Chrome makes Opus-in-MP4: never ask for it. The H.264
+ * level must hold the camera's frame: WebKit takes the level from the string
+ * and records nothing, with no error, when the frame is larger (level 3.0
+ * stops at 720 × 576); level 4.0 holds 1080p.
  */
 export const RECORDER_TYPES = [
-  { mime: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', t: 'video/mp4' },
+  { mime: 'video/mp4;codecs=avc1.640028,mp4a.40.2', t: 'video/mp4' },
   { mime: 'video/webm;codecs=vp8,opus', t: 'video/webm' },
 ] as const;
 
@@ -184,7 +186,7 @@ async function saveOnce(
 ): Promise<Result> {
   if (wiring.signal?.aborted) return ABORTED;
   const count = Math.ceil(take.blob.size / VIDEO_PART_PLAIN);
-  if (count > DIARY_VIDEO_PARTS_MAX) return { ok: false, why: 'too-big' };
+  if (count > RECORD_PARTS_MAX) return { ok: false, why: 'too-big' };
   if (count === 0) return { ok: false, why: 'failed' };
   const sent = take.sent;
   // Once the entry was posted every part is sent, and the entry may already
