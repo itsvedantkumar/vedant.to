@@ -53,6 +53,7 @@ import {
   type Locator,
   type ElementHandle,
   type Page,
+  type Request as PageRequest,
   type Route,
 } from 'playwright-core';
 import { clock } from '@/components/diary/clock';
@@ -79,6 +80,7 @@ import {
   unwrapForPasskey,
   videoAad,
 } from '@/lib/diary/crypto.mjs';
+import { fragmentStart, fragmentTime, readInit } from '@/lib/diary/fmp4';
 import { DIARY_DEV_HOST } from '@/lib/diary/headers.mjs';
 import {
   diaryEntryPlainSchema,
@@ -2429,16 +2431,17 @@ const SAVE_FAILED = "couldn't save the video. it's still here.";
 
 /**
  * Runs in a WebKit page before its scripts, which refuses getUserMedia under
- * Playwright: a camera made of a portrait 720p canvas whose colour keeps
- * turning under moving squares, and a quiet tone, as one stream; one camera
- * listed. 720p is a phone camera's smallest usual size, and the size at which
- * an H.264 level 3.0 recorder writes nothing in WebKit.
+ * Playwright: a camera made of a canvas (default portrait 720p) whose colour
+ * keeps turning under moving squares, and a quiet tone, as one stream; one
+ * camera listed. 720p is a phone camera's smallest usual size, and the size
+ * at which an H.264 level 3.0 recorder writes nothing in WebKit. In Chrome it
+ * stands in for a 1080p camera, which Chrome's fake device is not.
  */
-function cameraStandIn(): void {
+function cameraStandIn(size = { width: 720, height: 1280 }): void {
   const open = () => {
     const canvas = document.createElement('canvas');
-    canvas.width = 720;
-    canvas.height = 1280;
+    canvas.width = size.width;
+    canvas.height = size.height;
     const g = canvas.getContext('2d');
     if (!g) throw new Error('no 2d canvas');
     let hue = 0;
@@ -2448,7 +2451,12 @@ function cameraStandIn(): void {
       g.fillRect(0, 0, canvas.width, canvas.height);
       for (let i = 0; i < 24; i++) {
         g.fillStyle = `hsl(${(hue + i * 15) % 360} 80% 40%)`;
-        g.fillRect((i * 97 + hue * 3) % 660, (i * 53 + hue * 5) % 1220, 60, 60);
+        g.fillRect(
+          (i * 97 + hue * 3) % (size.width - 60),
+          (i * 53 + hue * 5) % (size.height - 60),
+          60,
+          60
+        );
       }
     };
     paint();
@@ -2528,7 +2536,9 @@ function recordedBytes(page: Page): Promise<Buffer> {
  * can open what the page stored and write as the owner from Node.
  */
 async function openVideoDiary(
-  engine: Engine
+  engine: Engine,
+  /** A canvas camera of this size in place of the engine's own (Chrome's fake device, WebKit's portrait 720p). */
+  camera?: { width: number; height: number }
 ): Promise<{ context: BrowserContext; page: Page; errors: string[] }> {
   await local.raw.send(['FLUSHALL']);
   bucket.objects.clear();
@@ -2553,8 +2563,9 @@ async function openVideoDiary(
       hasTouch: true,
     });
     await passkeyStandIn(context);
-    await context.addInitScript(cameraStandIn);
+    if (!camera) await context.addInitScript(cameraStandIn);
   }
+  if (camera) await context.addInitScript(cameraStandIn, camera);
   await context.addInitScript(recordingTap);
   await context.addInitScript(muteMedia);
   const { page, errors } = await diaryPage(context);
@@ -2700,14 +2711,20 @@ async function videoRun(engine: Engine): Promise<void> {
     `timed ${first.score - startedNear} ms from the start`
   );
 
-  // 2. It plays to its end with its picture, from a blob: URL.
-  const opening = (route: Route) => sleep(1500).then(() => route.continue());
+  // 2. It plays to its end with its picture, from a blob: URL (a stream's
+  // MediaSource is one too). Parts still held when the hold is lifted pass
+  // through the unroute, and are then no longer the handler's to continue.
+  const opening = (route: Route) =>
+    sleep(1500)
+      .then(() => route.continue())
+      .catch(() => {});
   await page.route('**/api/diary/video/**', opening);
   await tile.getByRole('button', { name: /^play video, / }).click();
   await tile.getByRole('status').waitFor();
   await entryShot(page, tile, name('opening'));
   const video = tile.locator('video');
-  await video.waitFor({ timeout: 30_000 });
+  // Opened: the status gives way to the video's first frame.
+  await tile.getByRole('status').waitFor({ state: 'detached', timeout: 30_000 });
   await page.unroute('**/api/diary/video/**', opening);
   await video.evaluate((el: HTMLVideoElement) => {
     const seen = { rose: false, ended: false, error: '' };
@@ -3091,6 +3108,7 @@ async function putOwnerFile(
  * `parts` consecutive slices of equal length (the last one shorter by the
  * remainder), each sealed under its own id, its first frame too, then the
  * entry that claims them. `video` may come from another engine's recording.
+ * `starts`, when given, is where each part starts instead (the first at 0).
  */
 async function writeVideoEntry(
   context: BrowserContext,
@@ -3098,18 +3116,22 @@ async function writeVideoEntry(
   video: Pick<OpenedVideo, 'at' | 'bytes' | 'poster'> & {
     ref: Omit<DiaryVideoRef, 'parts'>;
   },
-  parts: number
+  parts: number,
+  starts?: number[]
 ): Promise<{ id: string; parts: string[] }> {
   const { bytes, ref } = video;
   assert.ok(bytes.length >= parts, `${bytes.length} bytes cannot make ${parts} parts`);
   const size = Math.ceil(bytes.length / parts);
+  const from = starts ?? Array.from({ length: parts }, (_, i) => i * size);
+  assert.equal(from[0], 0);
+  assert.ok(from.every((at, i) => at < (from[i + 1] ?? bytes.length)));
   const ids: string[] = [];
-  for (let at = 0; at < bytes.length; at += size)
+  for (const [i, at] of from.entries())
     ids.push(
       await putOwnerFile(
         context,
         owner,
-        new Uint8Array(bytes.subarray(at, at + size)),
+        new Uint8Array(bytes.subarray(at, from[i + 1] ?? bytes.length)),
         videoAad,
         { t: ref.t }
       )
@@ -3347,6 +3369,727 @@ for (const engine of ['chrome', 'webkit'] as const)
     },
     () => timingRun(engine)
   );
+
+// The stream player (plan step 4): a sealed video plays from its first part,
+// scrubs to any part, and keeps its true length whichever engine recorded it.
+// Every case plays a take recorded once per engine on the real record screen,
+// stored again by the owner from Node cut into 6 equal parts.
+
+const STREAM_PARTS = 6;
+const engineName = (engine: Engine) => (engine === 'chrome' ? 'Chrome' : 'WebKit');
+const COULD_NOT_OPEN = "(couldn't open this video)";
+
+/** A recorded video as writeVideoEntry stores it again. */
+type Recording = Pick<OpenedVideo, 'at' | 'bytes' | 'poster'> & {
+  ref: Omit<DiaryVideoRef, 'parts'>;
+};
+
+const recordings = new Map<string, Promise<Recording>>();
+/** A camera at full HD, the size the recorder asks for from plan step 8 on. */
+const HD_1080 = { width: 1920, height: 1080 };
+
+/**
+ * A take of about 26 s for the cases that time parts. Chrome's fake camera
+ * cuts a keyframe, and so a fragment, every 5 s: in a 12 s take cut into 6
+ * parts the first fragment runs into the third part, and the one a seek to
+ * 0.9 lands in starts on the boundary of the last two. At 26 s the first
+ * fragment ends inside the second part, and the one at 20 s, which a seek to
+ * 23.4 s needs, starts inside the fifth.
+ */
+const LONG_TAKE_MS = 26_000;
+
+/** A take of about `ms` (12 s) recorded on `engine`'s record screen (from `camera`, when given), once per run. */
+function recordingIn(
+  engine: Engine,
+  {
+    camera,
+    ms = 12_000,
+  }: { camera?: { width: number; height: number }; ms?: number } = {}
+): Promise<Recording> {
+  const key = `${engine} ${camera ? `${camera.width}x${camera.height}` : 'own camera'} ${ms}`;
+  let made = recordings.get(key);
+  if (!made) {
+    made = (async () => {
+      const { context, page, errors } = await openVideoDiary(engine, camera);
+      try {
+        await unlock(page, errors, createButton(page));
+        const take = await recordTake(page, ms);
+        return await openedVideo((await ownerKey()).key, take);
+      } finally {
+        await context.close();
+      }
+    })();
+    recordings.set(key, made);
+  }
+  return made;
+}
+
+/** The boxes in `b[from, to)`: their type, where their body starts, where they end. */
+function* mp4Boxes(
+  b: Buffer,
+  from = 0,
+  to = b.length
+): Generator<[type: string, body: number, end: number]> {
+  for (let at = from; at + 8 <= to;) {
+    let size = b.readUInt32BE(at);
+    let head = 8;
+    if (size === 1) {
+      size = Number(b.readBigUInt64BE(at + 8));
+      head = 16;
+    } else if (size === 0) size = to - at;
+    if (size < head) throw new Error(`a box of ${size} bytes at ${at}`);
+    yield [b.toString('latin1', at + 4, at + 8), at + head, at + size];
+    at += size;
+  }
+}
+
+/**
+ * A fragmented MP4 as the system WebKit writes it (measured 2026-12-13 on
+ * macOS 26.4, plan "What the recorder really produces"): every fragment's
+ * decode time counted from the machine's uptime, about 389 000 s, where
+ * Playwright's WebKit build starts at 0. Each `tfdt` moves by `seconds` in
+ * its own track's timescale.
+ */
+function fromUptime(fmp4: Buffer, seconds = 389_000): Buffer {
+  const b = Buffer.from(fmp4);
+  const scale = new Map<number, number>();
+  const inside = (body: number, end: number, type: string) =>
+    [...mp4Boxes(b, body, end)].filter(([t]) => t === type);
+  for (const [type, body, end] of mp4Boxes(b)) {
+    if (type === 'moov')
+      for (const [, trak, trakEnd] of inside(body, end, 'trak')) {
+        const [[, tkhd]] = inside(trak, trakEnd, 'tkhd');
+        const [[, mdia, mdiaEnd]] = inside(trak, trakEnd, 'mdia');
+        const [[, mdhd]] = inside(mdia, mdiaEnd, 'mdhd');
+        const id = b.readUInt32BE(tkhd + (b[tkhd] === 1 ? 20 : 12));
+        scale.set(id, b.readUInt32BE(mdhd + (b[mdhd] === 1 ? 20 : 12)));
+      }
+    if (type !== 'moof') continue;
+    for (const [, traf, trafEnd] of inside(body, end, 'traf')) {
+      const [[, tfhd]] = inside(traf, trafEnd, 'tfhd');
+      const [[, tfdt]] = inside(traf, trafEnd, 'tfdt');
+      const timescale = scale.get(b.readUInt32BE(tfhd + 4));
+      assert.ok(timescale, 'a fragment of a track the file does not list');
+      const shift = BigInt(seconds) * BigInt(timescale);
+      assert.equal(b[tfdt], 1, 'a 32-bit tfdt cannot hold an uptime');
+      b.writeBigUInt64BE(b.readBigUInt64BE(tfdt + 4) + shift, tfdt + 4);
+    }
+  }
+  return b;
+}
+
+/** A request the page made for one of the video's parts (index `i`), on Node's clock. */
+type PartAsked = { i: number; at: number; done: number | null };
+
+/** Every request `page` makes for one of `ids`, from any origin, in order. */
+function partsAsked(page: Page, ids: string[]): PartAsked[] {
+  const asked: PartAsked[] = [];
+  const open = new Map<PageRequest, PartAsked>();
+  page.on('request', (req) => {
+    const { pathname } = new URL(req.url());
+    const i = ids.findIndex((id) => pathname.endsWith(`/${id}`));
+    if (i < 0 || req.method() !== 'GET') return;
+    const part = { i, at: Date.now(), done: null };
+    asked.push(part);
+    open.set(req, part);
+  });
+  page.on('requestfinished', (req) => {
+    const part = open.get(req);
+    if (part) part.done = Date.now();
+  });
+  return asked;
+}
+
+/** Answers every request in `context` for one of `ids` (from any origin) with `answer(index, route)`. */
+async function routeParts(
+  context: BrowserContext,
+  ids: string[],
+  answer: (i: number, route: Route) => Promise<void>
+): Promise<void> {
+  const index = (url: URL) => ids.findIndex((id) => url.pathname.endsWith(`/${id}`));
+  await context.route(
+    (url) => index(url) >= 0,
+    (route) => answer(index(new URL(route.request().url())), route)
+  );
+}
+
+/**
+ * Lets a part's request through after `ms`. The page may have dropped it
+ * meanwhile (a closed player aborts its reads), and then there is nothing
+ * left to let through.
+ */
+const partAfter = (ms: number) => (_: number, route: Route) =>
+  sleep(ms)
+    .then(() => route.continue())
+    .catch(() => {});
+
+type TileWatch = {
+  /** The first frame shown: its media time, the length then, and its width. */
+  frame: { time: number; duration: number; width: number } | null;
+  /** At loadedmetadata, when the controls first show a length: that length and the time. */
+  meta: { duration: number; time: number } | null;
+  rose: boolean;
+  ended: boolean;
+  error: string;
+};
+type Watching = Window & { __e2eTile?: TileWatch; __e2eFrame?(): Promise<void> };
+/** Per page, where its one `__e2eFrame` binding reports to: the tile watched last. */
+const frameHooks = new WeakMap<Page, { resolve: (at: number) => void }>();
+
+/**
+ * Starts watching the video in `tile`, the one there and any that comes: its
+ * first frame (a frame callback, else loadeddata), its time rising, its end,
+ * a media error. `frame` resolves with Node's clock when the first frame shows.
+ */
+async function watchTile(page: Page, tile: Locator): Promise<{ frame: Promise<number> }> {
+  const { promise, resolve } = Promise.withResolvers<number>();
+  let hook = frameHooks.get(page);
+  if (!hook) {
+    const made = { resolve };
+    frameHooks.set(page, (hook = made));
+    await page.exposeFunction('__e2eFrame', () => made.resolve(Date.now()));
+  }
+  hook.resolve = resolve;
+  await tile.evaluate((group) => {
+    const w = window as unknown as Watching;
+    const seen: TileWatch = {
+      frame: null,
+      meta: null,
+      rose: false,
+      ended: false,
+      error: '',
+    };
+    w.__e2eTile = seen;
+    const armed = new WeakSet<HTMLVideoElement>();
+    const arm = (v: HTMLVideoElement) => {
+      if (armed.has(v)) return;
+      armed.add(v);
+      const shown = (time: number) => {
+        if (seen.frame) return;
+        seen.frame = { time, duration: v.duration, width: v.videoWidth };
+        void w.__e2eFrame?.();
+      };
+      if ('requestVideoFrameCallback' in v)
+        v.requestVideoFrameCallback((_, meta) => shown(meta.mediaTime));
+      else
+        (v as HTMLVideoElement).addEventListener(
+          'loadeddata',
+          () => shown((v as HTMLVideoElement).currentTime),
+          { once: true }
+        );
+      v.addEventListener(
+        'loadedmetadata',
+        () => (seen.meta ??= { duration: v.duration, time: v.currentTime })
+      );
+      v.addEventListener('timeupdate', () => (seen.rose ||= v.currentTime > 0));
+      v.addEventListener('ended', () => (seen.ended = true));
+      v.addEventListener(
+        'error',
+        () => (seen.error = `media error ${v.error?.code} ${v.error?.message}`)
+      );
+    };
+    group.querySelectorAll('video').forEach(arm);
+    new MutationObserver(() => group.querySelectorAll('video').forEach(arm)).observe(
+      group,
+      { childList: true, subtree: true }
+    );
+  });
+  return { frame: promise };
+}
+
+const tileSeen = (page: Page) =>
+  page.evaluate(() => {
+    const seen = (window as unknown as Watching).__e2eTile;
+    if (!seen) throw new Error('the tile is not watched');
+    return seen;
+  });
+
+const playButton = (tile: Locator) => tile.getByRole('button', { name: /^play video, / });
+
+type Streamed = {
+  context: BrowserContext;
+  page: Page;
+  errors: string[];
+  tile: Locator;
+  parts: string[];
+  asked: PartAsked[];
+  /** Node's clock when the tile's video first shows a frame. */
+  frame: Promise<number>;
+};
+
+/**
+ * An empty diary in `engine` holding `video` alone, stored as `parts` parts
+ * by the owner from Node; reloaded and unlocked, its tile watched, nothing
+ * tapped yet. `answer` answers each part's request (default: at once).
+ */
+async function streamDiary(
+  engine: Engine,
+  video: Recording,
+  answer?: (i: number, route: Route) => Promise<void>,
+  /** Where each part starts, when not cut into equal parts. */
+  starts?: number[]
+): Promise<Streamed> {
+  const { context, page, errors } = await openVideoDiary(engine);
+  await unlock(page, errors, createButton(page));
+  const written = await writeVideoEntry(
+    context,
+    await ownerKey(),
+    video,
+    starts?.length ?? STREAM_PARTS,
+    starts
+  );
+  if (answer) await routeParts(context, written.parts, answer);
+  const asked = partsAsked(page, written.parts);
+  await page.goto(`${origin}/`);
+  await unlock(page, errors);
+  await until(async () => (await videoGroups(page).count()) === 1, 'the video');
+  const tile = videoGroups(page).first();
+  const { frame } = await watchTile(page, tile);
+  return { context, page, errors, tile, parts: written.parts, asked, frame };
+}
+
+/** What a stream case saw, for its failure messages. */
+async function streamState(s: Streamed): Promise<string> {
+  return JSON.stringify({
+    seen: await tileSeen(s.page).catch(String),
+    asked: s.asked.map((a) => a.i),
+    tile: await s.tile.innerText().catch(String),
+  });
+}
+
+/** Waits for the tile's first frame; Node's clock then. */
+async function firstFrame(s: Streamed, ms = 60_000): Promise<number> {
+  let shown = false;
+  void s.frame.then(() => (shown = true));
+  await until(async () => shown, 'no first frame', ms).catch(async (err: unknown) => {
+    throw new Error(`${String(err)}: ${await streamState(s)}`);
+  });
+  return s.frame;
+}
+
+/** Plays the tile's video (already tapped) to its end with a picture; what the tile saw. */
+async function toTheEnd(s: Streamed, what: string): Promise<TileWatch> {
+  let last = '';
+  await until(
+    async () => {
+      const seen = await tileSeen(s.page);
+      last = JSON.stringify({ seen, asked: s.asked.map((a) => a.i) });
+      return seen.ended || seen.error !== '';
+    },
+    () => `${what} did not play to its end: ${last}`,
+    90_000
+  );
+  const seen = await tileSeen(s.page);
+  assert.equal(seen.error, '', what);
+  assert.ok(seen.rose, `${what}: its time never moved`);
+  assert.ok(seen.frame && seen.frame.width > 0, `${what}: no picture`);
+  return seen;
+}
+
+/** Pauses the tile's video, seeks it to `target` s and waits until a frame there shows. */
+async function seekShows(s: Streamed, target: number): Promise<void> {
+  const v = s.tile.locator('video');
+  await v.evaluate((el: HTMLVideoElement, to: number) => {
+    el.pause();
+    el.currentTime = to;
+  }, target);
+  let at = '';
+  await until(
+    async () => {
+      const state = await v.evaluate((el: HTMLVideoElement) => ({
+        seeking: el.seeking,
+        ready: el.readyState,
+        time: el.currentTime,
+        buffered: Array.from({ length: el.buffered.length }, (_, i) => [
+          el.buffered.start(i),
+          el.buffered.end(i),
+        ]),
+      }));
+      at = JSON.stringify(state);
+      return !state.seeking && state.ready >= 2;
+    },
+    () => `no frame at ${target} s: ${at}`,
+    30_000
+  ).catch(async (err: unknown) => {
+    throw new Error(`${String(err)}: ${await streamState(s)}`);
+  });
+  near(await v.evaluate((el: HTMLVideoElement) => el.currentTime), target, 'shown at');
+}
+
+/**
+ * Every fragment of `bytes` that carries video: where it starts in the file,
+ * and its time in seconds from the first one (the moment the player shows).
+ */
+function videoFragments(bytes: Buffer): { at: number; time: number }[] {
+  const init = readInit(bytes);
+  assert.ok(init, 'not a fragmented MP4');
+  const out: { at: number; time: number }[] = [];
+  let base: number | null = null;
+  for (let at = fragmentStart(bytes); at >= 0; at = fragmentStart(bytes, at + 8)) {
+    const time = fragmentTime(bytes, at, init.video, init.timescale);
+    if (time === null) continue;
+    base ??= time;
+    out.push({ at, time: time - base });
+  }
+  return out;
+}
+
+/** Only the refused requests a case provoked are in the page's errors; then the context closes. */
+async function streamDone(s: Streamed): Promise<void> {
+  assert.deepEqual(
+    s.errors.filter((e) => !/^\d{3} GET \/api\/diary\/|status of \d{3}/.test(e)),
+    []
+  );
+  await s.context.close();
+}
+
+/** Within `slack` s of `seconds`. */
+function near(seconds: number, expected: number, what: string, slack = 0.5): void {
+  assert.ok(
+    Math.abs(seconds - expected) <= slack,
+    `${what}: ${seconds} s, expected ${expected} s ± ${slack}`
+  );
+}
+
+for (const engine of ['chrome', 'webkit'] as const) {
+  const skip = engine === 'webkit' && WEBKIT_MISSING;
+  const name = engineName(engine);
+
+  test(
+    `stream: a 6-part video shows its first frame before its third part has arrived, in ${name}`,
+    { skip, timeout: 300_000 },
+    async () => {
+      const video = await recordingIn(engine, { ms: LONG_TAKE_MS });
+      const s = await streamDiary(engine, video, partAfter(1500));
+      const tapped = Date.now();
+      await playButton(s.tile).click();
+      const shown = await firstFrame(s);
+      const third = s.asked.find((a) => a.i === 2 && a.done !== null);
+      assert.ok(
+        !third?.done || shown < third.done,
+        `first frame ${shown - tapped} ms after the tap, the third part arrived after ${(third?.done ?? 0) - tapped} ms`
+      );
+      await streamDone(s);
+    }
+  );
+
+  test(
+    `stream: a 6-part video plays to its end with its picture, at its true length, in ${name}`,
+    { skip, timeout: 300_000 },
+    async () => {
+      const video = await recordingIn(engine);
+      const s = await streamDiary(engine, video);
+      await playButton(s.tile).click();
+      const seen = await toTheEnd(s, 'the 6-part video');
+      near(
+        seen.meta?.duration ?? NaN,
+        video.ref.ms / 1000,
+        'its length when first known'
+      );
+      near(
+        seen.frame?.duration ?? NaN,
+        video.ref.ms / 1000,
+        'its length at the first frame'
+      );
+      near(
+        await s.tile.locator('video').evaluate((v: HTMLVideoElement) => v.duration),
+        video.ref.ms / 1000,
+        'its length at the end'
+      );
+      await streamDone(s);
+    }
+  );
+
+  test(
+    `stream: seeking to 0.9 of a 6-part video shows that moment without reading every part, in ${name}`,
+    { skip, timeout: 300_000 },
+    async () => {
+      const video = await recordingIn(engine, { ms: LONG_TAKE_MS });
+      const s = await streamDiary(engine, video, partAfter(1500));
+      await playButton(s.tile).click();
+      await firstFrame(s);
+      const duration = await s.tile
+        .locator('video')
+        .evaluate((el: HTMLVideoElement) => el.duration);
+      near(duration, video.ref.ms / 1000, 'its length');
+      const target = 0.9 * duration;
+      await seekShows(s, target);
+      // Long enough for any part read after the seek to show up (each takes 1.5 s).
+      await sleep(3000);
+      const read = new Set(s.asked.map((a) => a.i));
+      assert.ok(
+        read.size < STREAM_PARTS,
+        `parts read for a seek to ${target} s: ${[...read].sort().join(', ')}`
+      );
+      await streamDone(s);
+    }
+  );
+
+  test(
+    `stream: a seek just before the first fragment of a part not yet read shows that moment, in ${name}`,
+    { skip: WEBKIT_MISSING, timeout: 300_000 },
+    async () => {
+      // The moment sought is 0.15 s before a fragment F, late enough that
+      // the player's guess by length is the last part; the last part starts
+      // 16 bytes before F (inside the fragment before it), so its first
+      // fragment is F, which starts just after the moment but close enough
+      // to pass for joined to it. The moment itself is in the part before.
+      // WebKit's short fragments give such an F.
+      const video = await recordingIn('webkit');
+      const late = ((STREAM_PARTS - 1) / STREAM_PARTS) * (video.ref.ms / 1000);
+      const f = videoFragments(video.bytes).find((x) => x.time - 0.15 >= late + 0.05);
+      assert.ok(f, `no fragment starts after ${late} s`);
+      const head = f.at - 16;
+      const size = Math.ceil(head / (STREAM_PARTS - 1));
+      const starts = [
+        ...Array.from({ length: STREAM_PARTS - 1 }, (_, i) => i * size),
+        head,
+      ];
+      const s = await streamDiary(engine, video, partAfter(1500), starts);
+      await playButton(s.tile).click();
+      await firstFrame(s);
+      await seekShows(s, f.time - 0.15);
+      await streamDone(s);
+    }
+  );
+
+  test(
+    `stream: a part answering 503 is tried three times, then "couldn't open this video" and try again plays it, in ${name}`,
+    { skip, timeout: 300_000 },
+    async () => {
+      const video = await recordingIn(engine);
+      let failing = true;
+      const s = await streamDiary(engine, video, (i, route) =>
+        i === 3 && failing
+          ? route.fulfill({
+              status: 503,
+              contentType: 'application/json',
+              body: '{"error":"e2e"}',
+            })
+          : partAfter(300)(i, route)
+      );
+      await playButton(s.tile).click();
+      await s.tile
+        .getByText(COULD_NOT_OPEN, { exact: true })
+        .waitFor({ timeout: 60_000 })
+        .catch(async (err: unknown) => {
+          throw new Error(`no failed tile: ${await streamState(s)}`, { cause: err });
+        });
+      const seen = await tileSeen(s.page);
+      assert.ok(seen.rose, `it failed before playing: ${await streamState(s)}`);
+      assert.ok(
+        s.asked.filter((a) => a.i === 3).length >= 3,
+        `the failing part was asked for ${s.asked.filter((a) => a.i === 3).length} times`
+      );
+      failing = false;
+      await s.page.evaluate(() => {
+        const w = window as unknown as Watching;
+        if (w.__e2eTile) Object.assign(w.__e2eTile, { ended: false, error: '' });
+      });
+      await s.tile.getByRole('button', { name: 'try again' }).click();
+      await toTheEnd(s, 'the video after try again');
+      await streamDone(s);
+    }
+  );
+
+  test(
+    `stream: a part answering 404 ends in "couldn't open this video", in ${name}`,
+    { skip, timeout: 300_000 },
+    async () => {
+      const video = await recordingIn(engine);
+      const s = await streamDiary(engine, video, (i, route) =>
+        i === 2
+          ? route.fulfill({
+              status: 404,
+              contentType: 'application/json',
+              body: '{"error":"not found"}',
+            })
+          : partAfter(300)(i, route)
+      );
+      await playButton(s.tile).click();
+      await s.tile
+        .getByText(COULD_NOT_OPEN, { exact: true })
+        .waitFor({ timeout: 60_000 });
+      await s.tile.getByRole('button', { name: 'try again' }).waitFor();
+      await streamDone(s);
+    }
+  );
+
+  for (const how of ['the session revoked', 'lock'] as const)
+    test(
+      `stream: ${how} mid-play shows the unlock, takes the source away and reads no more parts, in ${name}`,
+      { skip, timeout: 300_000 },
+      async () => {
+        const video = await recordingIn(engine);
+        const s = await streamDiary(engine, video, partAfter(1500));
+        await playButton(s.tile).click();
+        await firstFrame(s);
+        const el = await s.tile.locator('video').elementHandle();
+        assert.ok(el);
+        if (how === 'lock')
+          await s.page.getByRole('button', { name: 'lock', exact: true }).click();
+        // Ends every session (lib/webauthn/store.ts, revokeSessions): the page
+        // hears of it on its next request, a part's.
+        else await local.raw.send(['INCR', 'ks:session:epoch']);
+        await unlockButton(s.page)
+          .waitFor({ timeout: 30_000 })
+          .catch(async (err: unknown) => {
+            throw new Error(`no unlock: ${await streamState(s)}`, { cause: err });
+          });
+        const locked = Date.now();
+        assert.deepEqual(
+          await el.evaluate((v: HTMLVideoElement) => ({
+            src: v.getAttribute('src'),
+            paused: v.paused,
+          })),
+          { src: null, paused: true }
+        );
+        await sleep(3000);
+        assert.deepEqual(
+          s.asked.filter((a) => a.at > locked).map((a) => a.i),
+          [],
+          'parts read after the lock'
+        );
+        await streamDone(s);
+      }
+    );
+
+  test(
+    `stream: a WebM and a single-part plain MP4 still play through the whole-file path, in ${name}`,
+    { skip, timeout: 300_000 },
+    async (t) => {
+      const video = await recordingIn(engine);
+      const webm = (await audioFixtures()).webmVideo.bytes;
+      const plain = plainMp4(video.bytes);
+      if (AVCONVERT_MISSING) t.diagnostic(AVCONVERT_MISSING);
+      const { context, page, errors } = await openVideoDiary(engine);
+      await unlock(page, errors, createButton(page));
+      const owner = await ownerKey();
+      const files: [string, Buffer, DiaryVideoRef['t'], number][] = [
+        ['the WebM', Buffer.from(webm), 'video/webm', Date.now() - 60_000],
+      ];
+      if (plain) files.push(['the plain MP4', plain, 'video/mp4', Date.now() - 180_000]);
+      for (const [, bytes, type, at] of files)
+        await writeVideoEntry(
+          context,
+          owner,
+          { at, bytes, poster: null, ref: { t: type, ms: 0, w: 0, h: 0 } },
+          1
+        );
+      await page.goto(`${origin}/`);
+      await unlock(page, errors);
+      await until(
+        async () => (await videoGroups(page).count()) === files.length,
+        'the single-part videos'
+      );
+      for (const [what, , , at] of files) {
+        const tile = page.getByRole('group', {
+          name: `video, ${formatTime(at, ZONE)} entry`,
+          exact: true,
+        });
+        await tile.waitFor();
+        const s: Streamed = {
+          context,
+          page,
+          errors,
+          tile,
+          parts: [],
+          asked: [],
+          frame: (await watchTile(page, tile)).frame,
+        };
+        await playButton(tile).click();
+        await toTheEnd(s, what);
+        assert.ok(
+          Number.isFinite(
+            await tile.locator('video').evaluate((v: HTMLVideoElement) => v.duration)
+          ),
+          `${what} never learned its length`
+        );
+      }
+      await streamDone({ context, errors } as Streamed);
+    }
+  );
+}
+
+// The wrong length, both ways, as measured on 2026-12-13: a file the system
+// WebKit recorded (its times counted from the machine's uptime) showed in
+// Chrome as 389 069 s long, starting at 389 057 s; a 1080p H.264 High file
+// Chrome recorded did not open in WebKit at all, or over ranges as 3.6 to 4 s.
+const crossings = [
+  {
+    from: 'webkit',
+    to: 'chrome',
+    what: 'with its times from the uptime, as the system WebKit writes them',
+    video: async () => {
+      const take = await recordingIn('webkit');
+      return { ...take, bytes: fromUptime(take.bytes) };
+    },
+  },
+  {
+    from: 'chrome',
+    to: 'webkit',
+    what: 'at 1080p',
+    video: async () => {
+      const take = await recordingIn('chrome', { camera: HD_1080 });
+      assert.equal(`${take.ref.w}x${take.ref.h}`, '1920x1080');
+      return take;
+    },
+  },
+] as const;
+
+for (const { from, to, what, video: made } of crossings)
+  test(
+    `stream: a video recorded in ${engineName(from)} ${what} plays in ${engineName(to)} at its true length, from its start`,
+    { skip: WEBKIT_MISSING, timeout: 300_000 },
+    async () => {
+      const video = await made();
+      const s = await streamDiary(to, video);
+      await playButton(s.tile).click();
+      await firstFrame(s);
+      const { frame, meta } = await tileSeen(s.page);
+      assert.ok(frame && meta);
+      // From the moment the controls show a length, and at the first frame.
+      near(meta.duration, video.ref.ms / 1000, 'its length when first known');
+      near(frame.duration, video.ref.ms / 1000, 'its length at the first frame');
+      assert.ok(meta.time < 1, `it is placed at ${meta.time} s`);
+      assert.ok(frame.time < 1, `it starts at ${frame.time} s`);
+      await toTheEnd(s, `the ${engineName(from)} recording`);
+      await streamDone(s);
+    }
+  );
+
+const AVCONVERT = '/usr/bin/avconvert';
+const AVCONVERT_MISSING =
+  !existsSync(AVCONVERT) &&
+  'avconvert is not installed: the single-part plain MP4 was not tried';
+
+/**
+ * `fmp4` rewritten by macOS's avconvert, without re-encoding, as a plain MP4
+ * (one `moov` holding every sample's place, no fragments), the way a phone
+ * saves a video an agent may send; null without avconvert.
+ */
+function plainMp4(fmp4: Buffer): Buffer | null {
+  if (AVCONVERT_MISSING) return null;
+  const dir = mkdtempSync(join(tmpdir(), 'diary-video-'));
+  try {
+    const from = join(dir, 'take.mp4');
+    const to = join(dir, 'plain.mp4');
+    writeFileSync(from, fmp4);
+    execFileSync(
+      AVCONVERT,
+      ['--source', from, '--preset', 'PresetPassthrough', '--output', to],
+      { stdio: 'pipe' }
+    );
+    const plain = readFileSync(to);
+    assert.ok(
+      plain.includes('moov') && !plain.includes('moof'),
+      'avconvert wrote fragments'
+    );
+    return plain;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 after(async () => {
   await cameraChrome?.close();

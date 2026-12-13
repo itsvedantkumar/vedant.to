@@ -49,12 +49,7 @@ export function EntryPhotos({
     const settle = (i: number, tile: Tile) =>
       setTiles((all) => all.map((t, j) => (j === i ? tile : t)));
     photos.forEach((photo, i) => {
-      readSealed(
-        dataKey,
-        `/api/diary/photos/${encodeURIComponent(photo.id)}`,
-        photoAad(photo.id),
-        photo.t
-      ).then(
+      readSealed(dataKey, 'photos', photo.id, photoAad(photo.id), photo.t).then(
         (blob) => {
           if (!live) return;
           if (blob === 'ended') return onExpired();

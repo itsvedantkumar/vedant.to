@@ -3,20 +3,25 @@
 // An entry's video in the timeline: its first frame with a play button, and
 // a tap plays it in place. The server answers ciphertext only; the first
 // frame is a sealed JPEG fetched once the entry comes near the screen, and
-// the video's sealed parts are fetched and opened only on play, then joined
-// and played from a blob: URL. One video is open at a time; opening another
-// or leaving the page (lock, idle lock, delete, another view) stops it,
-// stops fetching its parts, takes its source away and revokes every blob: URL.
+// the video's sealed parts are fetched and opened only on play. A recorded
+// MP4 streams (components/diary/stream.ts): it plays from its first part and
+// a seek reads only the part it lands in. Anything else (WebM, an agent's
+// plain MP4, a browser without Media Source Extensions) is joined whole and
+// played from a blob: URL. One video is open at a time; opening another or
+// leaving the page (lock, idle lock, delete, another view) stops it, stops
+// fetching its parts, takes its source away and revokes every blob: URL.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { clock } from '@/components/diary/clock';
 import {
   claimPlayback,
   readSealed,
+  readSealedBytes,
   readSealedParts,
   releasePlayback,
   useNear,
 } from '@/components/diary/sealed';
+import { canStream, openStream } from '@/components/diary/stream';
 import { INLINE_ACTION } from '@/components/diary/timeline';
 import { photoAad, videoAad } from '@/lib/diary/crypto.mjs';
 import { DIARY_VIDEO_EXT, type DiaryVideoRef } from '@/lib/diary/schema';
@@ -24,14 +29,25 @@ import { FOCUS_RING } from '@/lib/styles';
 
 type Play =
   | { kind: 'idle' }
-  | { kind: 'opening'; done: number; total: number }
-  | { kind: 'ready'; url: string }
+  | { kind: 'opening'; how: 'stream' }
+  | { kind: 'opening'; how: 'blob'; done: number; total: number }
+  | { kind: 'ready'; how: 'stream' }
+  | { kind: 'ready'; how: 'blob'; url: string }
   /** Opened, but this browser cannot play it: saved instead. */
   | { kind: 'download'; url: string }
   | { kind: 'failed' };
 
+/** The stream playing in a tile, and the element it plays in. */
+type Streaming = { el: HTMLVideoElement; close(): void };
+
 /** Returns the open video on the page to its first frame; null when none is open. */
 let closeOpened: (() => void) | null = null;
+
+/** The video whose `close` this is opens: the one open before it closes. */
+function openOnly(close: () => void): void {
+  if (closeOpened && closeOpened !== close) closeOpened();
+  closeOpened = close;
+}
 
 const FILL = 'absolute inset-0 h-full w-full';
 
@@ -54,25 +70,37 @@ export function EntryVideo({
   const [play, setPlay] = useState<Play>({ kind: 'idle' });
   /** Bumped when an opening is abandoned (closed, unmounted), so its result is dropped. */
   const runs = useRef(0);
-  /** Stops the parts still to fetch of the opening in progress. */
+  /** Stops the parts still to fetch of the whole-file opening in progress. */
   const opening = useRef<AbortController | null>(null);
+  /** The stream in progress, opening or playing. */
+  const streaming = useRef<Streaming | null>(null);
   /** A WebM recorded live says its length is Infinity until it is sought to the end once. */
   const measuring = useRef(false);
 
-  const close = useCallback(() => {
+  /** Stops whatever is opening or playing: no part is fetched after it. */
+  const stopAll = useCallback(() => {
     runs.current++;
     opening.current?.abort();
     opening.current = null;
-    setPlay({ kind: 'idle' });
+    const s = streaming.current;
+    streaming.current = null;
+    if (s) {
+      s.close();
+      releasePlayback(s.el);
+    }
   }, []);
+
+  const close = useCallback(() => {
+    stopAll();
+    setPlay({ kind: 'idle' });
+  }, [stopAll]);
 
   useEffect(
     () => () => {
-      runs.current++;
-      opening.current?.abort();
+      stopAll();
       if (closeOpened === close) closeOpened = null;
     },
-    [close]
+    [stopAll, close]
   );
 
   const posterRef = video.poster;
@@ -83,7 +111,8 @@ export function EntryVideo({
     const stop = new AbortController();
     readSealed(
       dataKey,
-      `/api/diary/photos/${encodeURIComponent(posterRef.id)}`,
+      'photos',
+      posterRef.id,
       photoAad(posterRef.id),
       posterRef.t,
       stop.signal
@@ -104,15 +133,18 @@ export function EntryVideo({
     };
   }, [near, dataKey, posterRef, onExpired]);
 
-  const url = play.kind === 'ready' || play.kind === 'download' ? play.url : null;
+  const url =
+    (play.kind === 'ready' && play.how === 'blob') || play.kind === 'download'
+      ? play.url
+      : null;
   useEffect(() => {
     if (!url) return;
     return () => URL.revokeObjectURL(url);
   }, [url]);
 
-  // The source is set here, not as a prop, so that taking it away when the
-  // player leaves is undone if React mounts the same element again.
-  const readyUrl = play.kind === 'ready' ? play.url : null;
+  // The whole file's source is set here, not as a prop, so that taking it
+  // away when the player leaves is undone if React mounts the same element again.
+  const readyUrl = play.kind === 'ready' && play.how === 'blob' ? play.url : null;
   useEffect(() => {
     const el = media.current;
     if (!el || !readyUrl) return;
@@ -125,30 +157,72 @@ export function EntryVideo({
     };
   }, [readyUrl]);
 
-  async function start() {
-    if (closeOpened && closeOpened !== close) closeOpened();
-    closeOpened = close;
-    const run = ++runs.current;
-    opening.current?.abort();
+  /**
+   * The tap: a recorded MP4 starts streaming into the element and play() is
+   * called in the same tap (an iPhone plays only from a gesture); anything
+   * else is opened whole.
+   */
+  function start() {
+    openOnly(close);
+    stopAll();
+    const run = runs.current;
+    const el = media.current;
+    if (!el || !canStream(video.t)) return void openWhole(run);
+    setPlay({ kind: 'opening', how: 'stream' });
+    const live = () => run === runs.current;
+    const settled = () => {
+      if (streaming.current?.el === el) streaming.current = null;
+    };
+    const stream = openStream(el, {
+      parts: video.parts.length,
+      seconds: video.ms / 1000,
+      read: (i, signal) =>
+        readSealedBytes(
+          dataKey,
+          'video',
+          video.parts[i],
+          videoAad(video.parts[i]),
+          signal
+        ),
+      onFirstFrame: () => {
+        if (live()) setPlay({ kind: 'ready', how: 'stream' });
+      },
+      onEnded: () => {
+        if (!live()) return;
+        settled();
+        onExpired();
+      },
+      onFailed: (why) => {
+        if (!live()) return;
+        settled();
+        if (why === 'unsupported') void openWhole(run);
+        else setPlay({ kind: 'failed' });
+      },
+    });
+    streaming.current = { el, close: stream.close };
+    el.play().catch(() => {});
+  }
+
+  /** Fetches every part, joins them and plays the whole file from a blob: URL. */
+  async function openWhole(run: number) {
     const stop = new AbortController();
     opening.current = stop;
-    setPlay({ kind: 'opening', done: 0, total: video.parts.length });
+    setPlay({ kind: 'opening', how: 'blob', done: 0, total: video.parts.length });
     try {
       const blob = await readSealedParts(
         dataKey,
         video.parts,
-        (id) => `/api/diary/video/${encodeURIComponent(id)}`,
-        videoAad,
         video.t,
         (done, total) => {
-          if (run === runs.current) setPlay({ kind: 'opening', done, total });
+          if (run === runs.current)
+            setPlay({ kind: 'opening', how: 'blob', done, total });
         },
         stop.signal
       );
       if (run !== runs.current) return;
       if (blob === 'ended') return onExpired();
       measuring.current = false;
-      setPlay({ kind: 'ready', url: URL.createObjectURL(blob) });
+      setPlay({ kind: 'ready', how: 'blob', url: URL.createObjectURL(blob) });
     } catch {
       if (run === runs.current) setPlay({ kind: 'failed' });
     } finally {
@@ -160,9 +234,10 @@ export function EntryVideo({
   const ratio = video.w > 0 && video.h > 0 ? video.w / video.h : 16 / 9;
   const tall = video.w > 0 && video.h > video.w;
   const percent =
-    play.kind === 'opening' && play.total > 0
+    play.kind === 'opening' && play.how === 'blob' && play.total > 0
       ? Math.round((play.done / play.total) * 100)
       : 0;
+  const shown = play.kind === 'ready';
 
   return (
     <div
@@ -175,6 +250,40 @@ export function EntryVideo({
         className="relative overflow-hidden rounded-lg bg-gray-100 dark:bg-zinc-900"
         style={{ aspectRatio: ratio }}
       >
+        {/* Always here, so the tap can attach a stream and call play() at once;
+            shown from the first frame on. */}
+        <video
+          ref={media}
+          controls={shown}
+          playsInline
+          autoPlay
+          aria-label={name}
+          aria-hidden={!shown}
+          className={`${FILL} bg-black object-contain ${shown ? '' : 'pointer-events-none opacity-0'}`}
+          onLoadedMetadata={(e) => {
+            const el = e.currentTarget;
+            if (play.kind !== 'ready' || play.how !== 'blob') return;
+            if (Number.isFinite(el.duration)) return;
+            measuring.current = true;
+            el.currentTime = 1e101;
+          }}
+          onDurationChange={(e) => {
+            const el = e.currentTarget;
+            if (!measuring.current || !Number.isFinite(el.duration)) return;
+            measuring.current = false;
+            el.currentTime = 0;
+          }}
+          onPlay={(e) => claimPlayback(e.currentTarget)}
+          onPause={(e) => releasePlayback(e.currentTarget)}
+          // A stream hears its element's errors itself (stream.ts).
+          onError={() =>
+            setPlay((p) =>
+              p.kind === 'ready' && p.how === 'blob'
+                ? { kind: 'download', url: p.url }
+                : p
+            )
+          }
+        />
         {(play.kind === 'idle' || play.kind === 'opening') && poster && (
           <img src={poster} alt="" className={`${FILL} object-cover`} />
         )}
@@ -204,7 +313,19 @@ export function EntryVideo({
             )}
           </>
         )}
-        {play.kind === 'opening' && (
+        {play.kind === 'opening' && play.how === 'stream' && (
+          <div
+            role="status"
+            aria-label={`opening ${name}`}
+            className="absolute inset-0 m-auto size-12 rounded-full bg-black/45 shadow-sm"
+          >
+            <span
+              aria-hidden="true"
+              className="absolute inset-1.5 rounded-full border-[3px] border-white/30 border-t-white motion-safe:animate-spin"
+            />
+          </div>
+        )}
+        {play.kind === 'opening' && play.how === 'blob' && (
           <div
             role="status"
             aria-label={`opening ${name}, ${percent}%`}
@@ -223,33 +344,6 @@ export function EntryVideo({
               <span className="block h-full bg-white" style={{ width: `${percent}%` }} />
             </span>
           </div>
-        )}
-        {play.kind === 'ready' && (
-          <video
-            ref={media}
-            controls
-            playsInline
-            autoPlay
-            aria-label={name}
-            className={`${FILL} bg-black object-contain`}
-            onLoadedMetadata={(e) => {
-              const el = e.currentTarget;
-              if (Number.isFinite(el.duration)) return;
-              measuring.current = true;
-              el.currentTime = 1e101;
-            }}
-            onDurationChange={(e) => {
-              const el = e.currentTarget;
-              if (!measuring.current || !Number.isFinite(el.duration)) return;
-              measuring.current = false;
-              el.currentTime = 0;
-            }}
-            onPlay={(e) => claimPlayback(e.currentTarget)}
-            onPause={(e) => releasePlayback(e.currentTarget)}
-            onError={() =>
-              setPlay((p) => (p.kind === 'ready' ? { kind: 'download', url: p.url } : p))
-            }
-          />
         )}
         {play.kind === 'download' && (
           <p
