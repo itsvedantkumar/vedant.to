@@ -27,14 +27,14 @@ test('9th grade bullet 2 and 10th grade bullet 1 are strips and nothing else', (
   assert.match(bullets('In 10th grade (2022):')[0], STRIP);
 });
 
-test('sophomore year: the $500k line follows the $50k one, above the last strip', () => {
+test('sophomore year: $50k line, then a strip, then the $500k line last', () => {
   const items = bullets('In Sophomore Year (2026):');
   const at = items.findIndex((item) => item.includes('Earned $50k'));
   assert.ok(at >= 0);
+  assert.match(items[at + 1], STRIP);
   assert.equal(
-    items[at + 1],
+    items[at + 2],
     'Made &gt;$500k in profits from a traditional business (non-startup), ran with 2 friends for ~3 months'
   );
   assert.equal(items.length, at + 3);
-  assert.match(items[at + 2], STRIP);
 });
