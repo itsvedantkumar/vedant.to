@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect } from 'react';
+import { FOCUS_RING } from '@/lib/styles';
 
 export default function Error({
   error,
@@ -20,7 +21,7 @@ export default function Error({
       </p>
       <button
         onClick={reset}
-        className="text-sm text-gray-500 dark:text-zinc-400 hover:text-gray-900 dark:hover:text-zinc-100 transition-colors"
+        className={`text-sm text-gray-500 dark:text-zinc-400 hover:text-gray-900 dark:hover:text-zinc-100 transition-colors ${FOCUS_RING}`}
       >
         try again
       </button>

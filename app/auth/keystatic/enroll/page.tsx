@@ -4,6 +4,7 @@ import { startRegistration, browserSupportsWebAuthn } from '@simplewebauthn/brow
 import Link from 'next/link';
 import { useCallback, useEffect, useState } from 'react';
 import { formatDate } from '@/lib/date';
+import { FOCUS_RING, TEXT_LINK } from '@/lib/styles';
 
 type Status = {
   configured: boolean;
@@ -148,12 +149,14 @@ export default function EnrollPage() {
       <h1 className="font-medium text-2xl tracking-tight">passkeys</h1>
 
       {status && !status.passkeysAvailable && (
-        <p className="text-sm text-red-400">
+        <p className="text-sm text-red-600 dark:text-red-400">
           passkeys are unavailable — Upstash Redis is not configured.
         </p>
       )}
       {!supported && (
-        <p className="text-sm text-red-400">this browser does not support passkeys.</p>
+        <p className="text-sm text-red-600 dark:text-red-400">
+          this browser does not support passkeys.
+        </p>
       )}
 
       {credentials && credentials.length > 0 && (
@@ -161,14 +164,16 @@ export default function EnrollPage() {
           {credentials.map((c) => (
             <li
               key={c.id}
-              className="flex items-start justify-between gap-4 border-b border-gray-100 dark:border-zinc-900 pb-3"
+              className="flex items-start justify-between gap-4 border-b border-gray-100 dark:border-zinc-800 pb-3"
             >
               <div className="min-w-0">
                 <p className="text-sm text-gray-800 dark:text-zinc-200 truncate">
                   {c.label}
-                  {c.suspended && <span className="text-red-400"> · suspended</span>}
+                  {c.suspended && (
+                    <span className="text-red-600 dark:text-red-400"> · suspended</span>
+                  )}
                 </p>
-                <p className="text-xs text-gray-400 dark:text-zinc-600">
+                <p className="text-xs text-gray-500 dark:text-zinc-400">
                   {c.deviceType === 'multiDevice' ? 'synced' : 'this device only'} · added{' '}
                   {when(c.createdAt)} · last used {when(c.lastUsedAt)}
                 </p>
@@ -176,7 +181,7 @@ export default function EnrollPage() {
               <button
                 type="button"
                 onClick={() => revoke(c.id)}
-                className="text-xs text-gray-400 dark:text-zinc-500 hover:text-red-400 transition-colors shrink-0"
+                className={`text-xs text-gray-500 dark:text-zinc-400 hover:text-red-600 dark:hover:text-red-400 transition-colors shrink-0 ${FOCUS_RING}`}
               >
                 remove
               </button>
@@ -192,10 +197,7 @@ export default function EnrollPage() {
           ) : (
             <>
               adding a device needs an existing passkey.{' '}
-              <Link
-                href="/auth/keystatic"
-                className="hover:text-blue-500 transition-colors"
-              >
+              <Link href="/auth/keystatic" className={TEXT_LINK}>
                 unlock with a passkey
               </Link>
               , then come back — or enter the enroll token.
@@ -213,7 +215,7 @@ export default function EnrollPage() {
             placeholder="enroll token"
             aria-label="enroll token"
             autoComplete="off"
-            className="w-full bg-transparent border-b border-gray-200 dark:border-zinc-800 pb-2 text-sm text-gray-800 dark:text-zinc-200 placeholder-gray-300 dark:placeholder-zinc-700 focus:outline-hidden focus:border-gray-400 dark:focus:border-zinc-600 transition-colors"
+            className={`w-full bg-transparent border-b border-gray-200 dark:border-zinc-800 pb-2 text-sm text-gray-800 dark:text-zinc-200 placeholder:text-gray-500 dark:placeholder:text-zinc-400 focus:border-gray-400 dark:focus:border-zinc-600 transition-colors ${FOCUS_RING}`}
           />
         )}
         <input
@@ -223,7 +225,7 @@ export default function EnrollPage() {
           placeholder="device name (e.g. macbook touch id)"
           aria-label="device name"
           maxLength={64}
-          className="w-full bg-transparent border-b border-gray-200 dark:border-zinc-800 pb-2 text-sm text-gray-800 dark:text-zinc-200 placeholder-gray-300 dark:placeholder-zinc-700 focus:outline-hidden focus:border-gray-400 dark:focus:border-zinc-600 transition-colors"
+          className={`w-full bg-transparent border-b border-gray-200 dark:border-zinc-800 pb-2 text-sm text-gray-800 dark:text-zinc-200 placeholder:text-gray-500 dark:placeholder:text-zinc-400 focus:border-gray-400 dark:focus:border-zinc-600 transition-colors ${FOCUS_RING}`}
         />
         <button
           type="submit"
@@ -233,23 +235,30 @@ export default function EnrollPage() {
             !status?.passkeysAvailable ||
             (!status?.canEnroll && !token)
           }
-          className="self-end text-sm text-gray-400 dark:text-zinc-500 hover:text-gray-900 dark:hover:text-zinc-100 disabled:opacity-30 transition-colors tracking-tight"
+          className={`self-end text-sm text-gray-500 dark:text-zinc-400 hover:text-gray-900 dark:hover:text-zinc-100 disabled:opacity-30 transition-colors tracking-tight ${FOCUS_RING}`}
         >
           {state === 'sending' ? 'waiting...' : 'add this device →'}
         </button>
       </form>
 
-      {state === 'error' && <p className="text-xs text-red-400">{error}</p>}
+      {state === 'error' && (
+        <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+          {error}
+        </p>
+      )}
 
-      <p className="flex gap-4 text-xs text-gray-300 dark:text-zinc-700">
-        <Link href="/keystatic" className="hover:text-blue-500 transition-colors">
+      <p className="flex gap-4 text-xs text-gray-500 dark:text-zinc-400">
+        <Link
+          href="/keystatic"
+          className={`hover:text-blue-600 dark:hover:text-blue-400 transition-colors ${FOCUS_RING}`}
+        >
           keystatic
         </Link>
         {status?.sessionActive && (
           <button
             type="button"
             onClick={logout}
-            className="hover:text-blue-500 transition-colors"
+            className={`hover:text-blue-600 dark:hover:text-blue-400 transition-colors ${FOCUS_RING}`}
           >
             log out
           </button>

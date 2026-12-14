@@ -47,4 +47,5 @@ older training data: read `node_modules/next/dist/docs/` before using a Next API
 - `docs/diary.md`: the diary: encryption, agent link (MCP), backups, recovery runbook.
 - `docs/ops.md`: Workers, backups, health checks, secrets, redacted lines, legacy archive.
 - `docs/security.md`: scanners and allowlists.
+- `docs/style.md`: style guide for every screen; `STYLE_GUARDS` in `eslint.config.mjs` enforces it.
 - `.env.example`: every environment variable.

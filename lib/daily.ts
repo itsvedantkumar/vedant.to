@@ -20,7 +20,8 @@ export async function getPublishedDailyEntry(slug: string) {
   return entry && isPublished(entry) ? entry : null;
 }
 
-export async function getRecentDailyEntries(limit = 3) {
+/** Live entries, newest first, each with its one-line preview; all of them without `limit`. */
+export async function getDailyPreviews(limit?: number) {
   const entries = (await getPublishedDailyEntries()).slice(0, limit);
   return Promise.all(
     entries.map(async ({ slug, entry }) => ({

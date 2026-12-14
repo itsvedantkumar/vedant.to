@@ -377,7 +377,7 @@ export function AgentsPanel({
                 autoComplete="off"
                 spellCheck={false}
                 disabled={working}
-                className={`min-w-0 flex-1 basis-40 rounded-lg border border-gray-200 bg-transparent px-3 py-2 text-sm text-gray-900 placeholder:text-gray-400 focus:border-gray-400 disabled:opacity-40 dark:border-zinc-800 dark:text-zinc-100 dark:focus:border-zinc-600 ${FOCUS_RING}`}
+                className={`min-w-0 flex-1 basis-40 rounded-lg border border-gray-200 bg-transparent px-3 py-2 text-sm text-gray-900 placeholder:text-gray-500 dark:placeholder:text-zinc-400 focus:border-gray-400 disabled:opacity-40 dark:border-zinc-800 dark:text-zinc-100 dark:focus:border-zinc-600 ${FOCUS_RING}`}
               />
               <button type="submit" className={BOX_BUTTON} disabled={!name || working}>
                 {!working

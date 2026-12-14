@@ -75,7 +75,7 @@ export default function KeystaticLoginPage() {
       <h1 className="font-medium text-2xl tracking-tight">unlock keystatic</h1>
 
       {status && !status.configured && (
-        <p className="text-sm text-red-400">
+        <p className="text-sm text-red-600 dark:text-red-400">
           auth is not configured — KEYSTATIC_SESSION_SECRET is missing.
         </p>
       )}
@@ -85,7 +85,7 @@ export default function KeystaticLoginPage() {
           type="button"
           onClick={unlockWithPasskey}
           disabled={state === 'sending'}
-          className="w-full border border-gray-200 dark:border-zinc-800 rounded-lg px-4 py-3 text-sm text-gray-800 dark:text-zinc-200 hover:border-gray-400 dark:hover:border-zinc-600 disabled:opacity-30 transition-colors tracking-tight"
+          className={`w-full border border-gray-200 dark:border-zinc-800 rounded-lg px-4 py-3 text-sm text-gray-800 dark:text-zinc-200 hover:border-gray-400 dark:hover:border-zinc-600 disabled:opacity-30 transition-colors tracking-tight ${FOCUS_RING}`}
         >
           {state === 'sending' ? 'waiting for passkey...' : 'unlock with passkey →'}
         </button>
@@ -102,7 +102,7 @@ export default function KeystaticLoginPage() {
       )}
 
       {state === 'error' && (
-        <p role="alert" className="text-xs text-red-400">
+        <p role="alert" className="text-xs text-red-600 dark:text-red-400">
           {error}
         </p>
       )}
@@ -110,7 +110,7 @@ export default function KeystaticLoginPage() {
       <p className="text-xs text-gray-500 dark:text-zinc-400">
         <Link
           href="/auth/keystatic/enroll"
-          className={`hover:text-blue-500 transition-colors ${FOCUS_RING}`}
+          className={`hover:text-blue-600 dark:hover:text-blue-400 transition-colors ${FOCUS_RING}`}
         >
           manage devices
         </Link>
