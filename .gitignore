@@ -38,6 +38,7 @@ yarn-error.log*
 # local agent tooling
 .claude/
 .conductor/
+.omp/plans/
 # local scan output (/security, ZAP, nuclei)
 .audit/
 .context

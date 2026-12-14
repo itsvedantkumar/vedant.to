@@ -248,6 +248,7 @@ environment variable, domains, first passkeys, the ops Worker and a final check.
 - [docs/diary.md](docs/diary.md): the private, agent-written diary, its keys and recovery.
 - [docs/ops.md](docs/ops.md): Workers, backups, health checks, redacted lines, legacy archive.
 - [docs/security.md](docs/security.md): scanners and repository security settings.
+- [docs/style.md](docs/style.md): the style guide (colours, type, controls) and its lint rule.
 - [DEPLOY.md](DEPLOY.md): a fork from zero to a live copy.
 - [.env.example](.env.example): every environment variable.
 - [.omp/AGENTS.md](.omp/AGENTS.md): build, test, lint and run commands for agents.

@@ -88,7 +88,7 @@ export default async function BlogPost({
         }}
       />
       <h1 className="text-2xl font-medium tracking-tight mb-0">{post.title}</h1>
-      <div className="flex items-center gap-3 mt-2 mb-8 text-sm text-neutral-500 dark:text-neutral-400">
+      <div className="flex items-center gap-3 mt-2 mb-8 text-sm text-gray-500 dark:text-zinc-400">
         <span>{formatDate(post.publishedAt, 'long')}</span>
         <span aria-hidden>·</span>
         <span>{minutes} min read</span>
@@ -117,12 +117,12 @@ export default async function BlogPost({
           {older ? (
             <Link
               href={`/blog/${older.slug}`}
-              className={`group max-w-[45%] text-gray-500 hover:text-blue-600 dark:text-gray-400 ${FOCUS_RING}`}
+              className={`group max-w-[45%] ${FOCUS_RING}`}
             >
               <span className="block text-xs text-gray-500 dark:text-zinc-400">
                 ← Older
               </span>
-              <span className="text-gray-900 dark:text-gray-100">
+              <span className="text-gray-900 dark:text-zinc-100 group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors duration-150">
                 {older.entry.title}
               </span>
             </Link>
@@ -132,12 +132,12 @@ export default async function BlogPost({
           {newer ? (
             <Link
               href={`/blog/${newer.slug}`}
-              className={`group max-w-[45%] text-right text-gray-500 hover:text-blue-600 dark:text-gray-400 ${FOCUS_RING}`}
+              className={`group max-w-[45%] text-right ${FOCUS_RING}`}
             >
               <span className="block text-xs text-gray-500 dark:text-zinc-400">
                 Newer →
               </span>
-              <span className="text-gray-900 dark:text-gray-100">
+              <span className="text-gray-900 dark:text-zinc-100 group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors duration-150">
                 {newer.entry.title}
               </span>
             </Link>

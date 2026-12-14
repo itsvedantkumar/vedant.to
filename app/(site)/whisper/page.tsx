@@ -204,7 +204,7 @@ export default function WhisperPage() {
             aria-label="answer the question"
             aria-describedby={question ? 'whisper-question' : undefined}
             autoComplete="off"
-            className={`w-full bg-transparent border-b border-gray-200 dark:border-zinc-800 pb-2 text-sm text-gray-800 dark:text-zinc-200 placeholder-gray-500 dark:placeholder-zinc-500 focus:border-gray-400 dark:focus:border-zinc-600 transition-colors ${FOCUS_RING}`}
+            className={`w-full bg-transparent border-b border-gray-200 dark:border-zinc-800 pb-2 text-sm text-gray-800 dark:text-zinc-200 placeholder:text-gray-500 dark:placeholder:text-zinc-400 focus:border-gray-400 dark:focus:border-zinc-600 transition-colors ${FOCUS_RING}`}
           />
           <div className="flex items-center justify-between">
             {/* This slot always rendered a span (empty when no error), so the
@@ -238,7 +238,7 @@ export default function WhisperPage() {
             rows={6}
             maxLength={1000}
             autoFocus
-            className={`w-full bg-transparent border border-gray-200 dark:border-zinc-800 rounded-lg p-4 text-sm text-gray-800 dark:text-zinc-200 placeholder-gray-500 dark:placeholder-zinc-500 resize-none focus:border-gray-400 dark:focus:border-zinc-600 transition-colors leading-relaxed ${FOCUS_RING}`}
+            className={`w-full bg-transparent border border-gray-200 dark:border-zinc-800 rounded-lg p-4 text-sm text-gray-800 dark:text-zinc-200 placeholder:text-gray-500 dark:placeholder:text-zinc-400 resize-none focus:border-gray-400 dark:focus:border-zinc-600 transition-colors leading-relaxed ${FOCUS_RING}`}
           />
           <div className="flex items-center justify-between">
             <span className="text-xs text-gray-500 dark:text-zinc-400">
