@@ -70,16 +70,14 @@ export default function CrazyPage() {
             <ExternalLink href={BEFORE_PHOTOS}>me before</ExternalLink>
           </li>
           <li>
-            Convinced my e-relationship to fly from Europe to come <em>spend a month</em>{' '}
-            with me in Delhi (iykwim)
+            <Redacted id="grade9" />
           </li>
           <li>Became madly obsessed with chess, got 1800 ELO in Blitz</li>
         </Section>
 
         <Section title="In 10th grade (2022):">
           <li>
-            Convinced my, umm, <em>older</em> situationship to get me an Internship at her
-            friend&apos;s company (iykyk)
+            <Redacted id="grade10" />
           </li>
           <li>
             Published <ExternalLink href={POETRY}>poetry</ExternalLink> in international
@@ -174,6 +172,10 @@ export default function CrazyPage() {
             <ExternalLink href={CGPA_IMAGE}>My CGPA was 1.23</ExternalLink> lol
           </li>
           <li>Earned $50k in two weeks in August (ifykyk)</li>
+          <li>
+            Made &gt;$500k in profits from a traditional business (non-startup), ran with
+            2 friends for ~3 months
+          </li>
           <li>
             <Redacted id="birthday" />
           </li>

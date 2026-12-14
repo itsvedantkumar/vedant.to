@@ -180,7 +180,7 @@ npx --yes vercel@59.11.0 redeploy <production deployment url>
 ```
 
 A sensitive value cannot be read back from Vercel; keep any value you will need again (the
-whisper quiz, the redacted-lines map) in a password manager. The ops Worker's secrets are
+whisper quiz, the redacted-lines map) in the `secrets` catalog. The ops Worker's secrets are
 `RESEND_API_KEY`, `GITHUB_WEBHOOK_SECRET` and `DIARY_BACKUP_TOKEN` (see [Deploy](#deploy)).
 `DIARY_BACKUP_TOKEN` must equal the Vercel Production value of the same name.
 
@@ -210,18 +210,22 @@ current map out of shell history; `read` keeps the plaintext out of it too.
 
 ```sh
 read -rs REDACT_PASSWORD && export REDACT_PASSWORD # the gate password
-read -rs REDACTED_LINES && export REDACTED_LINES   # current map from the password manager; empty for the first line
+read -rs REDACTED_LINES && export REDACTED_LINES   # current map (catalog: vedant-to-redacted-lines); empty for the first line
 read -r TEXT                                       # the line's plaintext
 lines=$(node scripts/redact.mjs <id> "$TEXT")
 npx --yes vercel@59.11.0 env rm REDACTED_LINES production -y
 printf '%s' "$lines" | npx --yes vercel@59.11.0 env add REDACTED_LINES production --sensitive
 npx --yes vercel@59.11.0 redeploy <production deployment url>
-printf '%s\n' "$lines"                             # store this map in the password manager
+printf '%s\n' "$lines"                             # store this map in the catalog under the same name
 unset REDACT_PASSWORD REDACTED_LINES TEXT lines
 ```
 
 `<id>` matches `[a-z0-9-]{1,64}`. The script merges into the existing map and refuses a
 malformed one rather than drop its lines.
+
+The password and the current map are in the `secrets` catalog as `vedant-to-redact-password`
+and `vedant-to-redacted-lines`. A lost map is rebuilt from the live site: one right password
+on `POST /api/redact` returns every line, which are then sealed again.
 
 The page references a line by id: `<Redacted id="birthday" />`. One password
 covers every line: a correct guess returns all of them, so the password is only
