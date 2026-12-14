@@ -173,11 +173,11 @@ export default function CrazyPage() {
           </li>
           <li>Earned $50k in two weeks in August (ifykyk)</li>
           <li>
-            Made &gt;$500k in profits from a traditional business (non-startup), ran with
-            2 friends for ~3 months
+            <Redacted id="birthday" />
           </li>
           <li>
-            <Redacted id="birthday" />
+            Made &gt;$500k in profits from a traditional business (non-startup), ran with
+            2 friends for ~3 months
           </li>
         </Section>
       </div>
