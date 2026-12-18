@@ -1,0 +1,177 @@
+// Visitor pieces the analytics page and the visitors pages share: the line that
+// says who was left out (with the switch that brings the owner's own visitors
+// back) and the rows of visitors. Server components: no hooks.
+import Link from 'next/link';
+import { titleOf } from '@/lib/dashboard/page-titles';
+import { formatCount } from '@/lib/posthog/format';
+import { FOCUS_RING } from '@/lib/styles';
+import type { Visitor } from '@/lib/visitors/census';
+import {
+  depthOf,
+  deviceWords,
+  homeCountryOf,
+  networkKindWords,
+  placeWords,
+  sectionOf,
+  tagOf,
+  whenWords,
+  type View,
+} from '@/lib/visitors/labels';
+import { MUTED } from './ui';
+
+/** `1 visit`, `12 visits`. */
+export function counted(n: number, one: string, many = `${one}s`): string {
+  return `${formatCount(n)} ${n === 1 ? one : many}`;
+}
+
+/** An underlined muted link, 44 px tall so a thumb hits it. */
+export const LINE_LINK = `inline-flex min-h-11 items-center underline underline-offset-3 hover:text-blue-600 dark:hover:text-blue-400 transition-colors ${FOCUS_RING}`;
+
+/** A tag's outline: the accent for the owner's own, muted for the rest. */
+export function tagClass(accent: boolean): string {
+  const tone = accent
+    ? 'border-blue-600 text-blue-600 dark:border-blue-400 dark:text-blue-400'
+    : 'border-gray-200 text-gray-500 dark:border-zinc-800 dark:text-zinc-400';
+  return `shrink-0 whitespace-nowrap rounded-full border px-2 text-xs leading-[18px] ${tone}`;
+}
+
+/**
+ * Who the numbers leave out, under the range picker, and the switch that
+ * brings the owner's own visitors in (`href` toggles `me`, keeping the range
+ * and group). No switch when none of the visitors were his.
+ */
+export function LeftOut({
+  left,
+  mine,
+  href,
+}: {
+  left: View['left'];
+  mine: boolean;
+  href: string;
+}) {
+  const yours =
+    left.mine > 0
+      ? counted(left.mine, 'visitor that was you', 'visitors that were you')
+      : null;
+  const automated =
+    left.automated > 0 ? `${formatCount(left.automated)} automated` : null;
+  let words: string;
+  if (!yours && !automated) words = 'nothing left out.';
+  else if (mine && yours) {
+    words = `including ${yours}${automated ? ` · left out: ${automated}` : ''}`;
+  } else words = `left out: ${[yours, automated].filter(Boolean).join(' · ')}`;
+  return (
+    <p
+      className={`mt-1 mb-1 flex flex-wrap items-center justify-between gap-x-4 text-[13px] ${MUTED}`}
+    >
+      <span className="py-3">{words}</span>
+      {yours && (
+        <Link
+          href={href}
+          prefetch={false}
+          role="switch"
+          aria-checked={mine}
+          className={`whitespace-nowrap ${LINE_LINK}`}
+        >
+          {mine ? 'leave mine out' : 'include mine'}
+        </Link>
+      )}
+    </p>
+  );
+}
+
+/**
+ * The page a visitor read most: with `end`, the longest of the pages they
+ * finished; else the one with the most seconds; else the first page viewed in
+ * the section they came for. Null when they viewed nothing.
+ */
+function readPath(v: Visitor): string | null {
+  const candidates =
+    v.depth === 'end' ? v.reading.filter((r) => depthOf([r]) === 'end') : v.reading;
+  const longest = candidates
+    .filter((r) => r.seconds > 0)
+    .sort((a, b) => b.seconds - a.seconds)[0];
+  if (longest) return longest.path;
+  return v.paths.filter((p) => sectionOf(p) === v.reads).sort()[0] ?? v.paths[0] ?? null;
+}
+
+/** The muted line under a visitor's title: network, where from, how much, what. */
+function aboutWords(v: Visitor, titles: Map<string, string>): string {
+  const network = v.network
+    ? v.network.kind === 'vpn'
+      ? v.network.name
+      : `${v.network.name} · ${networkKindWords(v.network.kind)}`
+    : 'network unknown';
+  const parts = [
+    network,
+    v.sourceSite,
+    counted(v.sessions, 'visit'),
+    counted(v.views, 'page'),
+  ];
+  const path = readPath(v);
+  if (path) {
+    parts.push(`read ${titleOf(titles, path)}${v.depth === 'end' ? ' to the end' : ''}`);
+  }
+  return parts.join(' · ');
+}
+
+/** `device · place`: what a visitor is called on their row and their page. */
+export function visitorTitle(v: Visitor, homeCountry: string | null): string {
+  return `${deviceWords(v)} · ${placeWords(v, homeCountry)}`;
+}
+
+/**
+ * Visitors as rows, each a link to the visitor's page carrying `query` (the
+ * current `?range=…&me=1`, or `''`). Places name the country only when it is
+ * not the one most rows share.
+ */
+export function VisitorRows({
+  rows,
+  titles,
+  now,
+  query,
+}: {
+  rows: readonly Visitor[];
+  titles: Map<string, string>;
+  now: string;
+  query: string;
+}) {
+  const home = homeCountryOf(rows);
+  return (
+    <ol className="divide-y divide-gray-100 dark:divide-zinc-800">
+      {rows.map((v) => {
+        const tag = tagOf(v);
+        return (
+          <li key={v.id}>
+            <Link
+              href={`/dashboard/analytics/visitors/${encodeURIComponent(v.id)}${query}`}
+              prefetch={false}
+              className={`group block min-h-11 py-2.5 ${FOCUS_RING}`}
+            >
+              <span className="flex items-center gap-2">
+                <span className="min-w-0 truncate text-sm text-gray-900 group-hover:text-blue-600 dark:text-zinc-100 dark:group-hover:text-blue-400 transition-colors">
+                  {visitorTitle(v, home)}
+                </span>
+                {tag && (
+                  <span className={tagClass(tag === 'you' || tag === 'probably you')}>
+                    {tag}
+                  </span>
+                )}
+                <span
+                  className={`ml-auto shrink-0 whitespace-nowrap pl-1 text-xs tabular-nums ${MUTED}`}
+                >
+                  {whenWords(v.lastSeen, now)}
+                </span>
+              </span>
+              <span
+                className={`mt-0.5 line-clamp-2 text-[13px] leading-snug lg:line-clamp-1 ${MUTED}`}
+              >
+                {aboutWords(v, titles)}
+              </span>
+            </Link>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}

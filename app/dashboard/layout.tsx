@@ -2,6 +2,7 @@
 export const dynamic = 'force-dynamic';
 
 import type { Metadata } from 'next';
+import { Suspense } from 'react';
 import { redirect } from 'next/navigation';
 import { BackLink } from '@/components/dashboard/back-link';
 import { hasDashboardSession, loginPath } from '@/lib/dashboard/session';
@@ -26,7 +27,10 @@ export default async function DashboardLayout({
     <div className="min-h-screen bg-white text-gray-900 dark:bg-zinc-950 dark:text-zinc-200">
       {/* One narrow column; a page opts into the wide card grid by rendering data-wide. */}
       <main className="max-w-[60ch] p-8 has-[[data-wide]]:max-w-6xl has-[[data-wide]]:px-4 sm:has-[[data-wide]]:px-8">
-        <BackLink />
+        {/* It reads the search params, which need a Suspense boundary. */}
+        <Suspense fallback={null}>
+          <BackLink />
+        </Suspense>
         {children}
       </main>
     </div>

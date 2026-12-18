@@ -1,13 +1,17 @@
-// Shown at once while the analytics page asks PostHog: the nine cards at their
-// real spans and about their real heights, so the grid does not jump in.
+// Shown at once while the analytics page asks PostHog: the thirteen cards at
+// their real spans and about their real heights, so the grid does not jump in.
 const CARDS = [
   'h-[372px] lg:col-span-8',
   'h-[372px] lg:col-span-4',
+  'h-48 lg:col-span-3',
+  'h-48 lg:col-span-3',
+  'h-48 lg:col-span-3',
+  'h-48 lg:col-span-3',
+  'h-80 lg:col-span-4',
   'h-80 lg:col-span-4',
   'h-80 lg:col-span-4',
   'h-80 lg:col-span-4',
   'h-80 lg:col-span-8',
-  'h-80 lg:col-span-4',
   'h-[560px] lg:col-span-12',
   'h-32 lg:col-span-12',
 ];

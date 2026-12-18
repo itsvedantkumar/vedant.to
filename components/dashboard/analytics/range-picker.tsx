@@ -22,7 +22,14 @@ function Label({ text }: { text: string }) {
   return <span className={pending ? 'animate-pulse' : undefined}>{text}</span>;
 }
 
-export function RangePicker({ current }: { current: AnalyticsRange }) {
+/** `extra` is appended to each range's query (`&me=1&group=…`), so it survives a range change. */
+export function RangePicker({
+  current,
+  extra = '',
+}: {
+  current: AnalyticsRange;
+  extra?: string;
+}) {
   return (
     <nav
       aria-label="time range"
@@ -40,7 +47,7 @@ export function RangePicker({ current }: { current: AnalyticsRange }) {
         ) : (
           <Link
             key={range}
-            href={`?range=${range}`}
+            href={`?range=${range}${extra}`}
             prefetch={false}
             className={`${ITEM} text-gray-500 transition-colors hover:text-gray-900 dark:text-zinc-400 dark:hover:text-zinc-100 ${FOCUS_RING}`}
           >

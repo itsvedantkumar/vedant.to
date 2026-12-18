@@ -10,6 +10,8 @@ export const REFRESH_MS = 60_000;
 export type LiveUpdate = { stale: false; view: LiveView } | { stale: true };
 
 export type LivePoll = {
+  /** Counts the owner's own visitors too (`?me=1`), as the page around it does. */
+  mine: boolean;
   fetch: (url: string, init: RequestInit) => Promise<Response>;
   isVisible: () => boolean;
   /** Calls `listener` on each visibility change; returns the unsubscribe. */
@@ -18,13 +20,20 @@ export type LivePoll = {
 };
 
 /** Starts refreshing; returns the stop, after which nothing is asked or reported. */
-export function pollLive({ fetch, isVisible, watchVisibility, onUpdate }: LivePoll) {
+export function pollLive({
+  mine,
+  fetch,
+  isVisible,
+  watchVisibility,
+  onUpdate,
+}: LivePoll) {
+  const url = mine ? `${LIVE_URL}?me=1` : LIVE_URL;
   let running = true;
   async function refresh() {
     if (!isVisible()) return;
     let update: LiveUpdate;
     try {
-      const res = await fetch(LIVE_URL, { cache: 'no-store' });
+      const res = await fetch(url, { cache: 'no-store' });
       if (!res.ok) throw new Error(`live route answered ${res.status}`);
       // A signed-out tab gets the sign-in page: not JSON, so a failure too.
       update = { stale: false, view: (await res.json()) as LiveView };

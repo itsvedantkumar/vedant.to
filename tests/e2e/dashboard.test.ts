@@ -138,3 +138,27 @@ test('after sign-out, Back shows the sign-in page, never a dashboard page', asyn
     await context.close();
   }
 });
+
+test('the visitors pages fit a phone and their back links step up, keeping the range', async (t) => {
+  if (redisMissing) return t.skip('redis-server is not installed (brew install redis)');
+  for (const { name, browser } of browsers) {
+    const context = await signedIn(browser);
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(String(err)));
+
+    await page.goto('/dashboard/analytics/visitors/a-visitor?range=30d&me=1');
+    await page.getByText(NOT_CONNECTED).waitFor();
+    await page.getByRole('link', { name: '← visitors' }).click();
+    await reach(page, /\/dashboard\/analytics\/visitors\?range=30d&me=1$/);
+    await page.getByText(NOT_CONNECTED).waitFor();
+    const wide = await page.evaluate(() => document.documentElement.scrollWidth);
+    assert.ok(wide <= 390, `${name}: the list scrolls sideways (${wide} px)`);
+
+    await page.getByRole('link', { name: '← analytics' }).click();
+    await reach(page, /\/dashboard\/analytics\?range=30d&me=1$/);
+    await page.getByRole('link', { name: '← admin' }).waitFor();
+    assert.deepEqual(errors, [], name);
+    await context.close();
+  }
+});
