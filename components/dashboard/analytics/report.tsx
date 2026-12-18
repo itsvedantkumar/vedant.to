@@ -152,13 +152,14 @@ function Empty() {
 function Pages({ pages, titles }: { pages: PageRow[]; titles: Map<string, string> }) {
   if (pages.length === 0) return <Empty />;
   return (
-    <ol className="mt-2 space-y-2">
+    <ol className="mt-2 space-y-3">
+      {/* Title on its own line: beside the counts, a phone left it ~10 characters. */}
       {pages.map((page) => (
-        <li key={page.path} className="flex items-baseline justify-between gap-4">
-          <span className="min-w-0 truncate text-gray-900 dark:text-zinc-100">
+        <li key={page.path}>
+          <span className="block text-gray-900 dark:text-zinc-100">
             {titles.get(page.path) ?? page.path}
           </span>
-          <span className={`shrink-0 text-sm tabular-nums ${MUTED}`}>
+          <span className={`block text-sm tabular-nums ${MUTED}`}>
             {people(page.visitors)}
             {page.depth === null ? '' : ` · read ${page.depth}% on average`}
           </span>

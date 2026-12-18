@@ -41,6 +41,12 @@ older training data: read `node_modules/next/dist/docs/` before using a Next API
   live services (`tests/setup.mjs` clears their variables).
 - Work in a git worktree per branch, cut from fresh `origin/main`; never in the main checkout.
 - Production failures are fixed forward. No force-push.
+- Reader errors are the agent's job, not the owner's: at the start of real work here, query
+  PostHog (project 505234) for `$exception` events of the last 14 days, grouped by
+  `properties.$exception_types[1]` and `$exception_values[1]`, through `mcp__secrets_run` with
+  the catalog's PostHog personal key (`mcp__secrets_list` query `posthog`; HogQL endpoint as in
+  `lib/posthog/query.ts`). Fix any that
+  come from this site's code; extension, bot and in-app-browser noise needs no action.
 
 ## Docs
 
