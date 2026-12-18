@@ -54,6 +54,10 @@ function mockFetch(
 /** Whitespace-insensitive, so a template may wrap its lines. */
 const oneLine = (sql: string): string => sql.replace(/\s+/g, ' ').trim();
 
+/** As oneLine, and a bracket's inner edge may take a line break too. */
+const pinned = (sql: string): string =>
+  oneLine(sql).replace(/\( /g, '(').replace(/ \)/g, ')');
+
 test('runHogQL: posts the query to the project with the key as a bearer token', async (t) => {
   const calls = mockFetch(t, () =>
     Response.json({ results: [[1, 'a']], columns: ['n', 's'] })
@@ -180,6 +184,21 @@ test('the trend buckets by hour today, by day, and by week over a year', () => {
   assert.ok(visitsSql('today').includes('toHour($start_timestamp) AS i'));
   assert.ok(
     oneLine(visitsSql('90d')).includes('FROM sessions WHERE ($start_timestamp >= now()')
+  );
+});
+
+test('visits, flow and new-or-returning read as the plan’s SQL', () => {
+  assert.equal(
+    pinned(visitsSql('30d')),
+    "SELECT if($start_timestamp >= now() - INTERVAL 30 DAY, 1, 0) AS is_cur, dateDiff('day', toDate(if($start_timestamp >= now() - INTERVAL 30 DAY, now() - INTERVAL 30 DAY, now() - INTERVAL 30 DAY - INTERVAL 30 DAY)), toDate($start_timestamp)) AS i, count(), sum($session_duration), toDate(now()), toHour(now()) FROM sessions WHERE ($start_timestamp >= now() - INTERVAL 30 DAY OR ($start_timestamp >= now() - INTERVAL 30 DAY - INTERVAL 30 DAY AND $start_timestamp < now() - INTERVAL 30 DAY)) GROUP BY is_cur, i ORDER BY is_cur, i LIMIT 1000"
+  );
+  assert.equal(
+    pinned(flowSql('30d')),
+    "SELECT src, p[1] AS p1, p[2] AS p2, p[3] AS p3, count() AS visits FROM (SELECT properties.$session_id AS sid, arrayCompact(arrayMap(x -> x.2, arraySort(x -> x.1, groupArray((timestamp, properties.$pathname))))) AS p, argMin(coalesce(properties.$referring_domain, '$direct'), timestamp) AS src FROM events WHERE event = '$pageview' AND timestamp >= now() - INTERVAL 30 DAY AND properties.$session_id IS NOT NULL AND properties.$pathname IS NOT NULL GROUP BY sid) GROUP BY src, p1, p2, p3 ORDER BY visits DESC LIMIT 2000"
+  );
+  assert.equal(
+    pinned(newReturningSql('30d')),
+    "SELECT countIf(first >= now() - INTERVAL 30 DAY), countIf(first < now() - INTERVAL 30 DAY) FROM (SELECT distinct_id, min(timestamp) AS first, max(timestamp) AS last FROM events WHERE event = '$pageview' GROUP BY distinct_id HAVING last >= now() - INTERVAL 30 DAY)"
   );
 });
 
@@ -315,6 +334,29 @@ test('mapOverview: a year runs by week, Monday to Monday', () => {
   assert.equal(overview.labels.at(-1), 'Dec 14');
   assert.equal(overview.metrics[2].now[52], 4);
   assert.equal(overview.metrics[3].now[52], 100);
+});
+
+// On a Tuesday the 365 days before start on a Sunday and touch 54 Monday weeks,
+// one more than the chart has; that bucket still counts in the totals.
+test('mapOverview: a year’s totals count every row, even a bucket off the chart', () => {
+  const today = '2026-12-22';
+  const overview = mapOverview(
+    '12m',
+    [[0, 0, 0, 0]],
+    [],
+    [
+      [1, 52, 3, 30, today, 10],
+      [0, 0, 3, 60, today, 10],
+      [0, 53, 4, 40, today, 10],
+    ]
+  );
+  assert.equal(overview.labels.length, 53);
+  const [, , visits, seconds] = overview.metrics;
+  assert.deepEqual([visits.total, visits.before], [3, 7]);
+  assert.deepEqual([seconds.total, seconds.before], [10, 14]);
+  assert.equal(visits.prev.length, 53);
+  assert.equal(visits.prev[0], 3);
+  assert.equal(seconds.prev[0], 20);
 });
 
 test('mapOverview: no rows at all gives empty series', () => {
@@ -465,6 +507,21 @@ test('mapTech: unknown device types add up to one `other`', () => {
   );
 });
 
+test('mapTech: devices biggest first, so the solid part of the ring is the largest', () => {
+  assert.deepEqual(
+    mapTech([
+      ['Mobile', 'Safari', 'iOS', 30],
+      ['Desktop', 'Chrome', 'Windows', 25],
+      ['Desktop', 'Chrome', 'Mac OS X', 20],
+      ['Desktop', 'Firefox', 'Linux', 10],
+    ]).devices,
+    [
+      { label: 'computer', share: 65 },
+      { label: 'phone', share: 35 },
+    ]
+  );
+});
+
 test('mapTech: plain device names, top browsers and systems', () => {
   const tech = mapTech([
     ['Mobile', 'Chrome', 'Android', 6],
@@ -509,9 +566,27 @@ test('mapFlow: plain sources, null pages, rows without a first page dropped', ()
       ['t.co', '', null, null, 1],
     ]),
     [
-      { source: 'direct', pages: ['/', null, null], visits: 157 },
-      { source: 'direct', pages: ['/', null, null], visits: 2 },
+      { source: 'direct', pages: ['/', null, null], visits: 159 },
       { source: 'google.com', pages: ['/', '/a', '/b'], visits: 5 },
+    ]
+  );
+});
+
+test('mapFlow: rows that read the same are one journey, most visits first', () => {
+  assert.deepEqual(
+    mapFlow([
+      ['t.co', '/', null, null, 12],
+      ['www.google.com', '/', null, null, 9],
+      ['google.com', '/', null, null, 6],
+      ['$direct', '/a', null, null, 4],
+      [SITE_HOST, '/a', null, null, 1],
+      ['google.com', '/', '/a', null, 1],
+    ]),
+    [
+      { source: 'google.com', pages: ['/', null, null], visits: 15 },
+      { source: 't.co', pages: ['/', null, null], visits: 12 },
+      { source: 'direct', pages: ['/a', null, null], visits: 5 },
+      { source: 'google.com', pages: ['/', '/a', null], visits: 1 },
     ]
   );
 });
@@ -554,6 +629,8 @@ test('formatDuration reads seconds, minutes and hours', () => {
   assert.equal(formatDuration(0), '0s');
   assert.equal(formatDuration(48), '48s');
   assert.equal(formatDuration(108), '1m 48s');
+  assert.equal(formatDuration(60), '1m');
+  assert.equal(formatDuration(120), '2m');
   assert.equal(formatDuration(3900), '1h 05m');
 });
 
@@ -562,13 +639,19 @@ test('formatCount groups thousands', () => {
   assert.equal(formatCount(12), '12');
 });
 
-test('niceMax rounds up to 1, 2, 4 or 8 times a power of ten, never under 4', () => {
+// Four ticks of 1, 2, 2.5 or 5 × 10^k read as round numbers; 2.5 only from 25 up.
+test('niceMax is four round steps, never under 4', () => {
   assert.equal(niceMax(0), 4);
   assert.equal(niceMax(3), 4);
   assert.equal(niceMax(5), 8);
-  assert.equal(niceMax(9), 10);
+  assert.equal(niceMax(9), 20);
+  assert.equal(niceMax(10), 20);
   assert.equal(niceMax(11), 20);
   assert.equal(niceMax(37), 40);
   assert.equal(niceMax(81), 100);
+  assert.equal(niceMax(150), 200);
   assert.equal(niceMax(400), 400);
+  assert.equal(niceMax(401), 800);
+  assert.equal(niceMax(801), 1000);
+  assert.equal(niceMax(Number.NaN), 4);
 });

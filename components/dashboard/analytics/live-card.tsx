@@ -3,43 +3,33 @@
 import { useEffect, useState } from 'react';
 import type { LiveView } from '@/lib/dashboard/page-titles';
 import { formatCount } from '@/lib/posthog/format';
+import { pollLive } from './live-poll';
 import { BarList, ERROR, Failed, MUTED } from './ui';
 
-const REFRESH_MS = 60_000;
-
 /**
- * People on the site in the last 30 minutes. Asks the live route once a
- * minute, and when the tab comes back into view; a hidden tab asks nothing,
- * so an open laptop does not spend the PostHog query budget.
+ * People on the site in the last 30 minutes, refreshed once a minute while the
+ * tab is in view (./live-poll). A failed refresh keeps the last numbers.
  */
 export function LiveCard({ initial }: { initial: LiveView | null }) {
   const [view, setView] = useState(initial);
   const [stale, setStale] = useState(false);
 
-  useEffect(() => {
-    let live = true;
-    async function refresh() {
-      if (document.visibilityState !== 'visible') return;
-      try {
-        const res = await fetch('/api/dashboard/analytics/live', { cache: 'no-store' });
-        if (!res.ok) throw new Error(`live route answered ${res.status}`);
-        const next = (await res.json()) as LiveView;
-        if (live) {
-          setView(next);
-          setStale(false);
-        }
-      } catch {
-        if (live) setStale(true);
-      }
-    }
-    const timer = setInterval(refresh, REFRESH_MS);
-    document.addEventListener('visibilitychange', refresh);
-    return () => {
-      live = false;
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', refresh);
-    };
-  }, []);
+  useEffect(
+    () =>
+      pollLive({
+        fetch: (url, init) => fetch(url, init),
+        isVisible: () => document.visibilityState === 'visible',
+        watchVisibility: (listener) => {
+          document.addEventListener('visibilitychange', listener);
+          return () => document.removeEventListener('visibilitychange', listener);
+        },
+        onUpdate: (update) => {
+          if (!update.stale) setView(update.view);
+          setStale(update.stale);
+        },
+      }),
+    []
+  );
 
   if (!view) return <Failed />;
   const busiest = Math.max(...view.perMinute, 0);

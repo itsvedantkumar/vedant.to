@@ -276,8 +276,6 @@ function ranked(counts: Map<string, number>, top = Infinity): LabelCount[] {
     .slice(0, top);
 }
 
-const sum = (values: number[]): number => values.reduce((a, b) => a + b, 0);
-
 export type Totals = {
   visitors: number;
   views: number;
@@ -352,6 +350,16 @@ function series(rows: unknown[][], column: number, n: number) {
   return { now, prev };
 }
 
+/**
+ * One column of `[is_cur, …]` rows summed per period, over every row: a year
+ * that starts on a Sunday touches one more week than the chart has.
+ */
+function periodTotals(rows: unknown[][], column: number) {
+  const totals = { now: 0, prev: 0 };
+  for (const row of rows) totals[num(row[0]) === 1 ? 'now' : 'prev'] += num(row[column]);
+  return totals;
+}
+
 const average = (seconds: number, visits: number): number =>
   visits > 0 ? Math.round(seconds / visits) : 0;
 
@@ -376,6 +384,8 @@ export function mapOverview(
   const views = series(trend, 3, n);
   const visitCounts = series(visits, 2, n);
   const seconds = series(visits, 3, n);
+  const visitTotals = periodTotals(visits, 2);
+  const secondTotals = periodTotals(visits, 3);
   const perVisit = (period: 'now' | 'prev') =>
     seconds[period].map((s, i) => average(s, visitCounts[period][i]));
   return {
@@ -386,14 +396,14 @@ export function mapOverview(
       { key: 'views', total: t.views, before: t.prevViews, ...views },
       {
         key: 'visits',
-        total: sum(visitCounts.now),
-        before: sum(visitCounts.prev),
+        total: visitTotals.now,
+        before: visitTotals.prev,
         ...visitCounts,
       },
       {
         key: 'seconds',
-        total: average(sum(seconds.now), sum(visitCounts.now)),
-        before: average(sum(seconds.prev), sum(visitCounts.prev)),
+        total: average(secondTotals.now, visitTotals.now),
+        before: average(secondTotals.prev, visitTotals.prev),
         now: perVisit('now'),
         prev: perVisit('prev'),
       },
@@ -517,8 +527,8 @@ const techName = (value: unknown): string =>
 
 /**
  * Rows `[device, browser, os, visitors]`. Devices as whole-percent shares by
- * plain name, every unknown type counted once as `other`; top four browsers
- * and systems.
+ * plain name, biggest first, every unknown type counted once as `other`; top
+ * four browsers and systems.
  */
 export function mapTech(rows: unknown[][]): Tech {
   const devices = new Map<string, number>();
@@ -536,9 +546,9 @@ export function mapTech(rows: unknown[][]): Tech {
     devices:
       total === 0
         ? []
-        : [...devices].map(([label, n]) => ({
+        : ranked(devices).map(({ label, count }) => ({
             label,
-            share: Math.round((n / total) * 100),
+            share: Math.round((count / total) * 100),
           })),
     browsers: ranked(browsers, 4),
     systems: ranked(systems, 4),
@@ -553,20 +563,25 @@ export function mapNewReturning(rows: unknown[][]): NewReturning {
 const flowPage = (value: unknown): string | null =>
   value === null || value === undefined || value === '' ? null : String(value);
 
-/** Rows `[src, p1, p2, p3, visits]`; a visit without a first page is dropped. */
+/**
+ * Rows `[src, p1, p2, p3, visits]`; a visit without a first page is dropped.
+ * Rows that read the same once named (`www.google.com` and `google.com`) are
+ * one journey; most visits first.
+ */
 export function mapFlow(rows: unknown[][]): FlowRow[] {
-  const out: FlowRow[] = [];
+  const journeys = new Map<string, FlowRow>();
   for (const [src, p1, p2, p3, visits] of rows) {
     const first = flowPage(p1);
     if (first === null) continue;
-    const source = String(src);
-    out.push({
-      source: source === '$direct' || source === SITE_HOST ? 'direct' : siteLabel(source),
-      pages: [first, flowPage(p2), flowPage(p3)],
-      visits: num(visits),
-    });
+    const site = String(src);
+    const source = site === '$direct' || site === SITE_HOST ? 'direct' : siteLabel(site);
+    const pages: FlowRow['pages'] = [first, flowPage(p2), flowPage(p3)];
+    const key = JSON.stringify([source, ...pages]);
+    const journey = journeys.get(key) ?? { source, pages, visits: 0 };
+    journey.visits += num(visits);
+    journeys.set(key, journey);
   }
-  return out;
+  return [...journeys.values()].sort((a, b) => b.visits - a.visits);
 }
 
 export type PageRow = { path: string; visitors: number; depth: number | null };

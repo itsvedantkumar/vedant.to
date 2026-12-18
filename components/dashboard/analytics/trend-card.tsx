@@ -1,9 +1,10 @@
 'use client';
 
 import { useState } from 'react';
-import { changeOf, formatCount, formatDuration, niceMax } from '@/lib/posthog/format';
+import { changeOf } from '@/lib/posthog/format';
 import type { Metric, MetricKey, Overview } from '@/lib/posthog/query';
 import { FOCUS_RING } from '@/lib/styles';
+import { chartScale, pickedOn, pointAt, valueOf, type Picked } from './trend-math';
 import { Empty, MUTED } from './ui';
 
 const NAMES: Record<MetricKey, string> = {
@@ -16,9 +17,6 @@ const NAMES: Record<MetricKey, string> = {
 const WIDTH = 1000;
 const HEIGHT = 220;
 const ACCENT_TEXT = 'text-blue-600 dark:text-blue-400';
-
-const valueOf = (key: MetricKey, n: number) =>
-  key === 'seconds' ? formatDuration(n) : formatCount(n);
 
 export type PeriodWords = { now: string; before: string };
 
@@ -72,16 +70,17 @@ export function TrendCard({
   words: PeriodWords;
 }) {
   const [key, setKey] = useState<MetricKey>('visitors');
-  const [hover, setHover] = useState<number | null>(null);
+  // Kept with its labels: a new range keeps this state but not its dates.
+  const [picked, setPicked] = useState<Picked | null>(null);
+  const hover = pickedOn(picked, overview.labels);
   const metric = overview.metrics.find((m) => m.key === key) ?? overview.metrics[0];
   const n = overview.labels.length;
   const pointLabel = (i: number) =>
     overview.unit === 'week' ? `week of ${overview.labels[i]}` : overview.labels[i];
 
   function pick(clientX: number, box: DOMRect) {
-    if (n === 0 || box.width === 0) return;
-    const at = Math.round(((clientX - box.left) / box.width) * (n - 1));
-    setHover(Math.min(Math.max(at, 0), n - 1));
+    const at = pointAt(clientX, box.left, box.width, n);
+    if (at !== null) setPicked({ labels: overview.labels, at });
   }
 
   return (
@@ -122,7 +121,7 @@ export function TrendCard({
           hover={hover}
           pointLabel={pointLabel}
           onPick={pick}
-          onLeave={() => setHover(null)}
+          onLeave={() => setPicked(null)}
         />
       )}
     </>
@@ -147,10 +146,12 @@ function Chart({
   onLeave: () => void;
 }) {
   const n = labels.length;
-  const max = niceMax(Math.max(...metric.now, ...metric.prev, 0));
-  const now = points(metric.now, max);
-  const prev = points(metric.prev, max);
-  const ticks = [1, 0.75, 0.5, 0.25, 0].map((f) => valueOf(metric.key, max * f));
+  const { top, ticks } = chartScale(
+    metric.key,
+    Math.max(...metric.now, ...metric.prev, 0)
+  );
+  const now = points(metric.now, top);
+  const prev = points(metric.prev, top);
   const peak = metric.now.indexOf(Math.max(...metric.now));
   const name = NAMES[metric.key];
   const hoverX = hover === null ? 0 : n > 1 ? (hover / (n - 1)) * 100 : 50;

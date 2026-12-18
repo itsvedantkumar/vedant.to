@@ -7,11 +7,16 @@ export function formatCount(n: number): string {
   return COUNT.format(n);
 }
 
-/** `48s`, `1m 48s`, `1h 05m`. */
+/** `48s`, `1m 48s`, `2m`, `1h 05m`. */
 export function formatDuration(seconds: number): string {
   const s = Math.max(0, Math.round(seconds));
   if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`;
+  if (s < 3600) {
+    const rest = s % 60;
+    return rest
+      ? `${Math.floor(s / 60)}m ${String(rest).padStart(2, '0')}s`
+      : `${s / 60}m`;
+  }
   const minutes = Math.floor((s % 3600) / 60);
   return `${Math.floor(s / 3600)}h ${String(minutes).padStart(2, '0')}m`;
 }
@@ -26,12 +31,16 @@ export function changeOf(total: number, before: number): Change | null {
   return { direction: total > before ? 'up' : 'down', percent };
 }
 
-/** The chart's top: the smallest of 1, 2, 4 or 8 × 10^k at or above `max`, never under 4. */
+/**
+ * The chart's top: four equal ticks of a round step, the smallest that reaches
+ * `max`, never under 4. Steps are 1, 2 or 5 × 10^k, and 25, 250, …: a 2.5 step
+ * would put 7.5 on the axis.
+ */
 export function niceMax(max: number): number {
   if (!(max > 4)) return 4;
   for (let scale = 1; ; scale *= 10) {
-    for (const step of [1, 2, 4, 8]) {
-      if (step * scale >= max) return step * scale;
+    for (const step of scale === 1 ? [1, 2, 5] : [1, 2, 2.5, 5]) {
+      if (4 * step * scale >= max) return 4 * step * scale;
     }
   }
 }

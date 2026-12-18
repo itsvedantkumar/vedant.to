@@ -2,6 +2,7 @@
 // `mapFlow`): which sources and pages get their own node, how tall each is, and
 // the bands between them as SVG paths. Pure; the chart component only draws it.
 import { titleOf } from '@/lib/dashboard/page-titles';
+import { formatCount } from '@/lib/posthog/format';
 import type { FlowRow } from '@/lib/posthog/query';
 
 export type FlowNode = {
@@ -22,9 +23,10 @@ export type FlowChart = {
   bands: FlowBand[];
 };
 
+/** `chars`: how many characters of label, space and count fit in the gutter. */
 const SHAPES = {
-  wide: { columns: 4, width: 1000, height: 400, gutter: 150, gap: 14 },
-  narrow: { columns: 3, width: 340, height: 380, gutter: 96, gap: 12 },
+  wide: { columns: 4, width: 1000, height: 400, gutter: 150, gap: 14, chars: 19 },
+  narrow: { columns: 3, width: 340, height: 380, gutter: 96, gap: 12, chars: 13 },
 };
 const HEADINGS = ['came from', 'first page', 'second page', 'third page'];
 const NODE_WIDTH = 8;
@@ -160,6 +162,31 @@ export function layoutFlow(
     })),
     nodes: placed,
     bands,
+  };
+}
+
+const GRAPHEMES = new Intl.Segmenter('en', { granularity: 'grapheme' });
+
+/**
+ * A node's label and visit count, the title cut with `…` so both fit the
+ * gutter. Counted in characters as drawn: a struck-through letter is a letter
+ * and a combining mark, and is never split.
+ */
+export function nodeLabel(
+  label: string,
+  visits: number,
+  shape: 'wide' | 'narrow'
+): { title: string; count: string } {
+  const count = formatCount(visits);
+  const room = SHAPES[shape].chars - 1 - count.length;
+  const chars = Array.from(GRAPHEMES.segment(label), (s) => s.segment);
+  if (chars.length <= room) return { title: label, count };
+  return {
+    title: `${chars
+      .slice(0, room - 1)
+      .join('')
+      .trimEnd()}…`,
+    count,
   };
 }
 

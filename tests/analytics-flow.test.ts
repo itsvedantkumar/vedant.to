@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   layoutFlow,
+  nodeLabel,
   topJourneys,
   type FlowChart,
   type FlowNode,
@@ -65,6 +66,18 @@ test('wide: visits that left sit lowest and their bands are grey', () => {
   assert.ok(chart.bands.some((b) => b.title === 'direct → home page: 166 visits'));
 });
 
+// k = (400 − 34 − 5 × 14) / 175 visits. google.com sits under direct (34 + 166k
+// + 14) and its band enters home page below direct's 166k.
+test('wide: a band leaves under the one above it and is as thick as its visits', () => {
+  const chart = layoutFlow(ROWS, TITLES, 'wide');
+  assert.ok(chart);
+  const band = chart.bands.find((b) => b.title === 'google.com → home page: 5 visits');
+  assert.equal(
+    band?.d,
+    'M 8,328.78 C 144.33,328.78 144.33,314.78 280.67,314.78 L 280.67,323.23 C 144.33,323.23 144.33,337.23 8,337.23 Z'
+  );
+});
+
 test('wide: nodes stack from the header down with the gap, inside the chart', () => {
   const chart = layoutFlow(ROWS, TITLES, 'wide');
   assert.ok(chart);
@@ -109,6 +122,54 @@ test('a column keeps its four biggest keys; the rest are other', () => {
     ]
   );
   assert.equal(node(chart, 1, 'other pages').visits, 30);
+});
+
+// The label and its count share the gutter: 19 characters wide, 13 narrow.
+test('nodeLabel: the title gives way so the count always fits', () => {
+  assert.deepEqual(nodeLabel('home page', 171, 'wide'), {
+    title: 'home page',
+    count: '171',
+  });
+  assert.deepEqual(nodeLabel('We HAVE to export Indian Food', 9, 'wide'), {
+    title: 'We HAVE to expor…',
+    count: '9',
+  });
+  assert.deepEqual(nodeLabel('We HAVE to export Indian Food', 224, 'narrow'), {
+    title: 'We HAVE…',
+    count: '224',
+  });
+  assert.deepEqual(nodeLabel('direct', 1234, 'narrow'), {
+    title: 'direct',
+    count: '1,234',
+  });
+  for (const [visits, shape, budget] of [
+    [9, 'wide', 19],
+    [224, 'wide', 19],
+    [9, 'narrow', 13],
+    [224, 'narrow', 13],
+  ] as const) {
+    const { title, count } = nodeLabel('We HAVE to export Indian Food', visits, shape);
+    assert.ok(title.length + 1 + count.length <= budget, `${shape} ${visits}: ${title}`);
+  }
+});
+
+// content/posts/the-case-against-for-human-connection.mdoc: each struck letter
+// is a letter and a combining mark, one character on screen.
+test('nodeLabel: counts and cuts by character, never inside a struck letter', () => {
+  const title = 'The Case a̶g̶a̶i̶n̶s̶t̶ for Human Connection';
+  assert.deepEqual(nodeLabel(title, 224, 'wide'), {
+    title: 'The Case a̶g̶a̶i̶n̶…',
+    count: '224',
+  });
+  assert.deepEqual(nodeLabel(title, 9, 'wide'), {
+    title: 'The Case a̶g̶a̶i̶n̶s̶t̶…',
+    count: '9',
+  });
+  // Eleven characters, eighteen UTF-16 units: fits as it is.
+  assert.deepEqual(nodeLabel('a̶g̶a̶i̶n̶s̶t̶ for', 9, 'narrow'), {
+    title: 'a̶g̶a̶i̶n̶s̶t̶ for',
+    count: '9',
+  });
 });
 
 test('no rows: no chart', () => {

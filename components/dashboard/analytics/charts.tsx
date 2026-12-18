@@ -4,6 +4,7 @@
 import { WORLD, WORLD_VIEWBOX } from '@/lib/geo/world';
 import {
   layoutFlow,
+  nodeLabel,
   topJourneys,
   type FlowChart as FlowLayout,
 } from '@/lib/posthog/flow';
@@ -117,19 +118,16 @@ export function WorldMap({ places }: { places: Places }) {
   );
 }
 
-const cut = (text: string, max: number) =>
-  text.length > max ? `${text.slice(0, max - 1)}…` : text;
-
 function FlowSvg({
   chart,
   label,
   font,
-  chars,
+  shape,
 }: {
   chart: FlowLayout;
   label: string;
   font: number;
-  chars: number;
+  shape: 'wide' | 'narrow';
 }) {
   return (
     <svg
@@ -162,35 +160,36 @@ function FlowSvg({
           {heading.text}
         </text>
       ))}
-      {chart.nodes.map((node) => (
-        <g key={`${node.column}:${node.kind}:${node.label}`}>
-          <rect
-            x={node.x}
-            y={node.y}
-            width={8}
-            height={node.height}
-            rx={2}
-            className={
-              node.kind === 'left'
-                ? 'fill-gray-400 dark:fill-zinc-500'
-                : 'fill-blue-600 dark:fill-blue-400'
-            }
-          />
-          {/* dy centres the line; WebKit does not pass dominant-baseline on to the tspan. */}
-          <text
-            x={node.x + 14}
-            y={node.y + node.height / 2}
-            dy="0.35em"
-            fontSize={font}
-            className="fill-gray-900 dark:fill-zinc-100"
-          >
-            {`${cut(node.label, chars)} `}
-            <tspan className="fill-gray-500 dark:fill-zinc-400">
-              {formatCount(node.visits)}
-            </tspan>
-          </text>
-        </g>
-      ))}
+      {chart.nodes.map((node) => {
+        const { title, count } = nodeLabel(node.label, node.visits, shape);
+        return (
+          <g key={`${node.column}:${node.kind}:${node.label}`}>
+            <rect
+              x={node.x}
+              y={node.y}
+              width={8}
+              height={node.height}
+              rx={2}
+              className={
+                node.kind === 'left'
+                  ? 'fill-gray-400 dark:fill-zinc-500'
+                  : 'fill-blue-600 dark:fill-blue-400'
+              }
+            />
+            {/* dy centres the line; WebKit does not pass dominant-baseline on to the tspan. */}
+            <text
+              x={node.x + 14}
+              y={node.y + node.height / 2}
+              dy="0.35em"
+              fontSize={font}
+              className="fill-gray-900 dark:fill-zinc-100"
+            >
+              {`${title} `}
+              <tspan className="fill-gray-500 dark:fill-zinc-400">{count}</tspan>
+            </text>
+          </g>
+        );
+      })}
     </svg>
   );
 }
@@ -218,10 +217,10 @@ export function FlowChart({
         site.
       </p>
       <div className="hidden lg:block">
-        <FlowSvg chart={wide} label={label} font={13} chars={22} />
+        <FlowSvg chart={wide} label={label} font={13} shape="wide" />
       </div>
       <div className="max-w-md lg:hidden">
-        <FlowSvg chart={narrow} label={label} font={11} chars={14} />
+        <FlowSvg chart={narrow} label={label} font={11} shape="narrow" />
       </div>
       <h3 className={H3}>most common journeys</h3>
       <ol className="text-sm">
