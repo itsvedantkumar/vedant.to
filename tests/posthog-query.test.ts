@@ -1,31 +1,38 @@
-// The PostHog query client and the analytics page's queries: the request it
-// sends, what it does with a failure, the fixed SQL templates (the day count is
-// the only variable) and the mappers that turn rows into plain words.
+// The PostHog query client and the analytics dashboard's queries: the request
+// it sends, what it does with a failure, the fixed SQL templates (the range's
+// window is the only variable) and the mappers that turn rows into plain values.
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { SITE_HOST } from '@/lib/constants';
+import type { AnalyticsRange } from '@/lib/validation';
 import {
   PostHogQueryError,
-  RANGE_DAYS,
-  countriesSql,
-  describeChange,
-  devicesSql,
-  mapCountries,
-  mapDevices,
+  fetchOverview,
+  flowSql,
+  liveSql,
+  mapFlow,
+  mapLive,
+  mapNewReturning,
+  mapOverview,
   mapPages,
-  mapPerDay,
+  mapPlaces,
   mapProblems,
   mapSources,
+  mapTech,
   mapTotals,
+  newReturningSql,
   pagesSql,
-  perDaySql,
+  placesSql,
   problemsSql,
   readDepthSql,
   runHogQL,
   sourcesSql,
+  techSql,
   totalsSql,
-  type Days,
+  trendSql,
+  visitsSql,
 } from '@/lib/posthog/query';
+import { changeOf, formatCount, formatDuration, niceMax } from '@/lib/posthog/format';
 
 const ENV = { key: 'phx_test_key_123', projectId: '4242' };
 
@@ -43,6 +50,9 @@ function mockFetch(
   });
   return calls;
 }
+
+/** Whitespace-insensitive, so a template may wrap its lines. */
+const oneLine = (sql: string): string => sql.replace(/\s+/g, ' ').trim();
 
 test('runHogQL: posts the query to the project with the key as a bearer token', async (t) => {
   const calls = mockFetch(t, () =>
@@ -99,47 +109,105 @@ test('runHogQL: gives up after 10 seconds', async (t) => {
   assert.deepEqual(asked, [10_000]);
 });
 
+// --- SQL templates ---------------------------------------------------------------
+
 const BUILDERS = {
   totalsSql,
-  perDaySql,
+  trendSql,
+  visitsSql,
+  sourcesSql,
   pagesSql,
   readDepthSql,
-  sourcesSql,
-  countriesSql,
-  devicesSql,
   problemsSql,
+  flowSql,
+  placesSql,
+  techSql,
+  newReturningSql,
 };
 
-test('query builders embed the day count as a number', () => {
+const STARTS: Record<AnalyticsRange, string> = {
+  today: 'toStartOfDay(now())',
+  '7d': 'now() - INTERVAL 7 DAY',
+  '30d': 'now() - INTERVAL 30 DAY',
+  '90d': 'now() - INTERVAL 90 DAY',
+  '12m': 'now() - INTERVAL 365 DAY',
+};
+
+test('every range builder writes in its window’s start', () => {
   for (const [name, build] of Object.entries(BUILDERS)) {
-    for (const days of [7, 30, 90] as const) {
-      assert.ok(build(days).includes(`INTERVAL ${days} DAY`), name);
+    for (const [range, start] of Object.entries(STARTS)) {
+      assert.ok(build(range as AnalyticsRange).includes(start), `${name}(${range})`);
     }
   }
-  assert.match(totalsSql(30), /INTERVAL 60 DAY/);
 });
 
-test('query builders refuse anything but 7, 30 or 90', () => {
+test('every range builder refuses anything but the five ranges', () => {
   for (const [name, build] of Object.entries(BUILDERS)) {
-    for (const bad of [0, 5, 7.5, 365, '7', '7 DAY) OR 1=1 --', NaN]) {
-      assert.throws(() => build(bad as Days), RangeError, `${name}(${String(bad)})`);
+    for (const bad of ['1y', '7', 7, "7d' OR 1=1 --", undefined, 'toString']) {
+      assert.throws(
+        () => build(bad as AnalyticsRange),
+        {
+          name: 'RangeError',
+          message: 'analytics range must be today, 7d, 30d, 90d or 12m',
+        },
+        `${name}(${String(bad)})`
+      );
     }
   }
 });
 
-// PostHog answers at most 100 rows unless the query sets its own LIMIT; past
-// 100 tracked paths, top pages would silently lose their read depth.
-test('read depth asks for more than the 100-row default', () => {
-  assert.match(readDepthSql(90), /ORDER BY count\(\) DESC\s+LIMIT 1000$/);
+// These are the texts that ran against the live project on 2026-12-18.
+test('totals compare this period with the same length just before it', () => {
+  assert.equal(
+    oneLine(totalsSql('30d')),
+    "SELECT uniqIf(distinct_id, timestamp >= now() - INTERVAL 30 DAY), countIf(timestamp >= now() - INTERVAL 30 DAY), uniqIf(distinct_id, (timestamp >= now() - INTERVAL 30 DAY - INTERVAL 30 DAY AND timestamp < now() - INTERVAL 30 DAY)), countIf((timestamp >= now() - INTERVAL 30 DAY - INTERVAL 30 DAY AND timestamp < now() - INTERVAL 30 DAY)) FROM events WHERE event = '$pageview' AND (timestamp >= now() - INTERVAL 30 DAY OR (timestamp >= now() - INTERVAL 30 DAY - INTERVAL 30 DAY AND timestamp < now() - INTERVAL 30 DAY))"
+  );
+  // Today runs against yesterday up to this time of day, not all of yesterday.
+  assert.ok(
+    totalsSql('today').includes(
+      '(timestamp >= toStartOfDay(now()) - INTERVAL 1 DAY AND timestamp < now() - INTERVAL 1 DAY)'
+    )
+  );
 });
 
-test('RANGE_DAYS maps every range to its day count', () => {
-  assert.deepEqual(RANGE_DAYS, { '7d': 7, '30d': 30, '90d': 90 });
+test('the trend buckets by hour today, by day, and by week over a year', () => {
+  assert.equal(
+    oneLine(trendSql('7d')),
+    "SELECT if(timestamp >= now() - INTERVAL 7 DAY, 1, 0) AS is_cur, dateDiff('day', toDate(if(timestamp >= now() - INTERVAL 7 DAY, now() - INTERVAL 7 DAY, now() - INTERVAL 7 DAY - INTERVAL 7 DAY)), toDate(timestamp)) AS i, uniq(distinct_id), count(), toDate(now()), toHour(now()) FROM events WHERE event = '$pageview' AND (timestamp >= now() - INTERVAL 7 DAY OR (timestamp >= now() - INTERVAL 7 DAY - INTERVAL 7 DAY AND timestamp < now() - INTERVAL 7 DAY)) GROUP BY is_cur, i ORDER BY is_cur, i LIMIT 1000"
+  );
+  assert.ok(trendSql('today').includes('toHour(timestamp) AS i'));
+  assert.ok(trendSql('12m').includes("dateDiff('week', "));
+  assert.ok(visitsSql('today').includes('toHour($start_timestamp) AS i'));
+  assert.ok(
+    oneLine(visitsSql('90d')).includes('FROM sessions WHERE ($start_timestamp >= now()')
+  );
+});
+
+// PostHog answers at most 100 rows unless the query sets its own LIMIT.
+test('queries that can pass 100 rows set their own LIMIT', () => {
+  const limits: [string, string][] = [
+    [trendSql('12m'), 'LIMIT 1000'],
+    [visitsSql('12m'), 'LIMIT 1000'],
+    [flowSql('30d'), 'LIMIT 2000'],
+    [placesSql('30d'), 'LIMIT 1000'],
+    [techSql('30d'), 'LIMIT 500'],
+    [sourcesSql('30d'), 'LIMIT 200'],
+    [readDepthSql('90d'), 'LIMIT 1000'],
+    [pagesSql('90d'), 'LIMIT 8'],
+    [liveSql(), 'LIMIT 5000'],
+  ];
+  for (const [sql, limit] of limits) assert.ok(oneLine(sql).endsWith(limit), sql);
 });
 
 test('sources leave out visits from the site itself', () => {
-  assert.ok(sourcesSql(7).includes(`'${SITE_HOST}'`));
+  assert.ok(sourcesSql('7d').includes(`site != '${SITE_HOST}'`));
 });
+
+test('live asks for the last 30 minutes only', () => {
+  assert.ok(liveSql().includes('timestamp >= now() - INTERVAL 30 MINUTE'));
+});
+
+// --- rows to plain values ----------------------------------------------------------
 
 test('mapTotals reads the four numbers', () => {
   assert.deepEqual(mapTotals([[12, 40, 8, 30]]), {
@@ -148,35 +216,304 @@ test('mapTotals reads the four numbers', () => {
     prevVisitors: 8,
     prevViews: 30,
   });
-  assert.deepEqual(mapTotals([]), {
-    visitors: 0,
-    views: 0,
-    prevVisitors: 0,
-    prevViews: 0,
+});
+
+test('mapOverview: 7 days ends today, zero-fills, and splits the two periods', () => {
+  const today = '2026-12-05';
+  const overview = mapOverview(
+    '7d',
+    [[12, 40, 8, 30]],
+    [
+      [0, 0, 1, 2, today, 14],
+      [1, 5, 3, 7, today, 14],
+      [1, 7, 2, 4, today, 14],
+      [1, 8, 99, 99, today, 14],
+    ],
+    [
+      [0, 0, 4, 40, today, 14],
+      [1, 5, 2, 100, today, 14],
+      [1, 7, 1, 50, today, 14],
+    ]
+  );
+  assert.equal(overview.unit, 'day');
+  assert.deepEqual(overview.labels, [
+    'Nov 28',
+    'Nov 29',
+    'Nov 30',
+    'Dec 1',
+    'Dec 2',
+    'Dec 3',
+    'Dec 4',
+    'Dec 5',
+  ]);
+  assert.deepEqual(overview.metrics, [
+    {
+      key: 'visitors',
+      total: 12,
+      before: 8,
+      now: [0, 0, 0, 0, 0, 3, 0, 2],
+      prev: [1, 0, 0, 0, 0, 0, 0, 0],
+    },
+    {
+      key: 'views',
+      total: 40,
+      before: 30,
+      now: [0, 0, 0, 0, 0, 7, 0, 4],
+      prev: [2, 0, 0, 0, 0, 0, 0, 0],
+    },
+    {
+      key: 'visits',
+      total: 3,
+      before: 4,
+      now: [0, 0, 0, 0, 0, 2, 0, 1],
+      prev: [4, 0, 0, 0, 0, 0, 0, 0],
+    },
+    {
+      key: 'seconds',
+      total: 50,
+      before: 10,
+      now: [0, 0, 0, 0, 0, 50, 0, 50],
+      prev: [10, 0, 0, 0, 0, 0, 0, 0],
+    },
+  ]);
+});
+
+test('mapOverview: today runs by hour up to this hour', () => {
+  const overview = mapOverview(
+    'today',
+    [[1, 1, 0, 0]],
+    [[1, 14, 1, 1, '2026-12-18', 14]],
+    []
+  );
+  assert.equal(overview.unit, 'hour');
+  assert.equal(overview.labels.length, 15);
+  assert.equal(overview.labels[0], '12am');
+  assert.equal(overview.labels[1], '1am');
+  assert.equal(overview.labels[12], '12pm');
+  assert.equal(overview.labels.at(-1), '2pm');
+  assert.equal(overview.metrics[0].now[14], 1);
+  // Without any visits the anchor still comes from the trend rows.
+  assert.deepEqual(overview.metrics[3], {
+    key: 'seconds',
+    total: 0,
+    before: 0,
+    now: Array(15).fill(0),
+    prev: Array(15).fill(0),
   });
 });
 
-test('mapPerDay covers the whole period up to today, quiet ends included', () => {
-  // One visit three days before today, in a 7-day window: 8 dates, ending today.
-  const days = mapPerDay([['2026-12-15', 4, '2026-12-18']], 7);
+test('mapOverview: a year runs by week, Monday to Monday', () => {
+  const overview = mapOverview(
+    '12m',
+    [[0, 0, 0, 0]],
+    [],
+    [[1, 52, 4, 400, '2026-12-18', 20]]
+  );
+  assert.equal(overview.unit, 'week');
+  assert.equal(overview.labels.length, 53);
+  assert.equal(overview.labels[0], 'Dec 15');
+  assert.equal(overview.labels.at(-1), 'Dec 14');
+  assert.equal(overview.metrics[2].now[52], 4);
+  assert.equal(overview.metrics[3].now[52], 100);
+});
+
+test('mapOverview: no rows at all gives empty series', () => {
+  const overview = mapOverview('30d', [[0, 0, 0, 0]], [], []);
+  assert.deepEqual(overview.labels, []);
+  for (const metric of overview.metrics) {
+    assert.deepEqual([metric.now, metric.prev], [[], []], metric.key);
+  }
+});
+
+test('fetchOverview asks for totals, trend and visits; one failure fails it', async (t) => {
+  const answers = new Map<string, unknown[][]>([
+    [totalsSql('90d'), [[5, 9, 1, 2]]],
+    [trendSql('90d'), []],
+  ]);
+  const calls = mockFetch(t, ({ init }) => {
+    const rows = answers.get(JSON.parse(String(init.body)).query.query);
+    return rows ? Response.json({ results: rows }) : new Response('', { status: 500 });
+  });
+  await assert.rejects(fetchOverview(ENV, '90d'), PostHogQueryError);
   assert.deepEqual(
-    days.map((d) => d.day),
+    calls.map(({ init }) => JSON.parse(String(init.body)).query.query).sort(),
+    [totalsSql('90d'), trendSql('90d'), visitsSql('90d')].sort()
+  );
+  answers.set(visitsSql('90d'), []);
+  const overview = await fetchOverview(ENV, '90d');
+  assert.equal(overview.metrics[0].total, 5);
+});
+
+test('mapLive: people, a bar per minute, and the pages they are on; ids stay inside', () => {
+  const live = mapLive([
+    [0, 'id-a', '/blog/x'],
+    [3, 'id-b', '/blog/x'],
+    [45, 'id-a', '/'],
+    [-2, 'id-b', null],
+    [3, 'id-b', '/blog/x'],
+  ]);
+  assert.equal(live.people, 2);
+  assert.equal(live.perMinute.length, 30);
+  assert.equal(live.perMinute[29], 2);
+  assert.equal(live.perMinute[26], 1);
+  assert.equal(live.perMinute[0], 1);
+  assert.equal(
+    live.perMinute.reduce((a, b) => a + b, 0),
+    4
+  );
+  assert.deepEqual(live.pages, [
+    { path: '/blog/x', people: 2 },
+    { path: '/', people: 1 },
+  ]);
+  assert.doesNotMatch(JSON.stringify(live), /id-/);
+  assert.deepEqual(mapLive([]), {
+    people: 0,
+    perMinute: Array(30).fill(0),
+    pages: [],
+  });
+});
+
+test('mapLive: at most five pages, ties by path', () => {
+  const rows = ['/f', '/e', '/d', '/c', '/b', '/a'].map((path, i) => [1, `p${i}`, path]);
+  assert.deepEqual(
+    mapLive(rows).pages.map((p) => p.path),
+    ['/a', '/b', '/c', '/d', '/e']
+  );
+});
+
+test('mapSources: plain channel names and the top sites', () => {
+  assert.deepEqual(
+    mapSources([
+      ['Direct', '$direct', 233],
+      ['Organic Search', 'www.google.com', 12],
+      ['Organic Social', 't.co', 11],
+      ['Organic Search', 'com.google.android.googlequicksearchbox', 7],
+      ['Referral', 'github.com', 6],
+      ['Paid Search', 'google.com', 2],
+      ['Organic Video', 'www.youtube.com', 2],
+      ['Email', 'mail.example', 1],
+      ['AI', 'chatgpt.com', 1],
+      [null, 'x.com', 1],
+    ]),
+    {
+      channels: [
+        { label: 'direct or apps', count: 233 },
+        { label: 'search', count: 19 },
+        { label: 'social', count: 11 },
+        { label: 'other sites', count: 6 },
+        { label: 'other', count: 3 },
+        { label: 'video', count: 2 },
+        { label: 'email', count: 1 },
+        { label: 'ai assistants', count: 1 },
+      ],
+      sites: [
+        { label: 'google.com', count: 14 },
+        { label: 't.co', count: 11 },
+        { label: 'google app', count: 7 },
+        { label: 'github.com', count: 6 },
+        { label: 'youtube.com', count: 2 },
+      ],
+    }
+  );
+});
+
+test('mapPlaces: countries by code, top cities by name', () => {
+  assert.deepEqual(
+    mapPlaces([
+      ['IN', 'India', 'New Delhi', 18],
+      ['US', 'United States', null, 17],
+      ['IN', 'India', 'Delhi', 10],
+      ['GB', 'United Kingdom', 'London', 3],
+      [null, null, null, 2],
+      ['CA', 'Canada', 'London', 1],
+      ['IN', 'India', 'Delhi', 1],
+      ['JP', 'Japan', 'Tokyo', 1],
+      ['FR', 'France', 'Paris', 1],
+    ]),
+    {
+      countries: [
+        { code: 'IN', name: 'India', visitors: 29 },
+        { code: 'US', name: 'United States', visitors: 17 },
+        { code: 'GB', name: 'United Kingdom', visitors: 3 },
+        { code: '', name: 'unknown', visitors: 2 },
+        { code: 'CA', name: 'Canada', visitors: 1 },
+        { code: 'JP', name: 'Japan', visitors: 1 },
+        { code: 'FR', name: 'France', visitors: 1 },
+      ],
+      cities: [
+        { label: 'New Delhi', count: 18 },
+        { label: 'Delhi', count: 11 },
+        { label: 'London', count: 3 },
+        { label: 'London', count: 1 },
+        { label: 'Tokyo', count: 1 },
+      ],
+    }
+  );
+});
+
+test('mapTech: unknown device types add up to one `other`', () => {
+  assert.deepEqual(
+    mapTech([
+      ['Desktop', 'Chrome', 'Windows', 8],
+      [null, null, null, 1],
+      ['Console', 'Chrome', 'Windows', 1],
+    ]).devices,
     [
-      '2026-12-11',
-      '2026-12-12',
-      '2026-12-13',
-      '2026-12-14',
-      '2026-12-15',
-      '2026-12-16',
-      '2026-12-17',
-      '2026-12-18',
+      { label: 'computer', share: 80 },
+      { label: 'other', share: 20 },
     ]
   );
+});
+
+test('mapTech: plain device names, top browsers and systems', () => {
+  const tech = mapTech([
+    ['Mobile', 'Chrome', 'Android', 6],
+    ['Desktop', 'Chrome', 'Mac OS X', 3],
+    ['Tablet', 'Safari', 'iOS', 1],
+    ['Mobile', 'Firefox', 'Linux', 1],
+    ['Mobile', 'Brave', 'Windows', 1],
+    ['Mobile', null, null, 2],
+  ]);
+  assert.deepEqual(tech.devices, [
+    { label: 'phone', share: 71 },
+    { label: 'computer', share: 21 },
+    { label: 'tablet', share: 7 },
+  ]);
+  assert.deepEqual(tech.browsers, [
+    { label: 'Chrome', count: 9 },
+    { label: 'unknown', count: 2 },
+    { label: 'Safari', count: 1 },
+    { label: 'Firefox', count: 1 },
+  ]);
+  assert.deepEqual(tech.systems, [
+    { label: 'Android', count: 6 },
+    { label: 'macOS', count: 3 },
+    { label: 'unknown', count: 2 },
+    { label: 'iOS', count: 1 },
+  ]);
+  assert.deepEqual(mapTech([]), { devices: [], browsers: [], systems: [] });
+});
+
+test('mapNewReturning reads the two counts', () => {
+  assert.deepEqual(mapNewReturning([[188, 14]]), { fresh: 188, returning: 14 });
+  assert.deepEqual(mapNewReturning([]), { fresh: 0, returning: 0 });
+});
+
+test('mapFlow: plain sources, null pages, rows without a first page dropped', () => {
   assert.deepEqual(
-    days.map((d) => d.visitors),
-    [0, 0, 0, 0, 4, 0, 0, 0]
+    mapFlow([
+      ['$direct', '/', null, null, 157],
+      [SITE_HOST, '/', '', null, 2],
+      ['www.google.com', '/', '/a', '/b', 5],
+      ['t.co', null, null, null, 1],
+      ['t.co', '', null, null, 1],
+    ]),
+    [
+      { source: 'direct', pages: ['/', null, null], visits: 157 },
+      { source: 'direct', pages: ['/', null, null], visits: 2 },
+      { source: 'google.com', pages: ['/', '/a', '/b'], visits: 5 },
+    ]
   );
-  assert.deepEqual(mapPerDay([], 7), []);
 });
 
 test('mapPages joins read depth by path, as a whole percentage', () => {
@@ -196,79 +533,42 @@ test('mapPages joins read depth by path, as a whole percentage', () => {
       { path: '/', visitors: 4, depth: null },
     ]
   );
-  assert.deepEqual(mapPages([['/x', 1]], null), [
-    { path: '/x', visitors: 1, depth: null },
-  ]);
-});
-
-test('mapSources: no referrer reads "direct or apps"', () => {
-  assert.deepEqual(
-    mapSources([
-      ['$direct', 9],
-      ['news.ycombinator.com', 4],
-    ]),
-    [
-      { label: 'direct or apps', visitors: 9 },
-      { label: 'news.ycombinator.com', visitors: 4 },
-    ]
-  );
-});
-
-test('mapCountries: a missing country reads "unknown"', () => {
-  assert.deepEqual(
-    mapCountries([
-      ['India', 5],
-      [null, 2],
-    ]),
-    [
-      { label: 'India', visitors: 5 },
-      { label: 'unknown', visitors: 2 },
-    ]
-  );
-});
-
-test('mapDevices: unknown device types add up to one `other`', () => {
-  assert.deepEqual(
-    mapDevices([
-      ['Desktop', 8],
-      [null, 1],
-      ['Console', 1],
-    ]),
-    [
-      { label: 'computer', share: 80 },
-      { label: 'other', share: 20 },
-    ]
-  );
-});
-
-test('mapDevices: plain names and each one’s share', () => {
-  assert.deepEqual(
-    mapDevices([
-      ['Mobile', 6],
-      ['Desktop', 3],
-      ['Tablet', 1],
-    ]),
-    [
-      { label: 'phone', share: 60 },
-      { label: 'computer', share: 30 },
-      { label: 'tablet', share: 10 },
-    ]
-  );
-  assert.deepEqual(mapDevices([]), []);
 });
 
 test('mapProblems reads the three counts', () => {
   assert.deepEqual(mapProblems([[1, 2, 3]]), { errors: 1, rageClicks: 2, deadClicks: 3 });
 });
 
-test('describeChange says how this period compares with the one before', () => {
-  assert.equal(describeChange(15, 10, 7), 'that’s 50% more than the 7 days before.');
-  assert.equal(describeChange(5, 10, 30), 'that’s 50% fewer than the 30 days before.');
-  assert.equal(describeChange(10, 10, 7), 'that’s the same as the 7 days before.');
-  assert.equal(
-    describeChange(1001, 1000, 7),
-    'that’s about the same as the 7 days before.'
-  );
-  assert.equal(describeChange(4, 0, 90), 'nobody visited in the 90 days before.');
-  assert.equal(describeChange(0, 0, 7), 'nobody visited in the 7 days before either.');
+// --- formatting ----------------------------------------------------------------------
+
+test('changeOf compares a total with the period before', () => {
+  assert.deepEqual(changeOf(15, 10), { direction: 'up', percent: 50 });
+  assert.deepEqual(changeOf(5, 10), { direction: 'down', percent: 50 });
+  assert.deepEqual(changeOf(10, 10), { direction: 'same', percent: 0 });
+  assert.deepEqual(changeOf(1001, 1000), { direction: 'same', percent: 0 });
+  assert.equal(changeOf(4, 0), null);
+  assert.equal(changeOf(0, 0), null);
+});
+
+test('formatDuration reads seconds, minutes and hours', () => {
+  assert.equal(formatDuration(0), '0s');
+  assert.equal(formatDuration(48), '48s');
+  assert.equal(formatDuration(108), '1m 48s');
+  assert.equal(formatDuration(3900), '1h 05m');
+});
+
+test('formatCount groups thousands', () => {
+  assert.equal(formatCount(1234567), '1,234,567');
+  assert.equal(formatCount(12), '12');
+});
+
+test('niceMax rounds up to 1, 2, 4 or 8 times a power of ten, never under 4', () => {
+  assert.equal(niceMax(0), 4);
+  assert.equal(niceMax(3), 4);
+  assert.equal(niceMax(5), 8);
+  assert.equal(niceMax(9), 10);
+  assert.equal(niceMax(11), 20);
+  assert.equal(niceMax(37), 40);
+  assert.equal(niceMax(81), 100);
+  assert.equal(niceMax(400), 400);
 });

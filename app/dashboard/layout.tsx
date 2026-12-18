@@ -24,7 +24,8 @@ export default async function DashboardLayout({
   if (!(await hasDashboardSession())) redirect(loginPath('/dashboard'));
   return (
     <div className="min-h-screen bg-white text-gray-900 dark:bg-zinc-950 dark:text-zinc-200">
-      <main className="max-w-[60ch] p-8">
+      {/* One narrow column; a page opts into the wide card grid by rendering data-wide. */}
+      <main className="max-w-[60ch] p-8 has-[[data-wide]]:max-w-6xl has-[[data-wide]]:px-4 sm:has-[[data-wide]]:px-8">
         <BackLink />
         {children}
       </main>

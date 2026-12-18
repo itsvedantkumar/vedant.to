@@ -261,7 +261,9 @@ export const whisperBodySchema = z.object({
 // --- dashboard ---------------------------------------------------------------
 
 /** `?range=` on /dashboard/analytics. Anything else reads as the default. */
-export const analyticsRangeSchema = z.enum(['7d', '30d', '90d']).catch('7d');
+export const analyticsRangeSchema = z
+  .enum(['today', '7d', '30d', '90d', '12m'])
+  .catch('7d');
 export type AnalyticsRange = z.output<typeof analyticsRangeSchema>;
 
 // --- diary -------------------------------------------------------------------

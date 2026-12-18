@@ -1,7 +1,7 @@
-// Server-only reader for the analytics page: runs fixed HogQL queries against
-// the PostHog query API (POST /api/projects/:id/query/) with a personal API key
-// from lib/env.ts. The SQL is a set of templates; the only variable is the day
-// count, checked to be 7, 30 or 90 and written in as a number.
+// Server-only reader for the analytics dashboard: runs fixed HogQL queries
+// against the PostHog query API (POST /api/projects/:id/query/) with a personal
+// API key from lib/env.ts. The SQL is a set of templates; the only text that
+// varies comes from WINDOWS, looked up by a range checked to be one of its keys.
 import { z } from 'zod';
 import { SITE_HOST } from '@/lib/constants';
 import type { AnalyticsRange } from '@/lib/validation';
@@ -46,57 +46,139 @@ export async function runHogQL(env: PostHogQueryEnv, sql: string): Promise<unkno
 
 // --- SQL templates -------------------------------------------------------------
 
-export type Days = 7 | 30 | 90;
+export type Unit = 'hour' | 'day' | 'week';
 
-export const RANGE_DAYS: Record<AnalyticsRange, Days> = { '7d': 7, '30d': 30, '90d': 90 };
+type Window = { start: string; length: string; unit: Unit; days: number };
 
-/** `timestamp >= now() - INTERVAL n DAY`, after checking `n` is one of the three ranges. */
-function since(days: Days, multiple = 1): string {
-  if (days !== 7 && days !== 30 && days !== 90) {
-    throw new RangeError('analytics range must be 7, 30 or 90 days');
+/**
+ * Each range's window: where it starts, how long it is (the period before is
+ * the same length, ending this long ago, so today compares with yesterday up to
+ * this time of day) and the chart's bucket.
+ */
+const WINDOWS: Record<AnalyticsRange, Window> = {
+  today: {
+    start: 'toStartOfDay(now())',
+    length: 'INTERVAL 1 DAY',
+    unit: 'hour',
+    days: 1,
+  },
+  '7d': {
+    start: 'now() - INTERVAL 7 DAY',
+    length: 'INTERVAL 7 DAY',
+    unit: 'day',
+    days: 7,
+  },
+  '30d': {
+    start: 'now() - INTERVAL 30 DAY',
+    length: 'INTERVAL 30 DAY',
+    unit: 'day',
+    days: 30,
+  },
+  '90d': {
+    start: 'now() - INTERVAL 90 DAY',
+    length: 'INTERVAL 90 DAY',
+    unit: 'day',
+    days: 90,
+  },
+  '12m': {
+    start: 'now() - INTERVAL 365 DAY',
+    length: 'INTERVAL 365 DAY',
+    unit: 'week',
+    days: 365,
+  },
+};
+
+function windowOf(range: AnalyticsRange): Window {
+  if (!Object.hasOwn(WINDOWS, range)) {
+    throw new RangeError('analytics range must be today, 7d, 30d, 90d or 12m');
   }
-  return `timestamp >= now() - INTERVAL ${days * multiple} DAY`;
+  return WINDOWS[range];
 }
+
+/**
+ * Filters for a time column: this period (`cur`), the one before (`prev`),
+ * either (`both`), and the bucket a row falls in, counted from its own
+ * period's start so both periods line up on the same x.
+ */
+function fragments(range: AnalyticsRange, col: string) {
+  const { start, length, unit } = windowOf(range);
+  const cur = `${col} >= ${start}`;
+  const prev = `(${col} >= ${start} - ${length} AND ${col} < now() - ${length})`;
+  const bucket =
+    unit === 'hour'
+      ? `toHour(${col})`
+      : `dateDiff('${unit}', toDate(if(${cur}, ${start}, ${start} - ${length})), toDate(${col}))`;
+  return { start, cur, prev, both: `(${cur} OR ${prev})`, bucket };
+}
+
+const EVENTS = 'timestamp';
+const SESSIONS = '$start_timestamp';
+
+/** SITE_HOST comes from site.config.mjs; quotes are escaped all the same. */
+const SITE_HOST_SQL = `'${SITE_HOST.replace(/[\\']/g, '\\$&')}'`;
 
 /** Visitors and page views in this period, then the same for the period before. */
-export function totalsSql(days: Days): string {
-  const current = since(days);
-  return `SELECT
-  uniqIf(distinct_id, ${current}),
-  countIf(${current}),
-  uniqIf(distinct_id, NOT (${current})),
-  countIf(NOT (${current}))
+export function totalsSql(range: AnalyticsRange): string {
+  const { cur, prev, both } = fragments(range, EVENTS);
+  return `SELECT uniqIf(distinct_id, ${cur}), countIf(${cur}),
+  uniqIf(distinct_id, ${prev}), countIf(${prev})
 FROM events
-WHERE event = '$pageview' AND ${since(days, 2)}`;
+WHERE event = '$pageview' AND ${both}`;
 }
 
-/** Per day, in the project's timezone; `today` (same timezone) anchors the strip's end. */
-export function perDaySql(days: Days): string {
-  return `SELECT toDate(timestamp) AS day, uniq(distinct_id) AS visitors, toDate(now()) AS today
+/** Visitors and page views per bucket of both periods; `today` and this hour anchor the labels. */
+export function trendSql(range: AnalyticsRange): string {
+  const { cur, both, bucket } = fragments(range, EVENTS);
+  return `SELECT if(${cur}, 1, 0) AS is_cur, ${bucket} AS i, uniq(distinct_id), count(), toDate(now()), toHour(now())
 FROM events
-WHERE event = '$pageview' AND ${since(days)}
-GROUP BY day
-ORDER BY day`;
+WHERE event = '$pageview' AND ${both}
+GROUP BY is_cur, i
+ORDER BY is_cur, i
+LIMIT 1000`;
 }
 
-export function pagesSql(days: Days): string {
+/** Visits and their summed length per bucket of both periods. */
+export function visitsSql(range: AnalyticsRange): string {
+  const { cur, both, bucket } = fragments(range, SESSIONS);
+  return `SELECT if(${cur}, 1, 0) AS is_cur, ${bucket} AS i, count(), sum($session_duration), toDate(now()), toHour(now())
+FROM sessions
+WHERE ${both}
+GROUP BY is_cur, i
+ORDER BY is_cur, i
+LIMIT 1000`;
+}
+
+/** Visits by PostHog's channel and the site they came from; never the site itself. */
+export function sourcesSql(range: AnalyticsRange): string {
+  const { cur } = fragments(range, SESSIONS);
+  return `SELECT $channel_type AS channel, coalesce($entry_referring_domain, '$direct') AS site, count() AS visits
+FROM sessions
+WHERE ${cur} AND site != ${SITE_HOST_SQL}
+GROUP BY channel, site
+ORDER BY visits DESC
+LIMIT 200`;
+}
+
+export function pagesSql(range: AnalyticsRange): string {
+  const { cur } = fragments(range, EVENTS);
   return `SELECT properties.$pathname AS path, uniq(distinct_id) AS visitors
 FROM events
-WHERE event = '$pageview' AND ${since(days)} AND properties.$pathname IS NOT NULL
+WHERE event = '$pageview' AND ${cur} AND properties.$pathname IS NOT NULL
 GROUP BY path
 ORDER BY visitors DESC
-LIMIT 10`;
+LIMIT 8`;
 }
 
 /**
  * Average furthest scroll per page, 0 to 1. posthog-js reports it for the page
  * just left on the next `$pageview` (in-app navigation) or on `$pageleave`.
  */
-export function readDepthSql(days: Days): string {
+export function readDepthSql(range: AnalyticsRange): string {
+  const { cur } = fragments(range, EVENTS);
   return `SELECT properties.$prev_pageview_pathname AS path,
   avg(toFloat(properties.$prev_pageview_max_scroll_percentage)) AS depth
 FROM events
-WHERE event IN ('$pageview', '$pageleave') AND ${since(days)}
+WHERE event IN ('$pageview', '$pageleave') AND ${cur}
   AND properties.$prev_pageview_pathname IS NOT NULL
   AND properties.$prev_pageview_max_scroll_percentage IS NOT NULL
 GROUP BY path
@@ -104,51 +186,97 @@ ORDER BY count() DESC
 LIMIT 1000`;
 }
 
-/** SITE_HOST comes from site.config.mjs; quotes are escaped all the same. */
-const SITE_HOST_SQL = `'${SITE_HOST.replace(/[\\']/g, '\\$&')}'`;
-
-export function sourcesSql(days: Days): string {
-  const source = `coalesce(properties.$referring_domain, '$direct')`;
-  return `SELECT ${source} AS source, uniq(distinct_id) AS visitors
-FROM events
-WHERE event = '$pageview' AND ${since(days)} AND ${source} != ${SITE_HOST_SQL}
-GROUP BY source
-ORDER BY visitors DESC
-LIMIT 8`;
-}
-
-export function countriesSql(days: Days): string {
-  return `SELECT properties.$geoip_country_name AS country, uniq(distinct_id) AS visitors
-FROM events
-WHERE event = '$pageview' AND ${since(days)}
-GROUP BY country
-ORDER BY visitors DESC
-LIMIT 8`;
-}
-
-export function devicesSql(days: Days): string {
-  return `SELECT properties.$device_type AS device, uniq(distinct_id) AS visitors
-FROM events
-WHERE event = '$pageview' AND ${since(days)}
-GROUP BY device
-ORDER BY visitors DESC`;
-}
-
-export function problemsSql(days: Days): string {
+export function problemsSql(range: AnalyticsRange): string {
+  const { cur } = fragments(range, EVENTS);
   return `SELECT
   countIf(event = '$exception'),
   countIf(event = '$rageclick'),
   countIf(event = '$dead_click')
 FROM events
-WHERE event IN ('$exception', '$rageclick', '$dead_click') AND ${since(days)}`;
+WHERE event IN ('$exception', '$rageclick', '$dead_click') AND ${cur}`;
+}
+
+/** Each visit's source and first three pages (repeats of a page in a row folded), grouped. */
+export function flowSql(range: AnalyticsRange): string {
+  const { cur } = fragments(range, EVENTS);
+  return `SELECT src, p[1] AS p1, p[2] AS p2, p[3] AS p3, count() AS visits
+FROM (
+  SELECT properties.$session_id AS sid,
+    arrayCompact(arrayMap(x -> x.2, arraySort(x -> x.1, groupArray((timestamp, properties.$pathname))))) AS p,
+    argMin(coalesce(properties.$referring_domain, '$direct'), timestamp) AS src
+  FROM events
+  WHERE event = '$pageview' AND ${cur} AND properties.$session_id IS NOT NULL AND properties.$pathname IS NOT NULL
+  GROUP BY sid
+)
+GROUP BY src, p1, p2, p3
+ORDER BY visits DESC
+LIMIT 2000`;
+}
+
+export function placesSql(range: AnalyticsRange): string {
+  const { cur } = fragments(range, EVENTS);
+  return `SELECT properties.$geoip_country_code, properties.$geoip_country_name, properties.$geoip_city_name, uniq(distinct_id) AS visitors
+FROM events
+WHERE event = '$pageview' AND ${cur}
+GROUP BY 1, 2, 3
+ORDER BY visitors DESC
+LIMIT 1000`;
+}
+
+export function techSql(range: AnalyticsRange): string {
+  const { cur } = fragments(range, EVENTS);
+  return `SELECT properties.$device_type, properties.$browser, properties.$os, uniq(distinct_id) AS visitors
+FROM events
+WHERE event = '$pageview' AND ${cur}
+GROUP BY 1, 2, 3
+ORDER BY visitors DESC
+LIMIT 500`;
+}
+
+/** Visitors of this period whose first page view ever was in it, then the rest. */
+export function newReturningSql(range: AnalyticsRange): string {
+  const { start } = fragments(range, EVENTS);
+  return `SELECT countIf(first >= ${start}), countIf(first < ${start})
+FROM (
+  SELECT distinct_id, min(timestamp) AS first, max(timestamp) AS last
+  FROM events
+  WHERE event = '$pageview'
+  GROUP BY distinct_id
+  HAVING last >= ${start}
+)`;
+}
+
+/** Every page view of the last 30 minutes: minutes ago, who, and where. */
+export function liveSql(): string {
+  return `SELECT dateDiff('minute', timestamp, now()) AS ago, distinct_id, properties.$pathname
+FROM events
+WHERE event = '$pageview' AND timestamp >= now() - INTERVAL 30 MINUTE
+LIMIT 5000`;
 }
 
 // --- rows to plain values ------------------------------------------------------
+// Labels come from visitors' browsers, so every tally is a Map, never an object.
 
 const num = (value: unknown): number => {
   const n = Number(value);
   return Number.isFinite(n) ? n : 0;
 };
+
+function add(counts: Map<string, number>, key: string, n: number): void {
+  counts.set(key, (counts.get(key) ?? 0) + n);
+}
+
+export type LabelCount = { label: string; count: number };
+
+/** Most first; equal counts keep the order they were first seen in. */
+function ranked(counts: Map<string, number>, top = Infinity): LabelCount[] {
+  return [...counts]
+    .map(([label, count]) => ({ label, count }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, top);
+}
+
+const sum = (values: number[]): number => values.reduce((a, b) => a + b, 0);
 
 export type Totals = {
   visitors: number;
@@ -167,23 +295,276 @@ export function mapTotals(rows: unknown[][]): Totals {
   };
 }
 
-export type DayCount = { day: string; visitors: number };
+export type MetricKey = 'visitors' | 'views' | 'visits' | 'seconds';
+export type Metric = {
+  key: MetricKey;
+  total: number;
+  before: number;
+  now: number[];
+  prev: number[];
+};
+/** `metrics` in MetricKey order. */
+export type Overview = { unit: Unit; labels: string[]; metrics: Metric[] };
 
 const DAY_MS = 86_400_000;
+const SHORT_DATE = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'UTC',
+  month: 'short',
+  day: 'numeric',
+});
 
 /**
- * Every day of the period, oldest first, ending today: the window reaches back
- * `days` × 24 hours, so it touches `days + 1` dates. Days without a row are 0,
- * so quiet days at either end still show. No rows at all means no visitors.
+ * The x labels, ending in the current bucket. `today` is the project's date
+ * string, stepped as UTC so the labels read the same on any host. A day window
+ * reaches back `days` × 24 hours, so it touches `days + 1` dates; weeks run
+ * Monday to Sunday, as ClickHouse counts them.
  */
-export function mapPerDay(rows: unknown[][], days: Days): DayCount[] {
-  if (rows.length === 0) return [];
-  const counts = new Map(rows.map(([day, visitors]) => [String(day), num(visitors)]));
-  const today = Date.parse(String(rows[0][2]));
-  const out: DayCount[] = [];
-  for (let t = today - days * DAY_MS; t <= today; t += DAY_MS) {
-    const day = new Date(t).toISOString().slice(0, 10);
-    out.push({ day, visitors: counts.get(day) ?? 0 });
+function bucketLabels({ unit, days }: Window, today: string, hourNow: number): string[] {
+  if (unit === 'hour') {
+    return Array.from(
+      { length: hourNow + 1 },
+      (_, h) => `${h % 12 || 12}${h < 12 ? 'am' : 'pm'}`
+    );
+  }
+  const end = Date.parse(today);
+  if (unit === 'day') {
+    return Array.from({ length: days + 1 }, (_, i) =>
+      SHORT_DATE.format(end - (days - i) * DAY_MS)
+    );
+  }
+  const monday = (t: number) => t - ((new Date(t).getUTCDay() + 6) % 7) * DAY_MS;
+  const first = monday(end - days * DAY_MS);
+  const weeks = (monday(end) - first) / (7 * DAY_MS) + 1;
+  return Array.from({ length: weeks }, (_, i) =>
+    SHORT_DATE.format(first + i * 7 * DAY_MS)
+  );
+}
+
+/** One column of `[is_cur, i, …]` rows as two zero-filled series; buckets out of range are dropped. */
+function series(rows: unknown[][], column: number, n: number) {
+  const now = new Array<number>(n).fill(0);
+  const prev = new Array<number>(n).fill(0);
+  for (const row of rows) {
+    const i = num(row[1]);
+    if (!Number.isInteger(i) || i < 0 || i >= n) continue;
+    (num(row[0]) === 1 ? now : prev)[i] += num(row[column]);
+  }
+  return { now, prev };
+}
+
+const average = (seconds: number, visits: number): number =>
+  visits > 0 ? Math.round(seconds / visits) : 0;
+
+/**
+ * Headline numbers and the chart. Trend rows are `[is_cur, i, visitors, views,
+ * today, hourNow]`, visits rows `[is_cur, i, visits, secondsSum, today,
+ * hourNow]`. Visitors come from the totals row: people cannot be summed across
+ * buckets.
+ */
+export function mapOverview(
+  range: AnalyticsRange,
+  totals: unknown[][],
+  trend: unknown[][],
+  visits: unknown[][]
+): Overview {
+  const window = windowOf(range);
+  const anchor = trend[0] ?? visits[0];
+  const labels = anchor ? bucketLabels(window, String(anchor[4]), num(anchor[5])) : [];
+  const n = labels.length;
+  const t = mapTotals(totals);
+  const visitors = series(trend, 2, n);
+  const views = series(trend, 3, n);
+  const visitCounts = series(visits, 2, n);
+  const seconds = series(visits, 3, n);
+  const perVisit = (period: 'now' | 'prev') =>
+    seconds[period].map((s, i) => average(s, visitCounts[period][i]));
+  return {
+    unit: window.unit,
+    labels,
+    metrics: [
+      { key: 'visitors', total: t.visitors, before: t.prevVisitors, ...visitors },
+      { key: 'views', total: t.views, before: t.prevViews, ...views },
+      {
+        key: 'visits',
+        total: sum(visitCounts.now),
+        before: sum(visitCounts.prev),
+        ...visitCounts,
+      },
+      {
+        key: 'seconds',
+        total: average(sum(seconds.now), sum(visitCounts.now)),
+        before: average(sum(seconds.prev), sum(visitCounts.prev)),
+        now: perVisit('now'),
+        prev: perVisit('prev'),
+      },
+    ],
+  };
+}
+
+export type Live = {
+  people: number;
+  perMinute: number[];
+  pages: { path: string; people: number }[];
+};
+
+/**
+ * Rows `[ago, distinct_id, path]`. `perMinute` is oldest first, one entry per
+ * minute of the last 30, each the people seen in it. Ids never leave here.
+ */
+export function mapLive(rows: unknown[][]): Live {
+  const everyone = new Set<string>();
+  const minutes = Array.from({ length: 30 }, () => new Set<string>());
+  const byPath = new Map<string, Set<string>>();
+  for (const [ago, id, path] of rows) {
+    const person = String(id);
+    everyone.add(person);
+    minutes[29 - Math.min(Math.max(Math.trunc(num(ago)), 0), 29)].add(person);
+    if (path === null || path === undefined) continue;
+    const key = String(path);
+    const people = byPath.get(key) ?? new Set<string>();
+    people.add(person);
+    byPath.set(key, people);
+  }
+  return {
+    people: everyone.size,
+    perMinute: minutes.map((m) => m.size),
+    pages: [...byPath]
+      .map(([path, people]) => ({ path, people: people.size }))
+      .sort((a, b) => b.people - a.people || (a.path < b.path ? -1 : 1))
+      .slice(0, 5),
+  };
+}
+
+export type Share = { label: string; share: number };
+export type Sources = { channels: LabelCount[]; sites: LabelCount[] };
+export type Places = {
+  countries: { code: string; name: string; visitors: number }[];
+  cities: LabelCount[];
+};
+export type Tech = { devices: Share[]; browsers: LabelCount[]; systems: LabelCount[] };
+export type NewReturning = { fresh: number; returning: number };
+export type FlowRow = {
+  source: string;
+  pages: [string, string | null, string | null];
+  visits: number;
+};
+
+/** PostHog's channel types in plain words; anything else is `other`. */
+const CHANNELS = new Map([
+  ['Direct', 'direct or apps'],
+  ['Organic Search', 'search'],
+  ['Organic Social', 'social'],
+  ['Organic Video', 'video'],
+  ['Referral', 'other sites'],
+  ['Email', 'email'],
+  ['AI', 'ai assistants'],
+]);
+
+/** A referring domain as a person would say it. */
+function siteLabel(site: string): string {
+  if (site === 'com.google.android.googlequicksearchbox') return 'google app';
+  return site.startsWith('www.') ? site.slice(4) : site;
+}
+
+/** Rows `[channel, site, visits]`: visits per channel, and the top five sites. */
+export function mapSources(rows: unknown[][]): Sources {
+  const channels = new Map<string, number>();
+  const sites = new Map<string, number>();
+  for (const [channel, site, visits] of rows) {
+    add(channels, CHANNELS.get(String(channel)) ?? 'other', num(visits));
+    if (site !== '$direct') add(sites, siteLabel(String(site)), num(visits));
+  }
+  return { channels: ranked(channels), sites: ranked(sites, 5) };
+}
+
+/** Rows `[code, name, city, visitors]`: visitors per country, and the top five cities. */
+export function mapPlaces(rows: unknown[][]): Places {
+  const countries = new Map<string, Places['countries'][number]>();
+  const cities = new Map<string, LabelCount>();
+  for (const [code, name, city, visitors] of rows) {
+    const key = code ? String(code) : '';
+    const country = countries.get(key) ?? {
+      code: key,
+      name: key && name ? String(name) : 'unknown',
+      visitors: 0,
+    };
+    country.visitors += num(visitors);
+    countries.set(key, country);
+    if (city === null || city === undefined) continue;
+    const cityKey = JSON.stringify([key, String(city)]);
+    const place = cities.get(cityKey) ?? { label: String(city), count: 0 };
+    place.count += num(visitors);
+    cities.set(cityKey, place);
+  }
+  return {
+    countries: [...countries.values()].sort((a, b) => b.visitors - a.visitors),
+    cities: [...cities.values()].sort((a, b) => b.count - a.count).slice(0, 5),
+  };
+}
+
+const DEVICE_NAMES = new Map([
+  ['Desktop', 'computer'],
+  ['Mobile', 'phone'],
+  ['Tablet', 'tablet'],
+]);
+
+const techName = (value: unknown): string =>
+  value === null || value === undefined
+    ? 'unknown'
+    : value === 'Mac OS X'
+      ? 'macOS'
+      : String(value);
+
+/**
+ * Rows `[device, browser, os, visitors]`. Devices as whole-percent shares by
+ * plain name, every unknown type counted once as `other`; top four browsers
+ * and systems.
+ */
+export function mapTech(rows: unknown[][]): Tech {
+  const devices = new Map<string, number>();
+  const browsers = new Map<string, number>();
+  const systems = new Map<string, number>();
+  let total = 0;
+  for (const [device, browser, os, visitors] of rows) {
+    const n = num(visitors);
+    add(devices, DEVICE_NAMES.get(String(device)) ?? 'other', n);
+    add(browsers, techName(browser), n);
+    add(systems, techName(os), n);
+    total += n;
+  }
+  return {
+    devices:
+      total === 0
+        ? []
+        : [...devices].map(([label, n]) => ({
+            label,
+            share: Math.round((n / total) * 100),
+          })),
+    browsers: ranked(browsers, 4),
+    systems: ranked(systems, 4),
+  };
+}
+
+export function mapNewReturning(rows: unknown[][]): NewReturning {
+  const [fresh, returning] = rows[0] ?? [];
+  return { fresh: num(fresh), returning: num(returning) };
+}
+
+const flowPage = (value: unknown): string | null =>
+  value === null || value === undefined || value === '' ? null : String(value);
+
+/** Rows `[src, p1, p2, p3, visits]`; a visit without a first page is dropped. */
+export function mapFlow(rows: unknown[][]): FlowRow[] {
+  const out: FlowRow[] = [];
+  for (const [src, p1, p2, p3, visits] of rows) {
+    const first = flowPage(p1);
+    if (first === null) continue;
+    const source = String(src);
+    out.push({
+      source: source === '$direct' || source === SITE_HOST ? 'direct' : siteLabel(source),
+      pages: [first, flowPage(p2), flowPage(p3)],
+      visits: num(visits),
+    });
   }
   return out;
 }
@@ -205,46 +586,6 @@ export function mapPages(pages: unknown[][], depths: unknown[][] | null): PageRo
   });
 }
 
-export type LabelCount = { label: string; visitors: number };
-
-export function mapSources(rows: unknown[][]): LabelCount[] {
-  return rows.map(([source, visitors]) => ({
-    label: source === '$direct' ? 'direct or apps' : String(source),
-    visitors: num(visitors),
-  }));
-}
-
-export function mapCountries(rows: unknown[][]): LabelCount[] {
-  return rows.map(([country, visitors]) => ({
-    label: country ? String(country) : 'unknown',
-    visitors: num(visitors),
-  }));
-}
-
-const DEVICE_NAMES: Record<string, string> = {
-  Desktop: 'computer',
-  Mobile: 'phone',
-  Tablet: 'tablet',
-};
-
-export type DeviceShare = { label: string; share: number };
-
-/** Shares by plain name; every unknown device type counts once, as `other`. */
-export function mapDevices(rows: unknown[][]): DeviceShare[] {
-  const byLabel = new Map<string, number>();
-  let total = 0;
-  for (const [device, visitors] of rows) {
-    const label = DEVICE_NAMES[String(device)] ?? 'other';
-    byLabel.set(label, (byLabel.get(label) ?? 0) + num(visitors));
-    total += num(visitors);
-  }
-  if (total === 0) return [];
-  return [...byLabel].map(([label, visitors]) => ({
-    label,
-    share: Math.round((visitors / total) * 100),
-  }));
-}
-
 export type Problems = { errors: number; rageClicks: number; deadClicks: number };
 
 export function mapProblems(rows: unknown[][]): Problems {
@@ -256,61 +597,76 @@ export function mapProblems(rows: unknown[][]): Problems {
   };
 }
 
-/** One sentence comparing visitors in this period with the period before. */
-export function describeChange(current: number, previous: number, days: Days): string {
-  const before = `the ${days} days before`;
-  if (previous === 0) {
-    return current === 0
-      ? `nobody visited in ${before} either.`
-      : `nobody visited in ${before}.`;
-  }
-  if (current === previous) return `that’s the same as ${before}.`;
-  const pct = Math.round((Math.abs(current - previous) / previous) * 100);
-  if (pct === 0) return `that’s about the same as ${before}.`;
-  return `that’s ${pct}% ${current > previous ? 'more' : 'fewer'} than ${before}.`;
+// --- one call per card -----------------------------------------------------------
+
+/** Totals, trend and visits together; one failure fails the card. */
+export async function fetchOverview(
+  env: PostHogQueryEnv,
+  range: AnalyticsRange
+): Promise<Overview> {
+  const [totals, trend, visits] = await Promise.all([
+    runHogQL(env, totalsSql(range)),
+    runHogQL(env, trendSql(range)),
+    runHogQL(env, visitsSql(range)),
+  ]);
+  return mapOverview(range, totals, trend, visits);
 }
 
-// --- one call per page section -------------------------------------------------
-
-export async function fetchTotals(env: PostHogQueryEnv, days: Days): Promise<Totals> {
-  return mapTotals(await runHogQL(env, totalsSql(days)));
+export async function fetchLive(env: PostHogQueryEnv): Promise<Live> {
+  return mapLive(await runHogQL(env, liveSql()));
 }
 
-export async function fetchPerDay(env: PostHogQueryEnv, days: Days): Promise<DayCount[]> {
-  return mapPerDay(await runHogQL(env, perDaySql(days)), days);
+export async function fetchSources(
+  env: PostHogQueryEnv,
+  range: AnalyticsRange
+): Promise<Sources> {
+  return mapSources(await runHogQL(env, sourcesSql(range)));
 }
 
 /** Top pages; read depth is extra, so its failure leaves the pages without it. */
-export async function fetchPages(env: PostHogQueryEnv, days: Days): Promise<PageRow[]> {
+export async function fetchPages(
+  env: PostHogQueryEnv,
+  range: AnalyticsRange
+): Promise<PageRow[]> {
   const [pages, depths] = await Promise.allSettled([
-    runHogQL(env, pagesSql(days)),
-    runHogQL(env, readDepthSql(days)),
+    runHogQL(env, pagesSql(range)),
+    runHogQL(env, readDepthSql(range)),
   ]);
   if (pages.status === 'rejected') throw pages.reason;
   return mapPages(pages.value, depths.status === 'fulfilled' ? depths.value : null);
 }
 
-export async function fetchSources(
+export async function fetchFlow(
   env: PostHogQueryEnv,
-  days: Days
-): Promise<LabelCount[]> {
-  return mapSources(await runHogQL(env, sourcesSql(days)));
+  range: AnalyticsRange
+): Promise<FlowRow[]> {
+  return mapFlow(await runHogQL(env, flowSql(range)));
 }
 
-export async function fetchCountries(
+export async function fetchPlaces(
   env: PostHogQueryEnv,
-  days: Days
-): Promise<LabelCount[]> {
-  return mapCountries(await runHogQL(env, countriesSql(days)));
+  range: AnalyticsRange
+): Promise<Places> {
+  return mapPlaces(await runHogQL(env, placesSql(range)));
 }
 
-export async function fetchDevices(
+export async function fetchTech(
   env: PostHogQueryEnv,
-  days: Days
-): Promise<DeviceShare[]> {
-  return mapDevices(await runHogQL(env, devicesSql(days)));
+  range: AnalyticsRange
+): Promise<Tech> {
+  return mapTech(await runHogQL(env, techSql(range)));
 }
 
-export async function fetchProblems(env: PostHogQueryEnv, days: Days): Promise<Problems> {
-  return mapProblems(await runHogQL(env, problemsSql(days)));
+export async function fetchNewReturning(
+  env: PostHogQueryEnv,
+  range: AnalyticsRange
+): Promise<NewReturning> {
+  return mapNewReturning(await runHogQL(env, newReturningSql(range)));
+}
+
+export async function fetchProblems(
+  env: PostHogQueryEnv,
+  range: AnalyticsRange
+): Promise<Problems> {
+  return mapProblems(await runHogQL(env, problemsSql(range)));
 }

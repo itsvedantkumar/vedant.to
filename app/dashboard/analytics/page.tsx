@@ -1,59 +1,38 @@
-// /dashboard/analytics: who read what, in plain words, from PostHog's numbers.
-// Each section asks PostHog on its own, so one failed query costs one section.
+// /dashboard/analytics: who visited, what they read, where they came from and
+// how they moved through the site, as a dashboard of cards from PostHog's
+// numbers. Each card asks PostHog on its own, so one failed query costs one card.
 import { requireDashboardSession } from '@/lib/dashboard/session';
+import { pageTitles } from '@/lib/dashboard/page-titles';
 import { posthogQueryEnv } from '@/lib/env';
 import { analyticsRangeSchema } from '@/lib/validation';
-import { getPublishedPosts } from '@/lib/posts';
-import { getPublishedDailyEntries } from '@/lib/daily';
-import { formatDate } from '@/lib/date';
 import {
   POSTHOG_APP_URL,
-  RANGE_DAYS,
-  fetchCountries,
-  fetchDevices,
+  fetchFlow,
+  fetchLive,
+  fetchNewReturning,
+  fetchOverview,
   fetchPages,
-  fetchPerDay,
+  fetchPlaces,
   fetchProblems,
   fetchSources,
-  fetchTotals,
+  fetchTech,
 } from '@/lib/posthog/query';
-import {
-  AnalyticsReport,
-  NotConnected,
-  RangePicker,
-} from '@/components/dashboard/analytics/report';
+import { AnalyticsReport, NotConnected } from '@/components/dashboard/analytics/report';
+import { RangePicker } from '@/components/dashboard/analytics/range-picker';
 
 // Numbers are read fresh on every visit, and the nonce CSP needs a per-request render.
 export const dynamic = 'force-dynamic';
 
 export const metadata = { title: 'analytics' };
 
-/** Page path -> what a person would call it. A reader failure leaves the paths. */
-async function pageTitles(): Promise<Map<string, string>> {
-  const titles = new Map([['/', 'home page']]);
-  try {
-    const [posts, daily] = await Promise.all([
-      getPublishedPosts(),
-      getPublishedDailyEntries(),
-    ]);
-    for (const { slug, entry } of posts) titles.set(`/blog/${slug}`, entry.title);
-    for (const { slug, entry } of daily) {
-      titles.set(`/daily/${slug}`, `daily, ${formatDate(entry.date, 'long')}`);
-    }
-  } catch (err) {
-    console.error('analytics: post titles unavailable:', err);
-  }
-  return titles;
-}
-
-/** Logs a failed section by name and error type only: never the key or a response body. */
+/** Logs a failed card by name and error type only: never the key or a response body. */
 function logFailures(results: Record<string, PromiseSettledResult<unknown>>): void {
-  for (const [section, result] of Object.entries(results)) {
+  for (const [card, result] of Object.entries(results)) {
     if (result.status === 'fulfilled') continue;
     const reason: unknown = result.reason;
     const detail =
       reason instanceof Error ? `${reason.name}: ${reason.message}` : 'unknown';
-    console.error(`analytics: ${section} failed (${detail})`);
+    console.error(`analytics: ${card} failed (${detail})`);
   }
 }
 
@@ -75,33 +54,49 @@ export default async function AnalyticsPage({
     );
   }
 
-  const days = RANGE_DAYS[range];
-  const [[totals, perDay, pages, sources, countries, devices, problems], titles] =
-    await Promise.all([
-      Promise.allSettled([
-        fetchTotals(env, days),
-        fetchPerDay(env, days),
-        fetchPages(env, days),
-        fetchSources(env, days),
-        fetchCountries(env, days),
-        fetchDevices(env, days),
-        fetchProblems(env, days),
-      ]),
-      pageTitles(),
-    ]);
-  const data = { totals, perDay, pages, sources, countries, devices, problems };
+  const [
+    [overview, live, sources, pages, tech, places, newReturning, flow, problems],
+    titles,
+  ] = await Promise.all([
+    Promise.allSettled([
+      fetchOverview(env, range),
+      fetchLive(env),
+      fetchSources(env, range),
+      fetchPages(env, range),
+      fetchTech(env, range),
+      fetchPlaces(env, range),
+      fetchNewReturning(env, range),
+      fetchFlow(env, range),
+      fetchProblems(env, range),
+    ]),
+    pageTitles(),
+  ]);
+  const data = {
+    overview,
+    live,
+    sources,
+    pages,
+    tech,
+    places,
+    newReturning,
+    flow,
+    problems,
+  };
   logFailures(data);
 
+  // data-wide widens the dashboard layout's <main> to the card grid.
   return (
-    <>
-      {heading}
-      <RangePicker current={range} />
+    <div data-wide>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        {heading}
+        <RangePicker current={range} />
+      </div>
       <AnalyticsReport
-        days={days}
+        range={range}
         data={data}
         titles={titles}
         posthogUrl={`${POSTHOG_APP_URL}/project/${env.projectId}/web`}
       />
-    </>
+    </div>
   );
 }

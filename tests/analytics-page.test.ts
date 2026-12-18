@@ -1,6 +1,6 @@
 // The analytics page at /dashboard/analytics: without a PostHog key it says so
-// and asks nothing; with one, each section either reads in plain words or shows
-// its own "try again" line when its query fails, without taking the page down.
+// and asks nothing; with one, each card either shows its numbers or its own
+// "try again" line when its query fails, without taking the page down.
 // PostHog is a mocked fetch; the Keystatic reader is tests/fakes/reader.ts.
 import { afterEach, beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
@@ -9,15 +9,20 @@ import { stub } from '@/tests/alias-hook.mjs';
 import { content } from '@/tests/fakes/reader';
 import { session } from '@/tests/fakes/analytics-session';
 import {
-  countriesSql,
-  devicesSql,
+  flowSql,
+  liveSql,
+  newReturningSql,
   pagesSql,
-  perDaySql,
+  placesSql,
   problemsSql,
   readDepthSql,
   sourcesSql,
+  techSql,
   totalsSql,
+  trendSql,
+  visitsSql,
 } from '@/lib/posthog/query';
+import type { AnalyticsRange } from '@/lib/validation';
 
 stub('@/lib/reader', '@/tests/fakes/reader');
 stub('@/lib/dashboard/session', '@/tests/fakes/analytics-session');
@@ -101,95 +106,139 @@ test('without a PostHog key the page says analytics is not connected and asks no
   assert.deepEqual(asked, []);
 });
 
-test('every section shows its own error line when PostHog fails', async (t) => {
+const CARDS = [
+  'people who visited',
+  'right now',
+  'where they came from',
+  'what they read',
+  'what they used',
+  'where they are',
+  'new and returning',
+  'how they moved through the site',
+  'problems readers hit',
+];
+
+/** Every query the page asks for one range. */
+function everySql(range: AnalyticsRange): string[] {
+  return [
+    totalsSql(range),
+    trendSql(range),
+    visitsSql(range),
+    pagesSql(range),
+    readDepthSql(range),
+    sourcesSql(range),
+    placesSql(range),
+    techSql(range),
+    newReturningSql(range),
+    flowSql(range),
+    problemsSql(range),
+    liveSql(),
+  ];
+}
+
+test('every card shows its own error line when PostHog fails, and never the key', async (t) => {
   connect();
   mockPostHog(t, new Map());
   const html = await render('30d');
   assert.ok(!html.includes(NOT_CONNECTED));
-  for (const heading of [
-    'people who visited',
-    'what they read',
-    'where they came from',
-    'where they are',
-    'what they used',
-    'problems readers hit',
-  ]) {
-    assert.ok(html.includes(heading), heading);
-  }
-  // Totals, visitors per day, pages, sources, countries, devices, problems.
-  assert.equal(count(html, SECTION_ERROR), 7);
+  for (const heading of CARDS) assert.ok(html.includes(heading), heading);
+  assert.equal(count(html, SECTION_ERROR), 9);
   assert.ok(!html.includes('phx_page_test'));
 });
 
-test('sections read in plain words; one failed query costs only its section', async (t) => {
+test('cards show their numbers; one failed query costs only its card', async (t) => {
   connect();
   const asked = mockPostHog(
     t,
     new Map<string, unknown[][]>([
-      [totalsSql(7), [[15, 40, 10, 22]]],
+      [totalsSql('7d'), [[15, 40, 10, 22]]],
       [
-        perDaySql(7),
+        trendSql('7d'),
         [
-          ['2026-12-01', 3, '2026-12-05'],
-          ['2026-12-03', 6, '2026-12-05'],
+          [0, 5, 4, 8, '2026-12-05', 14],
+          [1, 5, 6, 12, '2026-12-05', 14],
         ],
       ],
+      [visitsSql('7d'), [[1, 5, 7, 700, '2026-12-05', 14]]],
       [
-        pagesSql(7),
+        pagesSql('7d'),
         [
           ['/blog/hello', 9],
           ['/daily/d1', 4],
           ['/gone', 1],
         ],
       ],
-      [readDepthSql(7), [['/blog/hello', 0.72]]],
+      [readDepthSql('7d'), [['/blog/hello', 0.72]]],
       [
-        sourcesSql(7),
+        sourcesSql('7d'),
         [
-          ['$direct', 8],
-          ['news.ycombinator.com', 3],
+          ['Direct', '$direct', 8],
+          ['Referral', 'news.ycombinator.com', 3],
         ],
       ],
-      [countriesSql(7), [['India', 11]]],
+      [placesSql('7d'), [['IN', 'India', 'New Delhi', 11]]],
       [
-        devicesSql(7),
+        techSql('7d'),
         [
-          ['Mobile', 3],
-          ['Desktop', 1],
+          ['Mobile', 'Mobile Safari', 'iOS', 3],
+          ['Desktop', 'Chrome', 'Mac OS X', 1],
         ],
       ],
-      // problemsSql(7) is left out: PostHog answers 500 for it.
+      [newReturningSql('7d'), [[12, 3]]],
+      [flowSql('7d'), [['$direct', '/blog/hello', null, null, 6]]],
+      [liveSql(), [[0, 'visitor-a', '/blog/hello']]],
+      // problemsSql('7d') is left out: PostHog answers 500 for it.
     ])
   );
   const html = await render(['bogus']);
   const text = textOf(html);
-  assert.ok(asked.includes(problemsSql(7)));
+  assert.ok(asked.includes(problemsSql('7d')));
   assert.equal(count(html, SECTION_ERROR), 1);
-  assert.ok(text.includes('15 people visited in the last 7 days and opened 40 pages'));
-  assert.ok(text.includes('that’s 50% more than the 7 days before.'));
-  // The strip runs the whole week up to today, not just the days with visits.
-  assert.ok(
-    html.includes(
-      'people per day from Nov 28 to Dec 5; the busiest day was Dec 3 with 6 people'
-    ),
-    html
-  );
-  assert.ok(html.includes('Hello there'));
-  assert.ok(html.includes('read 72% on average'));
-  assert.ok(html.includes('daily, December 2, 2026'));
-  assert.ok(html.includes('/gone'));
-  assert.ok(html.includes('direct or apps'));
-  assert.ok(html.includes('news.ycombinator.com'));
-  assert.ok(html.includes('India'));
+  assert.ok(text.includes('15'));
+  assert.ok(text.includes('50%'));
+  assert.ok(text.includes('50% more than the 7 days before'));
+  assert.ok(text.includes('Hello there'));
+  assert.ok(text.includes('read 72%'));
+  assert.ok(text.includes('daily, Dec 2, 2026'));
+  assert.ok(text.includes('/gone'));
+  assert.ok(text.includes('direct or apps'));
+  assert.ok(text.includes('news.ycombinator.com'));
+  assert.ok(html.includes('<title>India: 11</title>'));
   assert.ok(html.includes('phone 75%'));
-  assert.ok(html.includes('computer 25%'));
+  assert.ok(text.includes('direct → Hello there → left'));
+  assert.ok(!html.includes('visitor-a'));
   assert.ok(html.includes('href="https://us.posthog.com/project/777/web"'));
 });
 
-test('an unknown range falls back to the last 7 days', async (t) => {
+test('a forged path from a visitor is only ever shown as text', async (t) => {
+  connect();
+  const forged = '<img src=x onerror=alert(1)>';
+  mockPostHog(
+    t,
+    new Map<string, unknown[][]>([
+      [pagesSql('7d'), [[forged, 2]]],
+      [flowSql('7d'), [['$direct', forged, null, null, 2]]],
+      [liveSql(), [[0, 'visitor-a', forged]]],
+      [placesSql('7d'), [['IN', forged, forged, 2]]],
+      [sourcesSql('7d'), [['Referral', forged, 2]]],
+    ])
+  );
+  const html = await render();
+  assert.ok(!html.includes('<img'), 'a raw tag reached the page');
+  assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;'));
+});
+
+test('an unknown range asks only 7-day windows; today asks from midnight', async (t) => {
   connect();
   const asked = mockPostHog(t, new Map());
-  await render('1y');
+  await render('bogus');
   assert.ok(asked.length > 0);
-  for (const sql of asked) assert.match(sql, /INTERVAL (7|14) DAY/);
+  const week = new Set(everySql('7d'));
+  for (const sql of asked) assert.ok(week.has(sql), sql);
+
+  const today = mockPostHog(t, new Map());
+  await render('today');
+  assert.ok(today.some((sql) => sql.includes('toStartOfDay(now())')));
+  const day = new Set(everySql('today'));
+  for (const sql of today) assert.ok(day.has(sql), sql);
 });

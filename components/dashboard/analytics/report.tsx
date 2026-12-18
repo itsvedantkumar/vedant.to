@@ -1,43 +1,48 @@
-import Link from 'next/link';
-import { formatDate } from '@/lib/date';
-import { FOCUS_RING } from '@/lib/styles';
-import {
-  describeChange,
-  type DayCount,
-  type Days,
-  type DeviceShare,
-  type LabelCount,
-  type PageRow,
-  type Problems,
-  type Totals,
+import { liveView, titleOf } from '@/lib/dashboard/page-titles';
+import { formatCount } from '@/lib/posthog/format';
+import type {
+  FlowRow,
+  Live,
+  NewReturning,
+  Overview,
+  PageRow,
+  Places,
+  Problems,
+  Sources,
+  Tech,
 } from '@/lib/posthog/query';
+import { FOCUS_RING } from '@/lib/styles';
 import type { AnalyticsRange } from '@/lib/validation';
+import { Donut, FlowChart, WorldMap } from './charts';
+import { LiveCard } from './live-card';
+import { TrendCard, type PeriodWords } from './trend-card';
+import { BarList, Empty, Failed, H2, H3, MUTED } from './ui';
 
-const H2 = 'font-medium text-gray-800 dark:text-zinc-200';
 const BODY = 'leading-relaxed text-gray-800 dark:text-zinc-300';
-const MUTED = 'text-gray-500 dark:text-zinc-400';
 const STANDALONE_LINK = `text-gray-500 dark:text-zinc-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors ${FOCUS_RING}`;
 
-export const SECTION_ERROR = 'PostHog didn’t answer, try again in a minute.';
-
-const RANGES: { range: AnalyticsRange; label: string }[] = [
-  { range: '7d', label: '7 days' },
-  { range: '30d', label: '30 days' },
-  { range: '90d', label: '90 days' },
-];
-
 export type ReportData = {
-  totals: PromiseSettledResult<Totals>;
-  perDay: PromiseSettledResult<DayCount[]>;
+  overview: PromiseSettledResult<Overview>;
+  live: PromiseSettledResult<Live>;
+  sources: PromiseSettledResult<Sources>;
   pages: PromiseSettledResult<PageRow[]>;
-  sources: PromiseSettledResult<LabelCount[]>;
-  countries: PromiseSettledResult<LabelCount[]>;
-  devices: PromiseSettledResult<DeviceShare[]>;
+  tech: PromiseSettledResult<Tech>;
+  places: PromiseSettledResult<Places>;
+  newReturning: PromiseSettledResult<NewReturning>;
+  flow: PromiseSettledResult<FlowRow[]>;
   problems: PromiseSettledResult<Problems>;
 };
 
-const count = (n: number) => n.toLocaleString('en-US');
-const people = (n: number) => `${count(n)} ${n === 1 ? 'person' : 'people'}`;
+const WORDS: Record<AnalyticsRange, PeriodWords> = {
+  today: { now: 'today', before: 'yesterday by this time' },
+  '7d': { now: 'last 7 days', before: 'the 7 days before' },
+  '30d': { now: 'last 30 days', before: 'the 30 days before' },
+  '90d': { now: 'last 90 days', before: 'the 90 days before' },
+  '12m': { now: 'last 12 months', before: 'the 12 months before' },
+};
+
+/** Column spans on the 12-column grid from `lg`; one column below it. */
+const SPAN = { 4: 'lg:col-span-4', 8: 'lg:col-span-8', 12: 'lg:col-span-12' };
 
 export function NotConnected() {
   return (
@@ -50,207 +55,192 @@ export function NotConnected() {
   );
 }
 
-export function RangePicker({ current }: { current: AnalyticsRange }) {
-  return (
-    <nav aria-label="time range" className="mt-2 flex gap-4 text-sm">
-      <span className={MUTED}>last</span>
-      {RANGES.map(({ range, label }) =>
-        range === current ? (
-          <span
-            key={range}
-            aria-current="page"
-            className="font-medium text-gray-900 dark:text-zinc-100"
-          >
-            {label}
-          </span>
-        ) : (
-          <Link key={range} href={`?range=${range}`} className={STANDALONE_LINK}>
-            {label}
-          </Link>
-        )
-      )}
-    </nav>
-  );
-}
-
-/** A section's own failure line: one query down never takes the page with it. */
-function Failed() {
-  return <p className="mt-2 text-red-600 dark:text-red-400">{SECTION_ERROR}</p>;
-}
-
-function Section({
+function Card({
   title,
-  result,
+  span,
+  hideTitle = false,
   children,
 }: {
-  title: string;
-  result: PromiseSettledResult<unknown>;
+  title: React.ReactNode;
+  span: keyof typeof SPAN;
+  /** For a card whose content heads itself (the headline numbers). */
+  hideTitle?: boolean;
   children: React.ReactNode;
 }) {
   return (
-    <section className="mt-10">
-      <h2 className={H2}>{title}</h2>
-      {result.status === 'fulfilled' ? children : <Failed />}
+    <section
+      className={`min-w-0 rounded-lg border border-gray-200 p-4 dark:border-zinc-800 ${SPAN[span]}`}
+    >
+      <h2 className={hideTitle ? 'sr-only' : `mb-3 flex items-center gap-2 ${H2}`}>
+        {title}
+      </h2>
+      {children}
     </section>
   );
 }
 
-function Visitors({ totals, days }: { totals: Totals; days: Days }) {
+/** A card's content, or its error line when its query failed. */
+function settled<T>(
+  result: PromiseSettledResult<T>,
+  render: (value: T) => React.ReactNode
+): React.ReactNode {
+  return result.status === 'fulfilled' ? render(result.value) : <Failed />;
+}
+
+function SourcesList({ sources }: { sources: Sources }) {
+  if (sources.channels.length === 0) return <Empty />;
   return (
-    <p className={`mt-2 ${BODY}`}>
-      <span className="text-2xl font-medium tabular-nums text-gray-900 dark:text-zinc-100">
-        {count(totals.visitors)}
-      </span>
-      {` ${totals.visitors === 1 ? 'person' : 'people'} visited in the last ${days} days and opened ${count(totals.views)} ${totals.views === 1 ? 'page' : 'pages'}; `}
-      {describeChange(totals.visitors, totals.prevVisitors, days)}
-    </p>
+    <>
+      <BarList unit="visits" rows={sources.channels} />
+      {sources.sites.length > 0 && (
+        <>
+          <h3 className={H3}>top sites</h3>
+          <BarList unit="visits" rows={sources.sites} />
+        </>
+      )}
+    </>
   );
 }
 
-const shortDay = (day: string) => formatDate(day, 'short').replace(/, \d{4}$/, '');
-
-function PerDay({ result }: { result: PromiseSettledResult<DayCount[]> }) {
-  if (result.status === 'rejected') return <Failed />;
-  const perDay = result.value;
-  if (perDay.length === 0) return null;
-  const max = Math.max(...perDay.map((d) => d.visitors));
-  const busiest = perDay.find((d) => d.visitors === max) ?? perDay[0];
-  const first = shortDay(perDay[0].day);
-  const last = shortDay(perDay[perDay.length - 1].day);
+function TechList({ tech }: { tech: Tech }) {
+  if (tech.devices.length === 0) return <Empty />;
   return (
-    <figure className="mt-4">
-      <div
-        role="img"
-        aria-label={`people per day from ${first} to ${last}; the busiest day was ${shortDay(busiest.day)} with ${people(busiest.visitors)}`}
-        className="flex h-16 items-end gap-px"
-      >
-        {perDay.map((d) => (
-          <div
-            key={d.day}
-            title={`${shortDay(d.day)}: ${people(d.visitors)}`}
-            className={`flex-1 ${d.visitors ? 'rounded-t-xs bg-blue-600 dark:bg-blue-400' : 'h-px bg-gray-200 dark:bg-zinc-800'}`}
-            style={
-              d.visitors
-                ? { height: `${Math.max((d.visitors / max) * 100, 4)}%` }
-                : undefined
-            }
-          />
-        ))}
-      </div>
-      <figcaption className={`mt-1 flex justify-between text-xs tabular-nums ${MUTED}`}>
-        <span>{first}</span>
-        <span>{last}</span>
-      </figcaption>
-    </figure>
+    <>
+      <Donut parts={tech.devices} />
+      <h3 className={H3}>browser</h3>
+      <BarList unit="visitors" rows={tech.browsers} />
+      <h3 className={H3}>system</h3>
+      <BarList unit="visitors" rows={tech.systems} />
+    </>
   );
 }
 
-function Empty() {
-  return <p className={`mt-2 ${MUTED}`}>nobody yet.</p>;
-}
-
-function Pages({ pages, titles }: { pages: PageRow[]; titles: Map<string, string> }) {
-  if (pages.length === 0) return <Empty />;
+function NewAndReturning({ counts }: { counts: NewReturning }) {
+  const total = counts.fresh + counts.returning;
+  if (total === 0) return <Empty />;
+  const fresh = Math.round((counts.fresh / total) * 100);
   return (
-    <ol className="mt-2 space-y-3">
-      {/* Title on its own line: beside the counts, a phone left it ~10 characters. */}
-      {pages.map((page) => (
-        <li key={page.path}>
-          <span className="block text-gray-900 dark:text-zinc-100">
-            {titles.get(page.path) ?? page.path}
-          </span>
-          <span className={`block text-sm tabular-nums ${MUTED}`}>
-            {people(page.visitors)}
-            {page.depth === null ? '' : ` · read ${page.depth}% on average`}
-          </span>
-        </li>
-      ))}
-    </ol>
+    <Donut
+      parts={[
+        { label: 'new', share: fresh },
+        { label: 'returning', share: 100 - fresh },
+      ]}
+    />
   );
 }
 
-function Counts({ rows }: { rows: LabelCount[] }) {
-  if (rows.length === 0) return <Empty />;
-  return (
-    <ol className="mt-2 space-y-2">
-      {rows.map((row) => (
-        <li key={row.label} className="flex items-baseline justify-between gap-4">
-          <span className="min-w-0 truncate text-gray-900 dark:text-zinc-100">
-            {row.label}
-          </span>
-          <span className={`shrink-0 text-sm tabular-nums ${MUTED}`}>
-            {people(row.visitors)}
-          </span>
-        </li>
-      ))}
-    </ol>
-  );
-}
-
-function Devices({ devices }: { devices: DeviceShare[] }) {
-  if (devices.length === 0) return <Empty />;
-  return (
-    <p className={`mt-2 tabular-nums ${BODY}`}>
-      {devices.map((d) => `${d.label} ${d.share}%`).join(' · ')}
-    </p>
-  );
-}
-
-function ProblemList({ problems }: { problems: Problems }) {
+function ProblemStats({ problems }: { problems: Problems }) {
   const { errors, rageClicks, deadClicks } = problems;
-  if (errors + rageClicks + deadClicks === 0) {
-    return <p className={`mt-2 ${MUTED}`}>no problems found.</p>;
-  }
+  if (errors + rageClicks + deadClicks === 0) return <Empty>no problems found.</Empty>;
+  const stats = [
+    { n: errors, caption: 'times a page broke' },
+    { n: rageClicks, caption: 'angry clicks' },
+    { n: deadClicks, caption: 'clicks on something that did nothing' },
+  ];
   return (
-    <ul className={`mt-2 space-y-1 ${BODY}`}>
-      <li>
-        {`${count(errors)} ${errors === 1 ? 'time' : 'times'} a page broke with an error`}
-      </li>
-      <li>
-        {`${count(rageClicks)} angry ${rageClicks === 1 ? 'click' : 'clicks'} (the same spot clicked over and over)`}
-      </li>
-      <li>
-        {`${count(deadClicks)} ${deadClicks === 1 ? 'click' : 'clicks'} on something that did nothing`}
-      </li>
-    </ul>
+    <dl className="grid gap-4 sm:grid-cols-3">
+      {stats.map(({ n, caption }) => (
+        <div key={caption} className="flex flex-col-reverse">
+          <dt className={`text-sm ${MUTED}`}>{caption}</dt>
+          <dd className="text-2xl font-medium tabular-nums tracking-tight text-gray-900 dark:text-zinc-100">
+            {formatCount(n)}
+          </dd>
+        </div>
+      ))}
+    </dl>
   );
 }
 
-/** Every section of the analytics page, each from its own settled query. */
+/** The analytics dashboard: nine cards, each from its own settled query. */
 export function AnalyticsReport({
-  days,
+  range,
   data,
   titles,
   posthogUrl,
 }: {
-  days: Days;
+  range: AnalyticsRange;
   data: ReportData;
   /** Page path -> what a person would call it (post title, daily date). */
   titles: Map<string, string>;
   posthogUrl: string;
 }) {
-  const { totals, pages, sources, countries, devices, problems } = data;
+  const { overview, live, sources, pages, tech, places, newReturning, flow, problems } =
+    data;
   return (
     <>
-      <Section title="people who visited" result={totals}>
-        {totals.status === 'fulfilled' && <Visitors totals={totals.value} days={days} />}
-      </Section>
-      <PerDay result={data.perDay} />
-      <Section title="what they read" result={pages}>
-        {pages.status === 'fulfilled' && <Pages pages={pages.value} titles={titles} />}
-      </Section>
-      <Section title="where they came from" result={sources}>
-        {sources.status === 'fulfilled' && <Counts rows={sources.value} />}
-      </Section>
-      <Section title="where they are" result={countries}>
-        {countries.status === 'fulfilled' && <Counts rows={countries.value} />}
-      </Section>
-      <Section title="what they used" result={devices}>
-        {devices.status === 'fulfilled' && <Devices devices={devices.value} />}
-      </Section>
-      <Section title="problems readers hit" result={problems}>
-        {problems.status === 'fulfilled' && <ProblemList problems={problems.value} />}
-      </Section>
+      <div className="mt-6 grid grid-cols-1 gap-4 lg:grid-cols-12">
+        <Card
+          title="people who visited"
+          span={8}
+          hideTitle={overview.status === 'fulfilled'}
+        >
+          {settled(overview, (value) => (
+            <TrendCard overview={value} words={WORDS[range]} />
+          ))}
+        </Card>
+        <Card
+          span={4}
+          title={
+            <>
+              <span
+                aria-hidden
+                className="size-2 rounded-full bg-green-700 dark:bg-green-400"
+              />
+              right now
+            </>
+          }
+        >
+          <LiveCard
+            initial={live.status === 'fulfilled' ? liveView(live.value, titles) : null}
+          />
+        </Card>
+        <Card title="where they came from" span={4}>
+          {settled(sources, (value) => (
+            <SourcesList sources={value} />
+          ))}
+        </Card>
+        <Card title="what they read" span={4}>
+          {settled(pages, (value) =>
+            value.length === 0 ? (
+              <Empty />
+            ) : (
+              <BarList
+                unit="visitors"
+                rows={value.map((page) => ({
+                  label: titleOf(titles, page.path),
+                  count: page.visitors,
+                  note: page.depth === null ? undefined : `read ${page.depth}%`,
+                }))}
+              />
+            )
+          )}
+        </Card>
+        <Card title="what they used" span={4}>
+          {settled(tech, (value) => (
+            <TechList tech={value} />
+          ))}
+        </Card>
+        <Card title="where they are" span={8}>
+          {settled(places, (value) =>
+            value.countries.length === 0 ? <Empty /> : <WorldMap places={value} />
+          )}
+        </Card>
+        <Card title="new and returning" span={4}>
+          {settled(newReturning, (value) => (
+            <NewAndReturning counts={value} />
+          ))}
+        </Card>
+        <Card title="how they moved through the site" span={12}>
+          {settled(flow, (value) => (
+            <FlowChart rows={value} titles={titles} />
+          ))}
+        </Card>
+        <Card title="problems readers hit" span={12}>
+          {settled(problems, (value) => (
+            <ProblemStats problems={value} />
+          ))}
+        </Card>
+      </div>
       <p className="mt-12 text-sm">
         <a href={posthogUrl} className={STANDALONE_LINK}>
           open in PostHog
