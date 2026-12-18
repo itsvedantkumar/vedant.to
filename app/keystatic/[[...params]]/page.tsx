@@ -1,5 +1,12 @@
-'use client';
-import { makePage } from '@keystatic/next/ui/app';
-import config from '../../../keystatic.config';
+import { requireDashboardSession } from '@/lib/dashboard/session';
+import { KeystaticApp } from './keystatic-app';
 
-export default makePage(config);
+/**
+ * The editor checks the session itself, on top of the proxy's gate: Vercel
+ * routes spellings the proxy never sees (`/keystatic/../x`, `/keystatic/...rsc`
+ * reach the proxy already normalised to another path) to this page.
+ */
+export default async function KeystaticPage() {
+  await requireDashboardSession('/keystatic');
+  return <KeystaticApp />;
+}
