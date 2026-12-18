@@ -91,6 +91,27 @@ async function reach(page: Page, url: RegExp): Promise<void> {
 
 const NOT_CONNECTED = 'analytics isn’t connected yet';
 
+test('the editor renders for the signed-in owner', async (t) => {
+  if (redisMissing) return t.skip('redis-server is not installed (brew install redis)');
+  for (const { name, browser } of browsers) {
+    const context = await signedIn(browser);
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(String(err)));
+    // Keystatic's GitHub mode, running in the page, moves a localhost visit to
+    // 127.0.0.1 (where its OAuth callback lives): that client-side move proves
+    // the page rendered and the editor's app started.
+    const moved = page.waitForRequest(
+      (r) => r.isNavigationRequest() && new URL(r.url()).hostname === '127.0.0.1'
+    );
+    const res = await page.goto('/keystatic');
+    assert.equal(res?.status(), 200, name);
+    assert.equal(new URL((await moved).url()).pathname, '/keystatic', name);
+    assert.deepEqual(errors, [], name);
+    await context.close();
+  }
+});
+
 test('after sign-out, Back shows the sign-in page, never a dashboard page', async (t) => {
   if (redisMissing) return t.skip('redis-server is not installed (brew install redis)');
   for (const { name, browser } of browsers) {
