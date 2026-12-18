@@ -6,7 +6,8 @@ to it is a change to this file first.
 ## Scope
 
 - The public site (`app/(site)`, plus `app/not-found.tsx` and the error pages), the sign-in
-  pages (`app/auth/keystatic`) and the diary (`app/diary`, `components/diary`). The
+  pages (`app/auth/keystatic`), the diary (`app/diary`, `components/diary`) and the admin
+  dashboard (`app/dashboard`, `components/dashboard`). The
   Keystatic admin under `/keystatic` is styled by the CMS, not by this guide.
 - Enforced by `STYLE_GUARDS` in `eslint.config.mjs` (part of `npm run check`, so a stray class
   blocks the push and the Vercel build) and by `tests/ui-contrast.test.ts` (link contrast).
@@ -19,7 +20,8 @@ to it is a change to this file first.
   layout (`app/(site)/layout.tsx`, `app/auth/keystatic/layout.tsx`, `app/diary/layout.tsx`).
 - Dark mode follows the system (`prefers-color-scheme`); there is no toggle.
 - One column: `max-w-[60ch]` on the site, `max-w-[40ch]` on sign-in pages, `p-8` around both.
-  The diary uses `max-w-[60ch] px-6`; its recorder is the one wide screen.
+  The diary uses `max-w-[60ch] px-6`. Two screens are wide: the diary's recorder and the
+  analytics dashboard (`max-w-6xl`, a page opts in with `data-wide`, see `app/dashboard/layout.tsx`).
 - Inter, with `antialiased tracking-tight` on `<body>` (`app/layout.tsx`).
 
 ## Colour
@@ -34,6 +36,7 @@ Contrast is WCAG 2, on white / on zinc-950 (`#09090b`).
 | Muted: dates, meta, nav, empty states, placeholders | `gray-500`                   | `zinc-400`                   | 4.8 / 7.8   |
 | Accent                                              | `blue-600`, hover `blue-700` | `blue-400`, hover `blue-300` | 5.2 / 7.8   |
 | Error                                               | `red-600`                    | `red-400`                    | 4.8 / 7.2   |
+| Up, on charts                                       | `green-700`                  | `green-400`                  | 5.0 / 11    |
 | Lines                                               | `border-gray-200`            | `border-zinc-800`            |             |
 | Hairlines (row and nav dividers)                    | `border-gray-100`            | `border-zinc-800`            |             |
 
@@ -81,3 +84,14 @@ dark:focus:border-zinc-600`, and always labelled (`<label>` or `aria-label`).
   does not apply.
 - Photo and video overlays in the diary are always dark (`bg-black/*`, `text-white`).
 - The diary's day heading is the one `font-semibold`.
+
+## Charts
+
+- Used by the analytics dashboard (`components/dashboard/analytics/`). Drawn as SVG by the site;
+  axis labels are HTML text.
+- One accent per chart: series differ by opacity, the previous period is grey
+  (`gray-400` / `zinc-500`) and dashed, visits that left the site are grey. Grid lines are the
+  hairline colour (`gray-100` / `zinc-800`).
+- A change against the previous period is `green-700` / `green-400` (5.0 / 11) with ▲ when up,
+  the error colour with ▼ when down, so colour is never the only signal.
+- Cards are `rounded-lg` with the line colour; one column on a phone.
