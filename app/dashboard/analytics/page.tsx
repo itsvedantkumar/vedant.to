@@ -1,27 +1,43 @@
 // /dashboard/analytics: who visited, what they read, where they came from and
 // how they moved through the site, as a dashboard of cards from PostHog's
-// numbers. Each card asks PostHog on its own, so one failed query costs one card.
+// numbers. The census of visitors comes first: it says who is the owner and
+// who is automated, so every card can leave them out. Each card then asks
+// PostHog on its own, so one failed query costs one card.
+import { headers } from 'next/headers';
 import { requireDashboardSession } from '@/lib/dashboard/session';
 import { pageTitles } from '@/lib/dashboard/page-titles';
 import { posthogQueryEnv } from '@/lib/env';
-import { analyticsRangeSchema } from '@/lib/validation';
+import { analyticsRangeSchema, includeMineSchema } from '@/lib/validation';
 import {
   POSTHOG_APP_URL,
   fetchFlow,
   fetchLive,
-  fetchNewReturning,
   fetchOverview,
   fetchPages,
-  fetchPlaces,
   fetchProblems,
   fetchSources,
-  fetchTech,
 } from '@/lib/posthog/query';
-import { AnalyticsReport, NotConnected } from '@/components/dashboard/analytics/report';
+import {
+  audienceOf,
+  saveLabels,
+  takeCensus,
+  type Census,
+  type Visitor,
+} from '@/lib/visitors/census';
+import { recordOwnerAddress } from '@/lib/visitors/owner';
+import {
+  AnalyticsReport,
+  NotConnected,
+  type ReportData,
+} from '@/components/dashboard/analytics/report';
 import { RangePicker } from '@/components/dashboard/analytics/range-picker';
 
 // Numbers are read fresh on every visit, and the nonce CSP needs a per-request render.
 export const dynamic = 'force-dynamic';
+
+// The census (up to 10 s), network lookups (up to 8 s) and the cards (up to
+// 10 s) run one after another in the worst case.
+export const maxDuration = 60;
 
 export const metadata = { title: 'analytics' };
 
@@ -39,10 +55,15 @@ function logFailures(results: Record<string, PromiseSettledResult<unknown>>): vo
 export default async function AnalyticsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ range?: string | string[] }>;
+  searchParams: Promise<{ range?: string | string[]; me?: string | string[] }>;
 }) {
   await requireDashboardSession('/dashboard/analytics');
-  const range = analyticsRangeSchema.parse((await searchParams).range);
+  // Before the census, so a line the owner is on for the first time counts
+  // on this very load.
+  await recordOwnerAddress({ headers: await headers() });
+  const params = await searchParams;
+  const range = analyticsRangeSchema.parse(params.range);
+  const mine = includeMineSchema.parse(params.me);
   const env = posthogQueryEnv();
   const heading = <h1 className="font-medium text-2xl tracking-tight">analytics</h1>;
   if (!env) {
@@ -54,34 +75,30 @@ export default async function AnalyticsPage({
     );
   }
 
-  const [
-    [overview, live, sources, pages, tech, places, newReturning, flow, problems],
-    titles,
-  ] = await Promise.all([
+  let census: Census | null = null;
+  let visitors: PromiseSettledResult<Visitor[]>;
+  try {
+    census = await takeCensus(env, range);
+    visitors = { status: 'fulfilled', value: census.visitors };
+  } catch (reason) {
+    visitors = { status: 'rejected', reason };
+  }
+  const audience = audienceOf(census, mine);
+
+  const [[overview, live, sources, pages, flow, problems], titles] = await Promise.all([
     Promise.allSettled([
-      fetchOverview(env, range),
-      fetchLive(env),
-      fetchSources(env, range),
-      fetchPages(env, range),
-      fetchTech(env, range),
-      fetchPlaces(env, range),
-      fetchNewReturning(env, range),
-      fetchFlow(env, range),
-      fetchProblems(env, range),
+      fetchOverview(env, range, audience),
+      fetchLive(env, audience),
+      fetchSources(env, range, audience),
+      fetchPages(env, range, audience),
+      fetchFlow(env, range, audience),
+      fetchProblems(env, range, audience),
     ]),
     pageTitles(),
+    // Beside the cards: the page is right without it, and it never throws.
+    census && saveLabels(census),
   ]);
-  const data = {
-    overview,
-    live,
-    sources,
-    pages,
-    tech,
-    places,
-    newReturning,
-    flow,
-    problems,
-  };
+  const data: ReportData = { overview, live, sources, pages, flow, problems, visitors };
   logFailures(data);
 
   // data-wide widens the dashboard layout's <main> to the card grid.
@@ -89,11 +106,13 @@ export default async function AnalyticsPage({
     <div data-wide>
       <div className="flex flex-wrap items-center justify-between gap-3">
         {heading}
-        <RangePicker current={range} />
+        <RangePicker current={range} extra={mine ? '&me=1' : ''} />
       </div>
       <AnalyticsReport
         range={range}
+        mine={mine}
         data={data}
+        now={census?.now ?? new Date().toISOString()}
         titles={titles}
         posthogUrl={`${POSTHOG_APP_URL}/project/${env.projectId}/web`}
       />

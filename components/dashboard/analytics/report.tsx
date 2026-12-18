@@ -1,22 +1,26 @@
+import Link from 'next/link';
 import { liveView, titleOf } from '@/lib/dashboard/page-titles';
 import { formatCount } from '@/lib/posthog/format';
-import type {
-  FlowRow,
-  Live,
-  NewReturning,
-  Overview,
-  PageRow,
-  Places,
-  Problems,
-  Sources,
-  Tech,
+import {
+  mapPlaces,
+  mapTech,
+  type FlowRow,
+  type Live,
+  type Overview,
+  type PageRow,
+  type Problems,
+  type Sources,
+  type Tech,
 } from '@/lib/posthog/query';
 import { FOCUS_RING } from '@/lib/styles';
 import type { AnalyticsRange } from '@/lib/validation';
+import type { Visitor } from '@/lib/visitors/census';
+import { viewOf, type Group, type GroupDim, type View } from '@/lib/visitors/labels';
 import { Donut, FlowChart, WorldMap } from './charts';
 import { LiveCard } from './live-card';
 import { TrendCard, type PeriodWords } from './trend-card';
 import { BarList, Empty, Failed, H2, H3, MUTED } from './ui';
+import { LeftOut, VisitorRows, counted } from './visitors';
 
 const BODY = 'leading-relaxed text-gray-800 dark:text-zinc-300';
 const STANDALONE_LINK = `text-gray-500 dark:text-zinc-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors ${FOCUS_RING}`;
@@ -26,11 +30,10 @@ export type ReportData = {
   live: PromiseSettledResult<Live>;
   sources: PromiseSettledResult<Sources>;
   pages: PromiseSettledResult<PageRow[]>;
-  tech: PromiseSettledResult<Tech>;
-  places: PromiseSettledResult<Places>;
-  newReturning: PromiseSettledResult<NewReturning>;
   flow: PromiseSettledResult<FlowRow[]>;
   problems: PromiseSettledResult<Problems>;
+  /** The census: everyone seen, judged; it feeds the left-out line and seven cards. */
+  visitors: PromiseSettledResult<Visitor[]>;
 };
 
 const WORDS: Record<AnalyticsRange, PeriodWords> = {
@@ -42,7 +45,22 @@ const WORDS: Record<AnalyticsRange, PeriodWords> = {
 };
 
 /** Column spans on the 12-column grid from `lg`; one column below it. */
-const SPAN = { 4: 'lg:col-span-4', 8: 'lg:col-span-8', 12: 'lg:col-span-12' };
+const SPAN = {
+  3: 'lg:col-span-3',
+  4: 'lg:col-span-4',
+  8: 'lg:col-span-8',
+  12: 'lg:col-span-12',
+};
+
+/** The group cards, in order, by the dimension each counts. */
+const GROUP_CARDS: { dim: GroupDim; title: string }[] = [
+  { dim: 'loyalty', title: 'how often they come' },
+  { dim: 'reads', title: 'what they come for' },
+  { dim: 'depth', title: 'how well they read' },
+  { dim: 'network', title: 'what network they’re on' },
+];
+
+const VISITORS_PATH = '/dashboard/analytics/visitors';
 
 export function NotConnected() {
   return (
@@ -55,7 +73,7 @@ export function NotConnected() {
   );
 }
 
-function Card({
+export function Card({
   title,
   span,
   hideTitle = false,
@@ -115,17 +133,65 @@ function TechList({ tech }: { tech: Tech }) {
   );
 }
 
-function NewAndReturning({ counts }: { counts: NewReturning }) {
-  const total = counts.fresh + counts.returning;
-  if (total === 0) return <Empty />;
-  const fresh = Math.round((counts.fresh / total) * 100);
+/** One group card's rows, each opening the visitors list on that group. */
+function GroupList({ groups, query }: { groups: Group[]; query: string }) {
+  if (groups.length === 0) return <Empty />;
   return (
-    <Donut
-      parts={[
-        { label: 'new', share: fresh },
-        { label: 'returning', share: 100 - fresh },
-      ]}
+    <BarList
+      unit="people"
+      rows={groups.map((group) => ({
+        label: group.label,
+        count: group.people,
+        href: `${VISITORS_PATH}${query}&group=${group.dim}:${group.value}`,
+      }))}
     />
+  );
+}
+
+/** The network group card: kinds, then the commonest network names. */
+function NetworkList({ view, query }: { view: View; query: string }) {
+  const kinds = view.groups.network;
+  if (kinds.length === 0) return <Empty />;
+  if (kinds.every((group) => group.value === 'unknown')) {
+    return <Empty>no network details yet.</Empty>;
+  }
+  return (
+    <>
+      <GroupList groups={kinds} query={query} />
+      {view.networks.length > 0 && (
+        <p className={`mt-3 text-sm ${MUTED}`}>
+          {`top networks: ${view.networks
+            .map(({ label, count }) => `${label} ${formatCount(count)}`)
+            .join(' · ')}`}
+        </p>
+      )}
+    </>
+  );
+}
+
+function LatestVisitors({
+  view,
+  titles,
+  now,
+  query,
+}: {
+  view: View;
+  titles: Map<string, string>;
+  now: string;
+  query: string;
+}) {
+  if (view.total === 0) return <Empty />;
+  return (
+    <>
+      <VisitorRows rows={view.rows.slice(0, 5)} titles={titles} now={now} query={query} />
+      <Link
+        href={`${VISITORS_PATH}${query}`}
+        prefetch={false}
+        className={`inline-flex min-h-11 items-center pt-1 text-sm ${STANDALONE_LINK}`}
+      >
+        {`all ${counted(view.total, 'visitor')} →`}
+      </Link>
+    </>
   );
 }
 
@@ -151,24 +217,50 @@ function ProblemStats({ problems }: { problems: Problems }) {
   );
 }
 
-/** The analytics dashboard: nine cards, each from its own settled query. */
+/**
+ * The analytics dashboard: the left-out line, then thirteen cards. Six come
+ * from their own settled queries, seven from the census of visitors.
+ */
 export function AnalyticsReport({
   range,
+  mine,
   data,
+  now,
   titles,
   posthogUrl,
 }: {
   range: AnalyticsRange;
+  /** The owner's own visitors are counted (`?me=1`). */
+  mine: boolean;
   data: ReportData;
+  /** PostHog's clock from the census, for "2h ago". */
+  now: string;
   /** Page path -> what a person would call it (post title, daily date). */
   titles: Map<string, string>;
   posthogUrl: string;
 }) {
-  const { overview, live, sources, pages, tech, places, newReturning, flow, problems } =
-    data;
+  const { overview, live, sources, pages, flow, problems, visitors } = data;
+  const view: PromiseSettledResult<View> =
+    visitors.status === 'fulfilled'
+      ? { status: 'fulfilled', value: viewOf(visitors.value, { mine }) }
+      : visitors;
+  const query = `?range=${range}${mine ? '&me=1' : ''}`;
   return (
     <>
-      <div className="mt-6 grid grid-cols-1 gap-4 lg:grid-cols-12">
+      {view.status === 'fulfilled' && (
+        // LeftOut pulls itself up 8 px and leaves 8 px below: 12 px from the
+        // range picker, 24 px to the cards.
+        <div className="mt-5">
+          <LeftOut
+            left={view.value.left}
+            mine={mine}
+            href={`/dashboard/analytics?range=${range}${mine ? '' : '&me=1'}`}
+          />
+        </div>
+      )}
+      <div
+        className={`${view.status === 'fulfilled' ? 'mt-4' : 'mt-6'} grid grid-cols-1 gap-4 lg:grid-cols-12`}
+      >
         <Card
           title="people who visited"
           span={8}
@@ -190,9 +282,29 @@ export function AnalyticsReport({
             </>
           }
         >
+          {/* Keyed by audience: a client navigation that flips `include mine`
+              starts a fresh poll instead of keeping the old audience's. */}
           <LiveCard
+            key={mine ? 'mine' : 'others'}
             initial={live.status === 'fulfilled' ? liveView(live.value, titles) : null}
+            mine={mine}
           />
+        </Card>
+        {GROUP_CARDS.map(({ dim, title }) => (
+          <Card key={dim} title={title} span={3}>
+            {settled(view, (value) =>
+              dim === 'network' ? (
+                <NetworkList view={value} query={query} />
+              ) : (
+                <GroupList groups={value.groups[dim]} query={query} />
+              )
+            )}
+          </Card>
+        ))}
+        <Card title="latest visitors" span={4}>
+          {settled(view, (value) => (
+            <LatestVisitors view={value} titles={titles} now={now} query={query} />
+          ))}
         </Card>
         <Card title="where they came from" span={4}>
           {settled(sources, (value) => (
@@ -216,19 +328,23 @@ export function AnalyticsReport({
           )}
         </Card>
         <Card title="what they used" span={4}>
-          {settled(tech, (value) => (
-            <TechList tech={value} />
+          {settled(view, (value) => (
+            <TechList
+              tech={mapTech(value.rows.map((v) => [v.deviceType, v.browser, v.os, 1]))}
+            />
           ))}
         </Card>
         <Card title="where they are" span={8}>
-          {settled(places, (value) =>
-            value.countries.length === 0 ? <Empty /> : <WorldMap places={value} />
-          )}
-        </Card>
-        <Card title="new and returning" span={4}>
-          {settled(newReturning, (value) => (
-            <NewAndReturning counts={value} />
-          ))}
+          {settled(view, (value) => {
+            const places = mapPlaces(
+              value.rows.map((v) => [v.countryCode, v.country, v.city, 1])
+            );
+            return places.countries.length === 0 ? (
+              <Empty />
+            ) : (
+              <WorldMap places={places} />
+            );
+          })}
         </Card>
         <Card title="how they moved through the site" span={12}>
           {settled(flow, (value) => (

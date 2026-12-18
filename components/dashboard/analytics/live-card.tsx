@@ -10,13 +10,14 @@ import { BarList, ERROR, Failed, MUTED } from './ui';
  * People on the site in the last 30 minutes, refreshed once a minute while the
  * tab is in view (./live-poll). A failed refresh keeps the last numbers.
  */
-export function LiveCard({ initial }: { initial: LiveView | null }) {
+export function LiveCard({ initial, mine }: { initial: LiveView | null; mine: boolean }) {
   const [view, setView] = useState(initial);
   const [stale, setStale] = useState(false);
 
   useEffect(
     () =>
       pollLive({
+        mine,
         fetch: (url, init) => fetch(url, init),
         isVisible: () => document.visibilityState === 'visible',
         watchVisibility: (listener) => {
@@ -28,7 +29,7 @@ export function LiveCard({ initial }: { initial: LiveView | null }) {
           setStale(update.stale);
         },
       }),
-    []
+    [mine]
   );
 
   if (!view) return <Failed />;

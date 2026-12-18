@@ -32,8 +32,9 @@ everything. PostHog never loads there (`lib/analytics.ts`) and `/ingest` does no
 - **Rejected:** Cloudflare Web Analytics. Fewer facts than PostHog, and a second tracker.
 - **Analytics requirements:** one reader (the owner, not an engineer, mostly on a phone), a few
   thousand page views a quarter, free tiers, maintained by agents.
-- **Chosen:** a card dashboard drawn by the site as server-rendered SVG from twelve fixed HogQL
-  queries per load, with one small polled endpoint for live visitors.
+- **Chosen:** a card dashboard drawn by the site as server-rendered SVG from nine fixed HogQL
+  queries per load (after the visitor census, [visitors.md](visitors.md)), with one small
+  polled endpoint for live visitors.
 - **Rejected:** PostHog's embedded dashboards. PostHog's look and words, and a share link that
   works without the passkey.
 - **Rejected:** a chart library. A new dependency tree on the admin origin for about 400 lines
@@ -46,6 +47,7 @@ everything. PostHog never loads there (`lib/analytics.ts`) and `/ingest` does no
 | Routing           | `proxy.ts`, `lib/admin/host.ts`, `next.config.mjs`            | Host + path                                               | No session secret: 503 on every gated path.                                           |
 | Editor            | `app/keystatic/`, `keystatic.config.ts`                       | `/keystatic`, `/api/keystatic`                            | GitHub sign-in fails until the GitHub App lists the admin-host callback URL.          |
 | Analytics queries | `lib/posthog/query.ts`, `lib/posthog/flow.ts`                 | `fetch*(env, range)`, PostHog query API, server-side only | PostHog down or slow (10 s): that card shows its error line; no key: "not connected". |
+| Visitors          | `lib/visitors/`, `app/dashboard/analytics/visitors/`          | [visitors.md](visitors.md)                                | See there.                                                                            |
 | Analytics screen  | `app/dashboard/analytics/`, `components/dashboard/analytics/` | `/dashboard/analytics?range=`                             | An unknown range is 7 days.                                                           |
 | Live visitors     | `app/api/dashboard/analytics/live/route.ts`                   | `GET`, JSON, once a minute                                | 401, 502 or 503: the card keeps its last numbers and tries again.                     |
 | World map         | `lib/geo/world.ts`, from `scripts/build-world-map.mjs`        | country code → SVG path                                   | Static data; an unknown code is not drawn.                                            |
@@ -54,4 +56,6 @@ everything. PostHog never loads there (`lib/analytics.ts`) and `/ingest` does no
 
 - The back office stores nothing of its own. The editor commits to GitHub; analytics reads
   PostHog on each page load. PostHog is the source of truth; the key is a personal API key
-  with query read access, read through `lib/env.ts`. The site only sends it fixed read queries.
+  read through `lib/env.ts`. It carries write scopes as well as query read, so treat it as
+  powerful. The site only sends it fixed `SELECT`s; visitor labels are saved with the public
+  project token ([visitors.md](visitors.md)).

@@ -81,7 +81,7 @@ const VIEW: LiveView = {
 };
 
 /** A browser tab as the poller sees it: its visibility, its fetch, and what the card was told. */
-function tab(answer: () => Response | Promise<Response>) {
+function tab(answer: () => Response | Promise<Response>, mine = false) {
   const state = {
     visible: true,
     asked: [] as { url: string; init: RequestInit | undefined }[],
@@ -89,6 +89,7 @@ function tab(answer: () => Response | Promise<Response>) {
     listeners: new Set<() => void>(),
   };
   const stop = pollLive({
+    mine,
     fetch: async (url, init) => {
       state.asked.push({ url: String(url), init });
       return answer();
@@ -124,6 +125,16 @@ test('pollLive: nothing on mount, one request a minute after', async () => {
   mock.timers.tick(REFRESH_MS);
   await settle();
   assert.equal(state.asked.length, 2);
+  stop();
+});
+
+test('pollLive: with mine included, it asks for the count that includes them', async () => {
+  const { state, stop } = tab(() => Response.json(VIEW), true);
+  mock.timers.tick(REFRESH_MS);
+  await settle();
+  assert.deepEqual(state.asked, [
+    { url: `${LIVE_URL}?me=1`, init: { cache: 'no-store' } },
+  ]);
   stop();
 });
 

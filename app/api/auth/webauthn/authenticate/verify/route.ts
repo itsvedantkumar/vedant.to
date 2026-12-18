@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { isAdminHost } from '@/lib/admin/host';
+import { ownerCookie } from '@/lib/analytics';
 import {
   checkContentType,
   checkOrigin,
@@ -14,6 +16,7 @@ import {
 } from '@/lib/auth/session';
 import { ASSERTION_FAILED, verifyPasskeyAssertion } from '@/lib/webauthn/assertion';
 import { getRelyingParty } from '@/lib/webauthn/config';
+import { recordOwnerAddress } from '@/lib/visitors/owner';
 import { burnChallenge, getSessionEpoch, isRedisUnavailable } from '@/lib/webauthn/store';
 import { authenticationResponseSchema, parseJson } from '@/lib/validation';
 
@@ -69,16 +72,22 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       { m: 'passkey', cid: result.credentialId, ep },
       secret
     );
-    return NextResponse.json(
-      { ok: true },
-      {
-        headers: [
-          ['Set-Cookie', sessionCookie(token, SESSION_TTL_SEC)],
-          ['Set-Cookie', clearChallengeCookie()],
-          ['Cache-Control', 'no-store'],
-        ],
-      }
-    );
+    const headers: [string, string][] = [
+      ['Set-Cookie', sessionCookie(token, SESSION_TTL_SEC)],
+      ['Set-Cookie', clearChallengeCookie()],
+      ['Cache-Control', 'no-store'],
+    ];
+    // Marks this browser as the owner's so the site leaves its visits out of
+    // analytics (lib/analytics.ts). Only the real admin host: the cookie's
+    // Domain is the site's, which no preview or local host may set. Sign-out
+    // does not clear it: the device is still the owner's. The address the
+    // platform saw is noted too: "probably you" starts only from those
+    // (lib/visitors/owner.ts), since anyone can set the cookie.
+    if (isAdminHost(req.headers.get('host'))) {
+      headers.push(['Set-Cookie', ownerCookie()]);
+      await recordOwnerAddress(req);
+    }
+    return NextResponse.json({ ok: true }, { headers });
   } catch (err) {
     if (isRedisUnavailable(err)) return jsonError(503, 'passkeys unavailable');
     return jsonError(503, 'authentication unavailable');
