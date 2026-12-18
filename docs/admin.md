@@ -53,5 +53,5 @@ everything. PostHog never loads there (`lib/analytics.ts`) and `/ingest` does no
 ## Data
 
 - The back office stores nothing of its own. The editor commits to GitHub; analytics reads
-  PostHog on each page load. PostHog is the source of truth; the key is the read-only personal
-  key, read through `lib/env.ts`.
+  PostHog on each page load. PostHog is the source of truth; the key is a personal API key
+  with query read access, read through `lib/env.ts`. The site only sends it fixed read queries.
