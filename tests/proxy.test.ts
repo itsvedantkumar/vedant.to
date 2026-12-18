@@ -560,3 +560,89 @@ test('site host in production: lookalike paths are not moved', async () => {
     assert.equal(res.headers.get('x-middleware-next'), '1', path);
   }
 });
+
+// --- percent-encoded paths ------------------------------------------------------
+// Routing decodes the path, so `/%64ashboard` is the dashboard. These used to
+// skip the proxy (the matcher saw the raw path), so the site host never moved
+// them and their APIs were not refused there.
+
+test('matcher runs on percent-encoded paths, not on build output', () => {
+  const matches = (url: string) =>
+    unstable_doesMiddlewareMatch({ config, nextConfig: {}, url });
+  for (const url of [
+    '/%64ashboard',
+    '/%61uth/keystatic',
+    '/api/%64ashboard/writings',
+    '/%6Beystatic',
+  ]) {
+    assert.equal(matches(url), true, url);
+  }
+  for (const url of ['/blog', '/_next/static/%61.js']) {
+    assert.equal(matches(url), false, url);
+  }
+});
+
+test('site host in production: encoded editor, login and dashboard paths move too', async () => {
+  for (const [path, to] of [
+    ['/%64ashboard', '/dashboard'],
+    ['/%61uth/keystatic', '/auth/keystatic'],
+    ['/%6Beystatic/branch/main?x=1', '/keystatic/branch/main?x=1'],
+  ]) {
+    const res = await inProduction(() => proxy(onSite(path, NAVIGATE)));
+    assert.equal(res.status, 308, path);
+    assert.equal(res.headers.get('location'), `${ADMIN_URL}${to}`, path);
+  }
+  for (const path of ['/api/%64ashboard/writings', '/api/%61uth/status']) {
+    const res = await inProduction(() => proxy(onSite(path, {}, 'POST')));
+    assert.equal(res.status, 404, path);
+    assert.deepEqual(await res.json(), { error: 'not found' }, path);
+  }
+});
+
+test('admin host: encoded and dot-segment paths go to their canonical, gated spelling', async () => {
+  const cookie = await signSession({ m: 'passkey', cid: 'abc' }, SECRET);
+  const signedIn = { ...NAVIGATE, cookie: `${SESSION_COOKIE}=${cookie}` };
+  // With a session too: the router must only ever see the canonical path.
+  for (const headers of [NAVIGATE, signedIn]) {
+    const page = await inProduction(() => proxy(onAdmin('/%64ashboard?x=1', headers)));
+    assert.equal(page.status, 308);
+    assert.equal(page.headers.get('location'), `https://${ADMIN_HOST}/dashboard?x=1`);
+    assertAdminOffRecord(page, '/%64ashboard');
+  }
+  // Starts like the ungated auth API, decodes to the writings API: gated, not
+  // passed through, at every hop.
+  const api = await inProduction(() =>
+    proxy(onAdmin('/api/auth/..%2F%64ashboard/writings', {}, 'POST'))
+  );
+  assert.equal(api.status, 308);
+  const to = new URL(api.headers.get('location') ?? '').pathname;
+  assert.equal(to, '/api/auth/..%2Fdashboard/writings');
+  const there = await inProduction(() => proxy(onAdmin(to, {}, 'POST')));
+  assert.equal(there.status, 401);
+});
+
+test('admin host: Keystatic’s own encoded separators reach the editor unchanged', async () => {
+  const cookie = await signSession({ m: 'passkey', cid: 'abc' }, SECRET);
+  const path = '/keystatic/branch/feat%2Fx/collection/quotes/item/a%2Cb';
+  const res = await inProduction(() =>
+    proxy(onAdmin(path, { ...NAVIGATE, cookie: `${SESSION_COOKIE}=${cookie}` }))
+  );
+  assert.equal(res.headers.get('x-middleware-next'), '1');
+  assert.equal(res.headers.get('location'), null);
+});
+
+test('outside production an encoded dashboard path goes to its canonical spelling', async () => {
+  const res = await proxy(request('/%64ashboard/writings', NAVIGATE));
+  assert.equal(res.status, 308);
+  assert.equal(
+    new URL(res.headers.get('location') ?? '').pathname,
+    '/dashboard/writings'
+  );
+});
+
+test('an encoded public path passes untouched; a malformed one is refused', async () => {
+  const ok = await inProduction(() => proxy(onSite('/%62log', NAVIGATE)));
+  assert.equal(ok.headers.get('x-middleware-next'), '1');
+  const bad = await inProduction(() => proxy(onSite('/%E0%A4%A', NAVIGATE)));
+  assert.equal(bad.status, 400);
+});

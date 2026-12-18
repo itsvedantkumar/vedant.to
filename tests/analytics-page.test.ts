@@ -130,8 +130,8 @@ test('sections read in plain words; one failed query costs only its section', as
       [
         perDaySql(7),
         [
-          ['2026-12-01', 3],
-          ['2026-12-03', 6],
+          ['2026-12-01', 3, '2026-12-05'],
+          ['2026-12-03', 6, '2026-12-05'],
         ],
       ],
       [
@@ -167,6 +167,13 @@ test('sections read in plain words; one failed query costs only its section', as
   assert.equal(count(html, SECTION_ERROR), 1);
   assert.ok(text.includes('15 people visited in the last 7 days and opened 40 pages'));
   assert.ok(text.includes('that’s 50% more than the 7 days before.'));
+  // The strip runs the whole week up to today, not just the days with visits.
+  assert.ok(
+    html.includes(
+      'people per day from Nov 28 to Dec 5; the busiest day was Dec 3 with 6 people'
+    ),
+    html
+  );
   assert.ok(html.includes('Hello there'));
   assert.ok(html.includes('read 72% on average'));
   assert.ok(html.includes('daily, December 2, 2026'));

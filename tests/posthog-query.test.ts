@@ -156,20 +156,27 @@ test('mapTotals reads the four numbers', () => {
   });
 });
 
-test('mapPerDay fills days with no visitors', () => {
+test('mapPerDay covers the whole period up to today, quiet ends included', () => {
+  // One visit three days before today, in a 7-day window: 8 dates, ending today.
+  const days = mapPerDay([['2026-12-15', 4, '2026-12-18']], 7);
   assert.deepEqual(
-    mapPerDay([
-      ['2026-12-01', 3],
-      ['2026-12-04', 5],
-    ]),
+    days.map((d) => d.day),
     [
-      { day: '2026-12-01', visitors: 3 },
-      { day: '2026-12-02', visitors: 0 },
-      { day: '2026-12-03', visitors: 0 },
-      { day: '2026-12-04', visitors: 5 },
+      '2026-12-11',
+      '2026-12-12',
+      '2026-12-13',
+      '2026-12-14',
+      '2026-12-15',
+      '2026-12-16',
+      '2026-12-17',
+      '2026-12-18',
     ]
   );
-  assert.deepEqual(mapPerDay([]), []);
+  assert.deepEqual(
+    days.map((d) => d.visitors),
+    [0, 0, 0, 0, 4, 0, 0, 0]
+  );
+  assert.deepEqual(mapPerDay([], 7), []);
 });
 
 test('mapPages joins read depth by path, as a whole percentage', () => {
@@ -216,6 +223,20 @@ test('mapCountries: a missing country reads "unknown"', () => {
     [
       { label: 'India', visitors: 5 },
       { label: 'unknown', visitors: 2 },
+    ]
+  );
+});
+
+test('mapDevices: unknown device types add up to one `other`', () => {
+  assert.deepEqual(
+    mapDevices([
+      ['Desktop', 8],
+      [null, 1],
+      ['Console', 1],
+    ]),
+    [
+      { label: 'computer', share: 80 },
+      { label: 'other', share: 20 },
     ]
   );
 });

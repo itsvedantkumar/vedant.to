@@ -7,7 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { coverImageUrl, createMetadata, ogImageUrl } from '@/lib/metadata';
-import { articleSchema } from '@/lib/json-ld';
+import { articleSchema, siteSchema } from '@/lib/json-ld';
 import { SITE_URL } from '@/lib/constants';
 
 test('ogImageUrl maps a canonical path to its static card', () => {
@@ -34,6 +34,19 @@ test('post metadata and JSON-LD default to the static card', () => {
     publishedAt: '2025-01-01',
   });
   assert.equal(schema.image, card);
+});
+
+// Readers' tools take `@context` off the top-level value (one in Safari threw
+// `undefined is not an object (evaluating 'r["@context"].toLowerCase')` on an array).
+test('the site-wide JSON-LD is one object with a @context, the entities in its @graph', () => {
+  const schema: unknown = JSON.parse(JSON.stringify(siteSchema()));
+  assert.ok(schema && typeof schema === 'object' && !Array.isArray(schema));
+  const { '@context': context, '@graph': graph } = schema as Record<string, unknown>;
+  assert.equal(context, 'https://schema.org');
+  assert.deepEqual(
+    (graph as { '@type': string }[]).map((node) => node['@type']),
+    ['WebSite', 'Person']
+  );
 });
 
 test('a daily entry JSON-LD names its own URL and card', () => {
