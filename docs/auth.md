@@ -101,10 +101,12 @@ bump the epoch (the removal inside its Lua script), which revokes every session 
 copied cookie included. `requireAdmin`, and so `/api/keystatic` and every passkey route, refuses
 a cookie from any other epoch; in production an unreadable epoch (no Redis, error, 2 s timeout)
 answers 503, while local dev without Upstash skips the check. Logout revokes only for a current
-session, so nobody without the session can log the owner out. `proxy.ts` stays Redis-free: a
-revoked cookie can load the Keystatic page shell, but every `/api/keystatic` call, the GitHub
-token refresh included, is refused. Not covered: the GitHub access token Keystatic keeps in a
-browser cookie talks to GitHub directly and lives until GitHub expires it.
+session, so nobody without the session can log the owner out. `proxy.ts` stays Redis-free, so
+the Keystatic page checks the session itself on load: a revoked cookie gets the login page, and
+every `/api/keystatic` call, the GitHub token refresh included, is refused. Not covered: an
+editor already open changes screens without a server request, so it keeps working until a
+reload; and the GitHub access token Keystatic keeps in a browser cookie talks to GitHub
+directly and lives until GitHub expires it.
 
 **`SameSite=Lax`, not `Strict`.** Keystatic's GitHub OAuth callback arrives as a top-level
 cross-site GET. `Strict` would drop the cookie and 401 the handoff.
