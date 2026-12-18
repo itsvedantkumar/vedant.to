@@ -31,6 +31,8 @@ import type {
   RegistrationResponseJSON,
 } from '@simplewebauthn/server';
 import { stub } from '@/tests/alias-hook.mjs';
+import { OWNER_COOKIE, ownerCookie } from '@/lib/analytics';
+import { ADMIN_HOST, ADMIN_URL, SITE_HOST, SITE_URL } from '@/lib/constants';
 import { afterTasks } from '@/tests/fakes/next-server';
 import { setRedis } from '@/tests/fakes/redis';
 import { FakeRedis } from '@/tests/helpers/fake-upstash';
@@ -454,4 +456,199 @@ test('a logout without a current session revokes nothing', async () => {
     assert.equal((await logout(caller)).status, 200);
   }
   assert.equal((await listDevices(session)).status, 200);
+});
+
+// --- (8) the owner mark: set on the admin host's sign-in, nowhere else ------------
+
+/** Env vars as `vars` while `fn` runs, then as they were. */
+async function withEnv<T>(
+  vars: Record<string, string | undefined>,
+  fn: () => Promise<T>
+): Promise<T> {
+  const original: Record<string, string | undefined> = {};
+  for (const key of Object.keys(vars)) original[key] = process.env[key];
+  const put = (entries: [string, string | undefined][]) => {
+    for (const [key, value] of entries) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+  try {
+    put(Object.entries(vars));
+    return await fn();
+  } finally {
+    put(Object.entries(original));
+  }
+}
+
+/**
+ * A full login as the browser at `origin` would make it, with `host` as the
+ * request's Host header. `rpId` is the relying party that environment pins.
+ */
+async function loginFrom(
+  device: Authenticator,
+  counter: number,
+  at: { origin: string; host: string; rpId: string; ip?: string }
+): Promise<Response> {
+  const req = (path: string, body: unknown, nonce?: string) => {
+    const headers = new Headers({
+      origin: at.origin,
+      host: at.host,
+      'content-type': 'application/json',
+    });
+    if (nonce) headers.set('cookie', `ks_chal=${nonce}`);
+    if (at.ip) headers.set('x-vercel-forwarded-for', at.ip);
+    return new NextRequest(`${at.origin}${path}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
+  };
+  const { nonce, challenge } = await started(
+    await authOptions.POST(req('/api/auth/webauthn/authenticate/options', {}))
+  );
+  const signer = softAuthenticator({ rpId: at.rpId, origin: at.origin });
+  return authVerify.POST(
+    req(
+      '/api/auth/webauthn/authenticate/verify',
+      signer.assertion(device, challenge, counter),
+      nonce
+    )
+  );
+}
+
+test('a sign-in on the admin host in production marks the browser as the owner', async () => {
+  const device = newAuthenticator(1);
+  await enroll(device);
+
+  const res = await withEnv({ NODE_ENV: 'production', VERCEL_ENV: 'production' }, () =>
+    loginFrom(device, 2, { origin: ADMIN_URL, host: ADMIN_HOST, rpId: SITE_HOST })
+  );
+  assert.equal(res.status, 200, `login refused: ${res.status}`);
+  assert.ok(setCookies(res).get('ks_session'), 'login set no session');
+  assert.ok(
+    res.headers.getSetCookie().includes(ownerCookie()),
+    'admin sign-in set no owner cookie'
+  );
+});
+
+test('a sign-in anywhere else sets no owner cookie', async () => {
+  const device = newAuthenticator(1);
+  await enroll(device);
+
+  // Production, but the request did not come in on the admin host.
+  const otherHost = await withEnv(
+    { NODE_ENV: 'production', VERCEL_ENV: 'production' },
+    () => loginFrom(device, 2, { origin: ADMIN_URL, host: SITE_HOST, rpId: SITE_HOST })
+  );
+  // A preview deployment, even when the Host header names the admin host.
+  const preview = await withEnv({ NODE_ENV: 'production', VERCEL_ENV: 'preview' }, () =>
+    loginFrom(device, 3, { origin: SITE_URL, host: ADMIN_HOST, rpId: SITE_HOST })
+  );
+  // Local development, same.
+  const local = await loginFrom(device, 4, {
+    origin: ORIGIN,
+    host: ADMIN_HOST,
+    rpId: RP_ID,
+  });
+
+  for (const [name, res] of [
+    ['production, other host', otherHost],
+    ['preview', preview],
+    ['local', local],
+  ] as const) {
+    assert.equal(res.status, 200, `${name}: login refused: ${res.status}`);
+    assert.ok(setCookies(res).get('ks_session'), `${name}: login set no session`);
+    assert.equal(setCookies(res).has(OWNER_COOKIE), false, `${name}: owner cookie set`);
+  }
+});
+
+const OWNER_IP = '203.0.113.60';
+
+/** The owner addresses written to Redis, with their expiry, while `set` is watched. */
+const ownerWrites = (set: { mock: { calls: { arguments: unknown[] }[] } }) =>
+  set.mock.calls
+    .filter((c) => String(c.arguments[0]).startsWith('visitors:owner-ip:'))
+    .map((c) => [c.arguments[0], c.arguments[2]]);
+
+test('a sign-in on the admin host in production records the address the platform saw', async (t) => {
+  const device = newAuthenticator(1);
+  await enroll(device);
+  const set = t.mock.method(fake, 'set');
+
+  const res = await withEnv({ NODE_ENV: 'production', VERCEL_ENV: 'production' }, () =>
+    loginFrom(device, 2, {
+      origin: ADMIN_URL,
+      host: ADMIN_HOST,
+      rpId: SITE_HOST,
+      ip: OWNER_IP,
+    })
+  );
+  assert.equal(res.status, 200, `login refused: ${res.status}`);
+  assert.deepEqual(ownerWrites(set), [
+    [`visitors:owner-ip:${OWNER_IP}`, { ex: 400 * 86_400 }],
+  ]);
+});
+
+test('a sign-in anywhere else, or a refused one, records no owner address', async (t) => {
+  const device = newAuthenticator(1);
+  await enroll(device);
+  const set = t.mock.method(fake, 'set');
+
+  const at = { origin: ADMIN_URL, host: SITE_HOST, rpId: SITE_HOST, ip: OWNER_IP };
+  await withEnv({ NODE_ENV: 'production', VERCEL_ENV: 'production' }, () =>
+    loginFrom(device, 2, at)
+  );
+  await withEnv({ NODE_ENV: 'production', VERCEL_ENV: 'preview' }, () =>
+    loginFrom(device, 3, { ...at, origin: SITE_URL, host: ADMIN_HOST })
+  );
+  await loginFrom(device, 4, { ...at, origin: ORIGIN, host: ADMIN_HOST, rpId: RP_ID });
+  // A counter that does not advance: refused on the admin host.
+  const refused = await withEnv(
+    { NODE_ENV: 'production', VERCEL_ENV: 'production' },
+    () => loginFrom(device, 4, { ...at, host: ADMIN_HOST })
+  );
+  assert.notEqual(refused.status, 200);
+  assert.deepEqual(ownerWrites(set), []);
+});
+
+test('Redis failing to record the owner’s address does not stop the sign-in', async (t) => {
+  const device = newAuthenticator(1);
+  await enroll(device);
+  const original = fake.set.bind(fake);
+  t.mock.method(
+    fake,
+    'set',
+    async (key: string, value: never, opts?: { ex?: number }) => {
+      if (key.startsWith('visitors:owner-ip:')) throw new Error('redis down');
+      return original(key, value, opts);
+    }
+  );
+  const errors: string[] = [];
+  t.mock.method(console, 'error', (line: string) => errors.push(line));
+
+  const res = await withEnv({ NODE_ENV: 'production', VERCEL_ENV: 'production' }, () =>
+    loginFrom(device, 2, {
+      origin: ADMIN_URL,
+      host: ADMIN_HOST,
+      rpId: SITE_HOST,
+      ip: OWNER_IP,
+    })
+  );
+  assert.equal(res.status, 200, `login refused: ${res.status}`);
+  assert.ok(setCookies(res).get('ks_session'), 'login set no session');
+  assert.deepEqual(errors, ['analytics: owner address not recorded (Error)']);
+});
+
+test('a refused sign-in on the admin host sets no owner cookie', async () => {
+  const device = newAuthenticator(1);
+  await enroll(device);
+  await sessionFrom(device, 5);
+
+  // A counter that does not advance: a valid signature the store refuses.
+  const res = await withEnv({ NODE_ENV: 'production', VERCEL_ENV: 'production' }, () =>
+    loginFrom(device, 5, { origin: ADMIN_URL, host: ADMIN_HOST, rpId: SITE_HOST })
+  );
+  assert.notEqual(res.status, 200);
+  assert.equal(setCookies(res).has(OWNER_COOKIE), false);
 });

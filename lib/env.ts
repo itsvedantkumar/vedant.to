@@ -222,6 +222,18 @@ export function posthogQueryEnv(): { key: string; projectId: string } | null {
   return key && projectId ? { key, projectId } : null;
 }
 
+// --- proxycheck (dashboard visitor networks) ---------------------------------
+
+const proxycheckSchema = z.object({
+  /** The same key the whisper form uses; it only raises the lookup allowance. */
+  PROXYCHECK_API_KEY: optional(secret).catch(undefined),
+});
+
+/** Undefined when unset or malformed: lookups then run on the unkeyed free tier. */
+export function proxycheckKey(): string | undefined {
+  return parseGroup('proxycheck', proxycheckSchema).PROXYCHECK_API_KEY;
+}
+
 // --- keystatic auth ----------------------------------------------------------
 
 const authSchema = z.object({

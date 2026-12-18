@@ -1,7 +1,8 @@
 // Server-only reader for the analytics dashboard: runs fixed HogQL queries
 // against the PostHog query API (POST /api/projects/:id/query/) with a personal
 // API key from lib/env.ts. The SQL is a set of templates; the only text that
-// varies comes from WINDOWS, looked up by a range checked to be one of its keys.
+// varies comes from WINDOWS, looked up by a range checked to be one of its keys,
+// and from the audience's `mine` switch. Ids travel as query values, never as text.
 import { z } from 'zod';
 import { SITE_HOST } from '@/lib/constants';
 import type { AnalyticsRange } from '@/lib/validation';
@@ -26,15 +27,22 @@ export class PostHogQueryError extends Error {
 
 const responseSchema = z.object({ results: z.array(z.array(z.unknown())) });
 
-/** Runs one HogQL query and returns its rows. */
-export async function runHogQL(env: PostHogQueryEnv, sql: string): Promise<unknown[][]> {
+/**
+ * Runs one HogQL query and returns its rows. `values` fill the query's `{name}`
+ * placeholders on PostHog's side, so nothing in them is ever read as SQL.
+ */
+export async function runHogQL(
+  env: PostHogQueryEnv,
+  sql: string,
+  values: Record<string, unknown> = {}
+): Promise<unknown[][]> {
   const res = await fetch(`${POSTHOG_APP_URL}/api/projects/${env.projectId}/query/`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${env.key}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ query: { kind: 'HogQLQuery', query: sql } }),
+    body: JSON.stringify({ query: { kind: 'HogQLQuery', query: sql, values } }),
     cache: 'no-store',
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
@@ -48,7 +56,7 @@ export async function runHogQL(env: PostHogQueryEnv, sql: string): Promise<unkno
 
 export type Unit = 'hour' | 'day' | 'week';
 
-type Window = { start: string; length: string; unit: Unit; days: number };
+export type Window = { start: string; length: string; unit: Unit; days: number };
 
 /**
  * Each range's window: where it starts, how long it is (the period before is
@@ -88,7 +96,7 @@ const WINDOWS: Record<AnalyticsRange, Window> = {
   },
 };
 
-function windowOf(range: AnalyticsRange): Window {
+export function windowOf(range: AnalyticsRange): Window {
   if (!Object.hasOwn(WINDOWS, range)) {
     throw new RangeError('analytics range must be today, 7d, 30d, 90d or 12m');
   }
@@ -117,53 +125,69 @@ const SESSIONS = '$start_timestamp';
 /** SITE_HOST comes from site.config.mjs; quotes are escaped all the same. */
 const SITE_HOST_SQL = `'${SITE_HOST.replace(/[\\']/g, '\\$&')}'`;
 
+/**
+ * Whose visits a card counts. People the census labelled on an earlier load are
+ * left out by their person properties (automated always, V's own unless `mine`);
+ * `pending` are the ids labelled on this load whose properties PostHog does not
+ * hold yet. They reach PostHog as the `{pending}` value only.
+ */
+export type Audience = { mine: boolean; pending: readonly string[] };
+
+/** Appended to a WHERE whose table has a `distinct_id` column (events and sessions both do). */
+const keep = ({ mine }: Audience): string =>
+  ` AND distinct_id NOT IN (SELECT distinct_id FROM person_distinct_ids WHERE person.properties.visitor_kind = 'automated'${
+    mine ? '' : ` OR person.properties.visitor_mine IN ('you', 'probably you')`
+  }) AND distinct_id NOT IN {pending}`;
+
+const audienceValues = (audience: Audience) => ({ pending: [...audience.pending] });
+
 /** Visitors and page views in this period, then the same for the period before. */
-export function totalsSql(range: AnalyticsRange): string {
+export function totalsSql(range: AnalyticsRange, audience: Audience): string {
   const { cur, prev, both } = fragments(range, EVENTS);
   return `SELECT uniqIf(distinct_id, ${cur}), countIf(${cur}),
   uniqIf(distinct_id, ${prev}), countIf(${prev})
 FROM events
-WHERE event = '$pageview' AND ${both}`;
+WHERE event = '$pageview' AND ${both}${keep(audience)}`;
 }
 
 /** Visitors and page views per bucket of both periods; `today` and this hour anchor the labels. */
-export function trendSql(range: AnalyticsRange): string {
+export function trendSql(range: AnalyticsRange, audience: Audience): string {
   const { cur, both, bucket } = fragments(range, EVENTS);
   return `SELECT if(${cur}, 1, 0) AS is_cur, ${bucket} AS i, uniq(distinct_id), count(), toDate(now()), toHour(now())
 FROM events
-WHERE event = '$pageview' AND ${both}
+WHERE event = '$pageview' AND ${both}${keep(audience)}
 GROUP BY is_cur, i
 ORDER BY is_cur, i
 LIMIT 1000`;
 }
 
 /** Visits and their summed length per bucket of both periods. */
-export function visitsSql(range: AnalyticsRange): string {
+export function visitsSql(range: AnalyticsRange, audience: Audience): string {
   const { cur, both, bucket } = fragments(range, SESSIONS);
   return `SELECT if(${cur}, 1, 0) AS is_cur, ${bucket} AS i, count(), sum($session_duration), toDate(now()), toHour(now())
 FROM sessions
-WHERE ${both}
+WHERE ${both}${keep(audience)}
 GROUP BY is_cur, i
 ORDER BY is_cur, i
 LIMIT 1000`;
 }
 
 /** Visits by PostHog's channel and the site they came from; never the site itself. */
-export function sourcesSql(range: AnalyticsRange): string {
+export function sourcesSql(range: AnalyticsRange, audience: Audience): string {
   const { cur } = fragments(range, SESSIONS);
   return `SELECT $channel_type AS channel, coalesce($entry_referring_domain, '$direct') AS site, count() AS visits
 FROM sessions
-WHERE ${cur} AND site != ${SITE_HOST_SQL}
+WHERE ${cur} AND site != ${SITE_HOST_SQL}${keep(audience)}
 GROUP BY channel, site
 ORDER BY visits DESC
 LIMIT 200`;
 }
 
-export function pagesSql(range: AnalyticsRange): string {
+export function pagesSql(range: AnalyticsRange, audience: Audience): string {
   const { cur } = fragments(range, EVENTS);
   return `SELECT properties.$pathname AS path, uniq(distinct_id) AS visitors
 FROM events
-WHERE event = '$pageview' AND ${cur} AND properties.$pathname IS NOT NULL
+WHERE event = '$pageview' AND ${cur} AND properties.$pathname IS NOT NULL${keep(audience)}
 GROUP BY path
 ORDER BY visitors DESC
 LIMIT 8`;
@@ -173,31 +197,31 @@ LIMIT 8`;
  * Average furthest scroll per page, 0 to 1. posthog-js reports it for the page
  * just left on the next `$pageview` (in-app navigation) or on `$pageleave`.
  */
-export function readDepthSql(range: AnalyticsRange): string {
+export function readDepthSql(range: AnalyticsRange, audience: Audience): string {
   const { cur } = fragments(range, EVENTS);
   return `SELECT properties.$prev_pageview_pathname AS path,
   avg(toFloat(properties.$prev_pageview_max_scroll_percentage)) AS depth
 FROM events
 WHERE event IN ('$pageview', '$pageleave') AND ${cur}
   AND properties.$prev_pageview_pathname IS NOT NULL
-  AND properties.$prev_pageview_max_scroll_percentage IS NOT NULL
+  AND properties.$prev_pageview_max_scroll_percentage IS NOT NULL${keep(audience)}
 GROUP BY path
 ORDER BY count() DESC
 LIMIT 1000`;
 }
 
-export function problemsSql(range: AnalyticsRange): string {
+export function problemsSql(range: AnalyticsRange, audience: Audience): string {
   const { cur } = fragments(range, EVENTS);
   return `SELECT
   countIf(event = '$exception'),
   countIf(event = '$rageclick'),
   countIf(event = '$dead_click')
 FROM events
-WHERE event IN ('$exception', '$rageclick', '$dead_click') AND ${cur}`;
+WHERE event IN ('$exception', '$rageclick', '$dead_click') AND ${cur}${keep(audience)}`;
 }
 
 /** Each visit's source and first three pages (repeats of a page in a row folded), grouped. */
-export function flowSql(range: AnalyticsRange): string {
+export function flowSql(range: AnalyticsRange, audience: Audience): string {
   const { cur } = fragments(range, EVENTS);
   return `SELECT src, p[1] AS p1, p[2] AS p2, p[3] AS p3, count() AS visits
 FROM (
@@ -205,7 +229,7 @@ FROM (
     arrayCompact(arrayMap(x -> x.2, arraySort(x -> x.1, groupArray((timestamp, properties.$pathname))))) AS p,
     argMin(coalesce(properties.$referring_domain, '$direct'), timestamp) AS src
   FROM events
-  WHERE event = '$pageview' AND ${cur} AND properties.$session_id IS NOT NULL AND properties.$pathname IS NOT NULL
+  WHERE event = '$pageview' AND ${cur} AND properties.$session_id IS NOT NULL AND properties.$pathname IS NOT NULL${keep(audience)}
   GROUP BY sid
 )
 GROUP BY src, p1, p2, p3
@@ -213,44 +237,11 @@ ORDER BY visits DESC
 LIMIT 2000`;
 }
 
-export function placesSql(range: AnalyticsRange): string {
-  const { cur } = fragments(range, EVENTS);
-  return `SELECT properties.$geoip_country_code, properties.$geoip_country_name, properties.$geoip_city_name, uniq(distinct_id) AS visitors
-FROM events
-WHERE event = '$pageview' AND ${cur}
-GROUP BY 1, 2, 3
-ORDER BY visitors DESC
-LIMIT 1000`;
-}
-
-export function techSql(range: AnalyticsRange): string {
-  const { cur } = fragments(range, EVENTS);
-  return `SELECT properties.$device_type, properties.$browser, properties.$os, uniq(distinct_id) AS visitors
-FROM events
-WHERE event = '$pageview' AND ${cur}
-GROUP BY 1, 2, 3
-ORDER BY visitors DESC
-LIMIT 500`;
-}
-
-/** Visitors of this period whose first page view ever was in it, then the rest. */
-export function newReturningSql(range: AnalyticsRange): string {
-  const { start } = fragments(range, EVENTS);
-  return `SELECT countIf(first >= ${start}), countIf(first < ${start})
-FROM (
-  SELECT distinct_id, min(timestamp) AS first, max(timestamp) AS last
-  FROM events
-  WHERE event = '$pageview'
-  GROUP BY distinct_id
-  HAVING last >= ${start}
-)`;
-}
-
 /** Every page view of the last 30 minutes: minutes ago, who, and where. */
-export function liveSql(): string {
+export function liveSql(audience: Audience): string {
   return `SELECT dateDiff('minute', timestamp, now()) AS ago, distinct_id, properties.$pathname
 FROM events
-WHERE event = '$pageview' AND timestamp >= now() - INTERVAL 30 MINUTE
+WHERE event = '$pageview' AND timestamp >= now() - INTERVAL 30 MINUTE${keep(audience)}
 LIMIT 5000`;
 }
 
@@ -452,7 +443,6 @@ export type Places = {
   cities: LabelCount[];
 };
 export type Tech = { devices: Share[]; browsers: LabelCount[]; systems: LabelCount[] };
-export type NewReturning = { fresh: number; returning: number };
 export type FlowRow = {
   source: string;
   pages: [string, string | null, string | null];
@@ -460,7 +450,7 @@ export type FlowRow = {
 };
 
 /** PostHog's channel types in plain words; anything else is `other`. */
-const CHANNELS = new Map([
+export const CHANNELS: ReadonlyMap<string, string> = new Map([
   ['Direct', 'direct or apps'],
   ['Organic Search', 'search'],
   ['Organic Social', 'social'],
@@ -471,7 +461,7 @@ const CHANNELS = new Map([
 ]);
 
 /** A referring domain as a person would say it. */
-function siteLabel(site: string): string {
+export function siteLabel(site: string): string {
   if (site === 'com.google.android.googlequicksearchbox') return 'google app';
   return site.startsWith('www.') ? site.slice(4) : site;
 }
@@ -555,11 +545,6 @@ export function mapTech(rows: unknown[][]): Tech {
   };
 }
 
-export function mapNewReturning(rows: unknown[][]): NewReturning {
-  const [fresh, returning] = rows[0] ?? [];
-  return { fresh: num(fresh), returning: num(returning) };
-}
-
 const flowPage = (value: unknown): string | null =>
   value === null || value === undefined || value === '' ? null : String(value);
 
@@ -617,35 +602,42 @@ export function mapProblems(rows: unknown[][]): Problems {
 /** Totals, trend and visits together; one failure fails the card. */
 export async function fetchOverview(
   env: PostHogQueryEnv,
-  range: AnalyticsRange
+  range: AnalyticsRange,
+  audience: Audience
 ): Promise<Overview> {
+  const values = audienceValues(audience);
   const [totals, trend, visits] = await Promise.all([
-    runHogQL(env, totalsSql(range)),
-    runHogQL(env, trendSql(range)),
-    runHogQL(env, visitsSql(range)),
+    runHogQL(env, totalsSql(range, audience), values),
+    runHogQL(env, trendSql(range, audience), values),
+    runHogQL(env, visitsSql(range, audience), values),
   ]);
   return mapOverview(range, totals, trend, visits);
 }
 
-export async function fetchLive(env: PostHogQueryEnv): Promise<Live> {
-  return mapLive(await runHogQL(env, liveSql()));
+export async function fetchLive(env: PostHogQueryEnv, audience: Audience): Promise<Live> {
+  return mapLive(await runHogQL(env, liveSql(audience), audienceValues(audience)));
 }
 
 export async function fetchSources(
   env: PostHogQueryEnv,
-  range: AnalyticsRange
+  range: AnalyticsRange,
+  audience: Audience
 ): Promise<Sources> {
-  return mapSources(await runHogQL(env, sourcesSql(range)));
+  return mapSources(
+    await runHogQL(env, sourcesSql(range, audience), audienceValues(audience))
+  );
 }
 
 /** Top pages; read depth is extra, so its failure leaves the pages without it. */
 export async function fetchPages(
   env: PostHogQueryEnv,
-  range: AnalyticsRange
+  range: AnalyticsRange,
+  audience: Audience
 ): Promise<PageRow[]> {
+  const values = audienceValues(audience);
   const [pages, depths] = await Promise.allSettled([
-    runHogQL(env, pagesSql(range)),
-    runHogQL(env, readDepthSql(range)),
+    runHogQL(env, pagesSql(range, audience), values),
+    runHogQL(env, readDepthSql(range, audience), values),
   ]);
   if (pages.status === 'rejected') throw pages.reason;
   return mapPages(pages.value, depths.status === 'fulfilled' ? depths.value : null);
@@ -653,35 +645,18 @@ export async function fetchPages(
 
 export async function fetchFlow(
   env: PostHogQueryEnv,
-  range: AnalyticsRange
+  range: AnalyticsRange,
+  audience: Audience
 ): Promise<FlowRow[]> {
-  return mapFlow(await runHogQL(env, flowSql(range)));
-}
-
-export async function fetchPlaces(
-  env: PostHogQueryEnv,
-  range: AnalyticsRange
-): Promise<Places> {
-  return mapPlaces(await runHogQL(env, placesSql(range)));
-}
-
-export async function fetchTech(
-  env: PostHogQueryEnv,
-  range: AnalyticsRange
-): Promise<Tech> {
-  return mapTech(await runHogQL(env, techSql(range)));
-}
-
-export async function fetchNewReturning(
-  env: PostHogQueryEnv,
-  range: AnalyticsRange
-): Promise<NewReturning> {
-  return mapNewReturning(await runHogQL(env, newReturningSql(range)));
+  return mapFlow(await runHogQL(env, flowSql(range, audience), audienceValues(audience)));
 }
 
 export async function fetchProblems(
   env: PostHogQueryEnv,
-  range: AnalyticsRange
+  range: AnalyticsRange,
+  audience: Audience
 ): Promise<Problems> {
-  return mapProblems(await runHogQL(env, problemsSql(range)));
+  return mapProblems(
+    await runHogQL(env, problemsSql(range, audience), audienceValues(audience))
+  );
 }

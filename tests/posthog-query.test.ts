@@ -1,18 +1,24 @@
 // The PostHog query client and the analytics dashboard's queries: the request
 // it sends, what it does with a failure, the fixed SQL templates (the range's
-// window is the only variable) and the mappers that turn rows into plain values.
+// window and whether V's own visits count are the only variables; ids travel
+// as query values) and the mappers that turn rows into plain values.
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { SITE_HOST } from '@/lib/constants';
 import type { AnalyticsRange } from '@/lib/validation';
 import {
   PostHogQueryError,
+  type Audience,
+  fetchFlow,
+  fetchLive,
   fetchOverview,
+  fetchPages,
+  fetchProblems,
+  fetchSources,
   flowSql,
   liveSql,
   mapFlow,
   mapLive,
-  mapNewReturning,
   mapOverview,
   mapPages,
   mapPlaces,
@@ -20,14 +26,11 @@ import {
   mapSources,
   mapTech,
   mapTotals,
-  newReturningSql,
   pagesSql,
-  placesSql,
   problemsSql,
   readDepthSql,
   runHogQL,
   sourcesSql,
-  techSql,
   totalsSql,
   trendSql,
   visitsSql,
@@ -72,10 +75,22 @@ test('runHogQL: posts the query to the project with the key as a bearer token', 
   assert.equal(headers.get('authorization'), `Bearer ${ENV.key}`);
   assert.equal(headers.get('content-type'), 'application/json');
   assert.deepEqual(JSON.parse(String(init.body)), {
-    query: { kind: 'HogQLQuery', query: 'SELECT 1' },
+    query: { kind: 'HogQLQuery', query: 'SELECT 1', values: {} },
   });
   assert.equal(init.cache, 'no-store');
   assert.ok(init.signal instanceof AbortSignal);
+});
+
+test('runHogQL: values travel beside the query, never inside it', async (t) => {
+  const calls = mockFetch(t, () => Response.json({ results: [] }));
+  await runHogQL(ENV, 'SELECT {id}', { id: "a' OR 1=1 --", ids: ['x', 'y'] });
+  assert.deepEqual(JSON.parse(String(calls[0].init.body)), {
+    query: {
+      kind: 'HogQLQuery',
+      query: 'SELECT {id}',
+      values: { id: "a' OR 1=1 --", ids: ['x', 'y'] },
+    },
+  });
 });
 
 test('runHogQL: a non-2xx answer throws with the status only', async (t) => {
@@ -115,7 +130,17 @@ test('runHogQL: gives up after 10 seconds', async (t) => {
 
 // --- SQL templates ---------------------------------------------------------------
 
-const BUILDERS = {
+/** V's visits left out, as the page asks by default. */
+const OTHERS: Audience = { mine: false, pending: [] };
+const WITH_MINE: Audience = { mine: true, pending: [] };
+
+/** The audience filter as it ran against the live project on 2026-12-19. */
+const KEEP =
+  " AND distinct_id NOT IN (SELECT distinct_id FROM person_distinct_ids WHERE person.properties.visitor_kind = 'automated' OR person.properties.visitor_mine IN ('you', 'probably you')) AND distinct_id NOT IN {pending}";
+const KEEP_MINE =
+  " AND distinct_id NOT IN (SELECT distinct_id FROM person_distinct_ids WHERE person.properties.visitor_kind = 'automated') AND distinct_id NOT IN {pending}";
+
+const RANGED = {
   totalsSql,
   trendSql,
   visitsSql,
@@ -124,10 +149,14 @@ const BUILDERS = {
   readDepthSql,
   problemsSql,
   flowSql,
-  placesSql,
-  techSql,
-  newReturningSql,
 };
+
+const BUILDERS = Object.fromEntries(
+  Object.entries(RANGED).map(([name, build]) => [
+    name,
+    (range: AnalyticsRange) => build(range, OTHERS),
+  ])
+);
 
 const STARTS: Record<AnalyticsRange, string> = {
   today: 'toStartOfDay(now())',
@@ -163,12 +192,13 @@ test('every range builder refuses anything but the five ranges', () => {
 // These are the texts that ran against the live project on 2026-12-18.
 test('totals compare this period with the same length just before it', () => {
   assert.equal(
-    oneLine(totalsSql('30d')),
-    "SELECT uniqIf(distinct_id, timestamp >= now() - INTERVAL 30 DAY), countIf(timestamp >= now() - INTERVAL 30 DAY), uniqIf(distinct_id, (timestamp >= now() - INTERVAL 30 DAY - INTERVAL 30 DAY AND timestamp < now() - INTERVAL 30 DAY)), countIf((timestamp >= now() - INTERVAL 30 DAY - INTERVAL 30 DAY AND timestamp < now() - INTERVAL 30 DAY)) FROM events WHERE event = '$pageview' AND (timestamp >= now() - INTERVAL 30 DAY OR (timestamp >= now() - INTERVAL 30 DAY - INTERVAL 30 DAY AND timestamp < now() - INTERVAL 30 DAY))"
+    oneLine(totalsSql('30d', OTHERS)),
+    "SELECT uniqIf(distinct_id, timestamp >= now() - INTERVAL 30 DAY), countIf(timestamp >= now() - INTERVAL 30 DAY), uniqIf(distinct_id, (timestamp >= now() - INTERVAL 30 DAY - INTERVAL 30 DAY AND timestamp < now() - INTERVAL 30 DAY)), countIf((timestamp >= now() - INTERVAL 30 DAY - INTERVAL 30 DAY AND timestamp < now() - INTERVAL 30 DAY)) FROM events WHERE event = '$pageview' AND (timestamp >= now() - INTERVAL 30 DAY OR (timestamp >= now() - INTERVAL 30 DAY - INTERVAL 30 DAY AND timestamp < now() - INTERVAL 30 DAY))" +
+      KEEP
   );
   // Today runs against yesterday up to this time of day, not all of yesterday.
   assert.ok(
-    totalsSql('today').includes(
+    totalsSql('today', OTHERS).includes(
       '(timestamp >= toStartOfDay(now()) - INTERVAL 1 DAY AND timestamp < now() - INTERVAL 1 DAY)'
     )
   );
@@ -176,54 +206,118 @@ test('totals compare this period with the same length just before it', () => {
 
 test('the trend buckets by hour today, by day, and by week over a year', () => {
   assert.equal(
-    oneLine(trendSql('7d')),
-    "SELECT if(timestamp >= now() - INTERVAL 7 DAY, 1, 0) AS is_cur, dateDiff('day', toDate(if(timestamp >= now() - INTERVAL 7 DAY, now() - INTERVAL 7 DAY, now() - INTERVAL 7 DAY - INTERVAL 7 DAY)), toDate(timestamp)) AS i, uniq(distinct_id), count(), toDate(now()), toHour(now()) FROM events WHERE event = '$pageview' AND (timestamp >= now() - INTERVAL 7 DAY OR (timestamp >= now() - INTERVAL 7 DAY - INTERVAL 7 DAY AND timestamp < now() - INTERVAL 7 DAY)) GROUP BY is_cur, i ORDER BY is_cur, i LIMIT 1000"
+    oneLine(trendSql('7d', OTHERS)),
+    "SELECT if(timestamp >= now() - INTERVAL 7 DAY, 1, 0) AS is_cur, dateDiff('day', toDate(if(timestamp >= now() - INTERVAL 7 DAY, now() - INTERVAL 7 DAY, now() - INTERVAL 7 DAY - INTERVAL 7 DAY)), toDate(timestamp)) AS i, uniq(distinct_id), count(), toDate(now()), toHour(now()) FROM events WHERE event = '$pageview' AND (timestamp >= now() - INTERVAL 7 DAY OR (timestamp >= now() - INTERVAL 7 DAY - INTERVAL 7 DAY AND timestamp < now() - INTERVAL 7 DAY))" +
+      KEEP +
+      ' GROUP BY is_cur, i ORDER BY is_cur, i LIMIT 1000'
   );
-  assert.ok(trendSql('today').includes('toHour(timestamp) AS i'));
-  assert.ok(trendSql('12m').includes("dateDiff('week', "));
-  assert.ok(visitsSql('today').includes('toHour($start_timestamp) AS i'));
+  assert.ok(trendSql('today', OTHERS).includes('toHour(timestamp) AS i'));
+  assert.ok(trendSql('12m', OTHERS).includes("dateDiff('week', "));
+  assert.ok(visitsSql('today', OTHERS).includes('toHour($start_timestamp) AS i'));
   assert.ok(
-    oneLine(visitsSql('90d')).includes('FROM sessions WHERE ($start_timestamp >= now()')
+    oneLine(visitsSql('90d', OTHERS)).includes(
+      'FROM sessions WHERE ($start_timestamp >= now()'
+    )
   );
 });
 
-test('visits, flow and new-or-returning read as the plan’s SQL', () => {
+test('visits and flow read as the plan’s SQL', () => {
   assert.equal(
-    pinned(visitsSql('30d')),
-    "SELECT if($start_timestamp >= now() - INTERVAL 30 DAY, 1, 0) AS is_cur, dateDiff('day', toDate(if($start_timestamp >= now() - INTERVAL 30 DAY, now() - INTERVAL 30 DAY, now() - INTERVAL 30 DAY - INTERVAL 30 DAY)), toDate($start_timestamp)) AS i, count(), sum($session_duration), toDate(now()), toHour(now()) FROM sessions WHERE ($start_timestamp >= now() - INTERVAL 30 DAY OR ($start_timestamp >= now() - INTERVAL 30 DAY - INTERVAL 30 DAY AND $start_timestamp < now() - INTERVAL 30 DAY)) GROUP BY is_cur, i ORDER BY is_cur, i LIMIT 1000"
+    pinned(visitsSql('30d', OTHERS)),
+    "SELECT if($start_timestamp >= now() - INTERVAL 30 DAY, 1, 0) AS is_cur, dateDiff('day', toDate(if($start_timestamp >= now() - INTERVAL 30 DAY, now() - INTERVAL 30 DAY, now() - INTERVAL 30 DAY - INTERVAL 30 DAY)), toDate($start_timestamp)) AS i, count(), sum($session_duration), toDate(now()), toHour(now()) FROM sessions WHERE ($start_timestamp >= now() - INTERVAL 30 DAY OR ($start_timestamp >= now() - INTERVAL 30 DAY - INTERVAL 30 DAY AND $start_timestamp < now() - INTERVAL 30 DAY))" +
+      KEEP +
+      ' GROUP BY is_cur, i ORDER BY is_cur, i LIMIT 1000'
   );
+  // The filter belongs to the inner query, where each event still has its id.
   assert.equal(
-    pinned(flowSql('30d')),
-    "SELECT src, p[1] AS p1, p[2] AS p2, p[3] AS p3, count() AS visits FROM (SELECT properties.$session_id AS sid, arrayCompact(arrayMap(x -> x.2, arraySort(x -> x.1, groupArray((timestamp, properties.$pathname))))) AS p, argMin(coalesce(properties.$referring_domain, '$direct'), timestamp) AS src FROM events WHERE event = '$pageview' AND timestamp >= now() - INTERVAL 30 DAY AND properties.$session_id IS NOT NULL AND properties.$pathname IS NOT NULL GROUP BY sid) GROUP BY src, p1, p2, p3 ORDER BY visits DESC LIMIT 2000"
+    pinned(flowSql('30d', OTHERS)),
+    "SELECT src, p[1] AS p1, p[2] AS p2, p[3] AS p3, count() AS visits FROM (SELECT properties.$session_id AS sid, arrayCompact(arrayMap(x -> x.2, arraySort(x -> x.1, groupArray((timestamp, properties.$pathname))))) AS p, argMin(coalesce(properties.$referring_domain, '$direct'), timestamp) AS src FROM events WHERE event = '$pageview' AND timestamp >= now() - INTERVAL 30 DAY AND properties.$session_id IS NOT NULL AND properties.$pathname IS NOT NULL" +
+      KEEP +
+      ' GROUP BY sid) GROUP BY src, p1, p2, p3 ORDER BY visits DESC LIMIT 2000'
   );
-  assert.equal(
-    pinned(newReturningSql('30d')),
-    "SELECT countIf(first >= now() - INTERVAL 30 DAY), countIf(first < now() - INTERVAL 30 DAY) FROM (SELECT distinct_id, min(timestamp) AS first, max(timestamp) AS last FROM events WHERE event = '$pageview' GROUP BY distinct_id HAVING last >= now() - INTERVAL 30 DAY)"
-  );
+});
+
+// Each template ends its WHERE with the audience filter, before any GROUP BY.
+test('every card query leaves out automated visitors, and V unless asked', () => {
+  const ends: [string, (a: Audience) => string, string][] = [
+    ['sources', (a) => sourcesSql('7d', a), `site != '${SITE_HOST}'`],
+    ['pages', (a) => pagesSql('7d', a), 'properties.$pathname IS NOT NULL'],
+    [
+      'read depth',
+      (a) => readDepthSql('7d', a),
+      'properties.$prev_pageview_max_scroll_percentage IS NOT NULL',
+    ],
+    ['problems', (a) => problemsSql('7d', a), 'timestamp >= now() - INTERVAL 7 DAY'],
+    ['live', liveSql, 'timestamp >= now() - INTERVAL 30 MINUTE'],
+  ];
+  for (const [name, build, last] of ends) {
+    assert.ok(pinned(build(OTHERS)).includes(`${last}${KEEP}`), name);
+    assert.ok(pinned(build(WITH_MINE)).includes(`${last}${KEEP_MINE}`), name);
+  }
+  for (const build of [
+    ...Object.values(RANGED).map((b) => (a: Audience) => b('30d', a)),
+    liveSql,
+  ]) {
+    const others = pinned(build(OTHERS));
+    const all = pinned(build(WITH_MINE));
+    assert.equal(others.split(KEEP).length, 2, others);
+    assert.equal(all.split(KEEP_MINE).length, 2, all);
+    assert.ok(!all.includes('visitor_mine'), all);
+  }
+});
+
+test('pending ids never enter the SQL text', () => {
+  const pending = ["evil') OR 1=1 --", 'pending-id-1'];
+  for (const build of [
+    ...Object.values(RANGED).map((b) => (a: Audience) => b('30d', a)),
+    liveSql,
+  ]) {
+    const sql = build({ mine: false, pending });
+    for (const id of pending) assert.ok(!sql.includes(id), sql);
+  }
 });
 
 // PostHog answers at most 100 rows unless the query sets its own LIMIT.
 test('queries that can pass 100 rows set their own LIMIT', () => {
   const limits: [string, string][] = [
-    [trendSql('12m'), 'LIMIT 1000'],
-    [visitsSql('12m'), 'LIMIT 1000'],
-    [flowSql('30d'), 'LIMIT 2000'],
-    [placesSql('30d'), 'LIMIT 1000'],
-    [techSql('30d'), 'LIMIT 500'],
-    [sourcesSql('30d'), 'LIMIT 200'],
-    [readDepthSql('90d'), 'LIMIT 1000'],
-    [pagesSql('90d'), 'LIMIT 8'],
-    [liveSql(), 'LIMIT 5000'],
+    [trendSql('12m', OTHERS), 'LIMIT 1000'],
+    [visitsSql('12m', OTHERS), 'LIMIT 1000'],
+    [flowSql('30d', OTHERS), 'LIMIT 2000'],
+    [sourcesSql('30d', OTHERS), 'LIMIT 200'],
+    [readDepthSql('90d', OTHERS), 'LIMIT 1000'],
+    [pagesSql('90d', OTHERS), 'LIMIT 8'],
+    [liveSql(OTHERS), 'LIMIT 5000'],
   ];
   for (const [sql, limit] of limits) assert.ok(oneLine(sql).endsWith(limit), sql);
 });
 
 test('sources leave out visits from the site itself', () => {
-  assert.ok(sourcesSql('7d').includes(`site != '${SITE_HOST}'`));
+  assert.ok(sourcesSql('7d', OTHERS).includes(`site != '${SITE_HOST}'`));
 });
 
 test('live asks for the last 30 minutes only', () => {
-  assert.ok(liveSql().includes('timestamp >= now() - INTERVAL 30 MINUTE'));
+  assert.ok(liveSql(OTHERS).includes('timestamp >= now() - INTERVAL 30 MINUTE'));
+});
+
+test('every fetcher sends the pending ids as values', async (t) => {
+  const pending = ['pending-aaa', 'pending-bbb'];
+  const audience: Audience = { mine: true, pending };
+  const calls = mockFetch(t, () => Response.json({ results: [] }));
+  await Promise.all([
+    fetchOverview(ENV, '7d', audience),
+    fetchLive(ENV, audience),
+    fetchSources(ENV, '7d', audience),
+    fetchPages(ENV, '7d', audience),
+    fetchFlow(ENV, '7d', audience),
+    fetchProblems(ENV, '7d', audience),
+  ]);
+  assert.equal(calls.length, 9);
+  for (const { init } of calls) {
+    const { query } = JSON.parse(String(init.body));
+    assert.deepEqual(query.values, { pending });
+    assert.ok(query.query.includes(KEEP_MINE), query.query);
+    for (const id of pending) assert.ok(!query.query.includes(id));
+  }
 });
 
 // --- rows to plain values ----------------------------------------------------------
@@ -369,20 +463,20 @@ test('mapOverview: no rows at all gives empty series', () => {
 
 test('fetchOverview asks for totals, trend and visits; one failure fails it', async (t) => {
   const answers = new Map<string, unknown[][]>([
-    [totalsSql('90d'), [[5, 9, 1, 2]]],
-    [trendSql('90d'), []],
+    [totalsSql('90d', OTHERS), [[5, 9, 1, 2]]],
+    [trendSql('90d', OTHERS), []],
   ]);
   const calls = mockFetch(t, ({ init }) => {
     const rows = answers.get(JSON.parse(String(init.body)).query.query);
     return rows ? Response.json({ results: rows }) : new Response('', { status: 500 });
   });
-  await assert.rejects(fetchOverview(ENV, '90d'), PostHogQueryError);
+  await assert.rejects(fetchOverview(ENV, '90d', OTHERS), PostHogQueryError);
   assert.deepEqual(
     calls.map(({ init }) => JSON.parse(String(init.body)).query.query).sort(),
-    [totalsSql('90d'), trendSql('90d'), visitsSql('90d')].sort()
+    [totalsSql('90d', OTHERS), trendSql('90d', OTHERS), visitsSql('90d', OTHERS)].sort()
   );
-  answers.set(visitsSql('90d'), []);
-  const overview = await fetchOverview(ENV, '90d');
+  answers.set(visitsSql('90d', OTHERS), []);
+  const overview = await fetchOverview(ENV, '90d', OTHERS);
   assert.equal(overview.metrics[0].total, 5);
 });
 
@@ -549,11 +643,6 @@ test('mapTech: plain device names, top browsers and systems', () => {
     { label: 'iOS', count: 1 },
   ]);
   assert.deepEqual(mapTech([]), { devices: [], browsers: [], systems: [] });
-});
-
-test('mapNewReturning reads the two counts', () => {
-  assert.deepEqual(mapNewReturning([[188, 14]]), { fresh: 188, returning: 14 });
-  assert.deepEqual(mapNewReturning([]), { fresh: 0, returning: 0 });
 });
 
 test('mapFlow: plain sources, null pages, rows without a first page dropped', () => {

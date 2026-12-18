@@ -266,6 +266,32 @@ export const analyticsRangeSchema = z
   .catch('7d');
 export type AnalyticsRange = z.output<typeof analyticsRangeSchema>;
 
+/** `?me=1` counts V's own visitors; anything else leaves them out. */
+export const includeMineSchema = z
+  .literal('1')
+  .transform(() => true)
+  .catch(false);
+
+/**
+ * `?group=<dim>:<value>` on the visitors list. Values are lowercase section
+ * keys and group words only; anything else reads as no group.
+ */
+export const visitorGroupSchema = z
+  .string()
+  .regex(/^(loyalty|reads|depth|network):[a-z0-9-]{1,40}$/)
+  .transform((s) => {
+    const at = s.indexOf(':');
+    return {
+      dim: s.slice(0, at) as 'loyalty' | 'reads' | 'depth' | 'network',
+      value: s.slice(at + 1),
+    };
+  })
+  .optional()
+  .catch(undefined);
+
+/** A PostHog distinct id in a visitor page's path; a failed parse is a 404. */
+export const visitorIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
+
 // --- diary -------------------------------------------------------------------
 
 /**
