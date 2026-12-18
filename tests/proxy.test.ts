@@ -46,7 +46,7 @@ function request(path: string, headers: Record<string, string> = {}, method = 'G
 
 const NAVIGATE = { 'sec-fetch-mode': 'navigate', accept: 'text/html' };
 
-test('matcher gates the CMS paths and nothing else', () => {
+test('matcher runs on the admin paths and nothing public', () => {
   const matches = (url: string) =>
     unstable_doesMiddlewareMatch({ config, nextConfig: {}, url });
   for (const url of [
@@ -55,18 +55,59 @@ test('matcher gates the CMS paths and nothing else', () => {
     '/keystatic/x.png',
     '/api/keystatic',
     '/api/keystatic/github/oauth/callback',
-  ]) {
-    assert.equal(matches(url), true, url);
-  }
-  for (const url of [
-    '/',
-    '/blog',
+    '/dashboard',
+    '/dashboard/writings/x',
+    '/api/dashboard/writings',
+    '/api/dashboard/writings/x',
+    // Matched so production can move them to the admin host.
     '/auth/keystatic',
     '/auth/keystatic/enroll',
     '/api/auth/status',
     '/api/auth/webauthn/authenticate/options',
   ]) {
+    assert.equal(matches(url), true, url);
+  }
+  for (const url of ['/', '/blog', '/whisper', '/api/whisper', '/ingest/e']) {
     assert.equal(matches(url), false, url);
+  }
+});
+
+test('outside production the login pages and APIs pass through untouched', async () => {
+  for (const path of ['/auth/keystatic', '/auth/keystatic/enroll', '/api/auth/status']) {
+    const res = await proxy(request(path, NAVIGATE));
+    assert.equal(res.headers.get('x-middleware-next'), '1', path);
+    assert.equal(res.headers.get('content-security-policy'), null, path);
+    assert.equal(res.headers.get('cache-control'), null, path);
+  }
+});
+
+test('outside production the dashboard is gated by path like the CMS', async () => {
+  const nav = await proxy(request('/dashboard/writings?x=1', NAVIGATE));
+  assert.equal(nav.status, 307);
+  const location = new URL(nav.headers.get('location') ?? '');
+  assert.equal(location.pathname, '/auth/keystatic');
+  assert.equal(location.searchParams.get('next'), '/dashboard/writings?x=1');
+
+  const api = await proxy(request('/api/dashboard/writings', { accept: '*/*' }, 'POST'));
+  assert.equal(api.status, 401);
+  assert.deepEqual(await api.json(), { error: 'unauthorized' });
+
+  const cookie = await signSession({ m: 'passkey', cid: 'abc' }, SECRET);
+  const ok = await proxy(
+    request('/dashboard', { ...NAVIGATE, cookie: `${SESSION_COOKIE}=${cookie}` })
+  );
+  assert.equal(ok.headers.get('x-middleware-next'), '1');
+  assert.match(ok.headers.get('content-security-policy') ?? '', /'nonce-/);
+});
+
+test('outside production /keystatic is still served by path, even on a preview', async () => {
+  process.env.VERCEL_ENV = 'preview';
+  try {
+    const res = await proxy(request('/keystatic', NAVIGATE));
+    assert.equal(res.status, 307);
+    assert.equal(new URL(res.headers.get('location') ?? '').pathname, '/auth/keystatic');
+  } finally {
+    delete process.env.VERCEL_ENV;
   }
 });
 
@@ -149,7 +190,7 @@ test('missing session secret → 503', async () => {
 
 // --- the diary host ---------------------------------------------------------
 
-const { DIARY_HOST, SITE_HOST } = await import('@/lib/constants');
+const { ADMIN_HOST, ADMIN_URL, DIARY_HOST, SITE_HOST } = await import('@/lib/constants');
 
 function onDiary(path: string, method = 'GET', headers: Record<string, string> = {}) {
   return new NextRequest(`https://${DIARY_HOST}${path}`, {
@@ -304,11 +345,11 @@ test('the site host never reaches the diary branch, even in production', async (
     headers: { host: SITE_HOST, ...NAVIGATE },
   });
   const res = await inProduction(() => proxy(req));
-  assert.equal(res.status, 307);
-  assert.equal(res.headers.get('x-robots-tag'), null);
+  assert.equal(res.status, 308);
+  assert.notEqual(res.headers.get('x-robots-tag'), 'noindex, nofollow, noarchive');
 });
 
-test('a look-alike diary host passes public paths untouched and gates the CMS', async () => {
+test('a look-alike diary host passes public paths untouched and moves the CMS', async () => {
   const on = (path: string) =>
     new NextRequest(`https://diary.example.test${path}`, {
       headers: { host: 'diary.example.test', ...NAVIGATE },
@@ -316,5 +357,206 @@ test('a look-alike diary host passes public paths untouched and gates the CMS', 
   const page = await inProduction(() => proxy(on('/blog')));
   assert.equal(page.headers.get('x-middleware-next'), '1');
   assert.equal(page.headers.get('content-security-policy'), null);
-  assert.equal((await inProduction(() => proxy(on('/keystatic')))).status, 307);
+  assert.equal((await inProduction(() => proxy(on('/keystatic')))).status, 308);
+});
+
+// --- the admin host -----------------------------------------------------------
+
+function onHost(
+  host: string,
+  path: string,
+  headers: Record<string, string> = {},
+  method = 'GET'
+) {
+  return new NextRequest(`https://${host}${path}`, {
+    method,
+    headers: { host, 'x-vercel-forwarded-for': '1.2.3.4', ...headers },
+  });
+}
+const onAdmin = (path: string, headers?: Record<string, string>, method?: string) =>
+  onHost(ADMIN_HOST, path, headers, method);
+const onSite = (path: string, headers?: Record<string, string>, method?: string) =>
+  onHost(SITE_HOST, path, headers, method);
+
+function assertAdminOffRecord(res: Response, label: string) {
+  assert.equal(res.headers.get('x-robots-tag'), 'noindex, nofollow', label);
+  assert.equal(res.headers.get('cache-control'), 'no-store', label);
+  assert.match(
+    res.headers.get('content-security-policy') ?? '',
+    /default-src 'self'/,
+    label
+  );
+}
+
+test('matcher runs on every admin-host path except build output', () => {
+  const matches = (url: string, host: string) =>
+    unstable_doesMiddlewareMatch({ config, nextConfig: {}, url, headers: { host } });
+  for (const url of ['/', '/robots.txt', '/blog', '/ingest/e', '/auth/keystatic']) {
+    assert.equal(matches(url, ADMIN_HOST), true, url);
+  }
+  assert.equal(matches('/_next/static/chunks/a.js', ADMIN_HOST), false);
+});
+
+test('admin host: `/` without a session → login, then the dashboard', async () => {
+  const res = await inProduction(() => proxy(onAdmin('/', NAVIGATE)));
+  assert.equal(res.status, 307);
+  const location = new URL(res.headers.get('location') ?? '');
+  assert.equal(location.pathname, '/auth/keystatic');
+  assert.equal(location.search, '?next=%2Fdashboard');
+  assertAdminOffRecord(res, '/');
+});
+
+test('admin host: a forged session cookie is refused like none', async () => {
+  const forged = await signSession(
+    { m: 'passkey', cid: 'abc' },
+    'some-other-secret-at-least-32-chars!!!'
+  );
+  for (const path of ['/', '/dashboard', '/keystatic']) {
+    const res = await inProduction(() =>
+      proxy(onAdmin(path, { ...NAVIGATE, cookie: `${SESSION_COOKIE}=${forged}` }))
+    );
+    assert.equal(res.status, 307, path);
+    assert.equal(res.headers.get('x-middleware-next'), null, path);
+  }
+  const api = await inProduction(() =>
+    proxy(
+      onAdmin(
+        '/api/dashboard/writings',
+        { cookie: `${SESSION_COOKIE}=${forged}` },
+        'POST'
+      )
+    )
+  );
+  assert.equal(api.status, 401);
+});
+
+test('admin host: dashboard and editor APIs without a session → 401 JSON', async () => {
+  for (const path of [
+    '/api/dashboard/writings',
+    '/api/dashboard/writings/x',
+    '/api/keystatic/tree',
+  ]) {
+    const res = await inProduction(() => proxy(onAdmin(path, { accept: '*/*' }, 'POST')));
+    assert.equal(res.status, 401, path);
+    assert.deepEqual(await res.json(), { error: 'unauthorized' }, path);
+    assertAdminOffRecord(res, path);
+  }
+});
+
+test('admin host: a passkey session reaches `/`, the dashboard and the editor with a nonce CSP', async () => {
+  const cookie = await signSession({ m: 'passkey', cid: 'abc' }, SECRET);
+  for (const path of [
+    '/',
+    '/dashboard/writings',
+    '/keystatic',
+    '/api/dashboard/writings',
+  ]) {
+    const res = await inProduction(() =>
+      proxy(onAdmin(path, { ...NAVIGATE, cookie: `${SESSION_COOKIE}=${cookie}` }))
+    );
+    assert.equal(res.headers.get('x-middleware-next'), '1', path);
+    // `/` becomes /dashboard by next.config's rewrite, never a proxy rewrite.
+    assert.equal(res.headers.get('x-middleware-rewrite'), null, path);
+    assert.match(res.headers.get('content-security-policy') ?? '', /'nonce-/, path);
+    assert.match(
+      res.headers.get('x-middleware-request-x-nonce') ?? '',
+      /^[A-Za-z0-9+/=]+$/
+    );
+    assertAdminOffRecord(res, path);
+  }
+});
+
+test('admin host: login pages, auth APIs and assets pass through, off the record', async () => {
+  for (const path of [
+    '/auth/keystatic',
+    '/auth/keystatic/enroll',
+    '/api/auth/status',
+    '/api/auth/webauthn/authenticate/options',
+    '/images/a.png',
+    '/icon.png',
+    '/apple-icon.png',
+    '/favicon.ico',
+  ]) {
+    const res = await inProduction(() => proxy(onAdmin(path, NAVIGATE)));
+    assert.equal(res.headers.get('x-middleware-next'), '1', path);
+    assert.doesNotMatch(
+      res.headers.get('content-security-policy') ?? '',
+      /'nonce-/,
+      path
+    );
+    assertAdminOffRecord(res, path);
+  }
+});
+
+test('admin host: public pages, PostHog and other APIs are 404', async () => {
+  for (const path of [
+    '/blog',
+    '/blog/x',
+    '/whisper',
+    '/ingest/x',
+    '/ingest/static/array.js',
+    '/api/whisper',
+    '/api/diary/entries',
+    '/diary',
+    '/auth/keystatics',
+    '/dashboardx',
+    '/rss.xml',
+  ]) {
+    const res = await inProduction(() => proxy(onAdmin(path, NAVIGATE)));
+    assert.equal(res.status, 404, path);
+    assert.equal(res.headers.get('x-middleware-next'), null, path);
+    assertAdminOffRecord(res, path);
+  }
+});
+
+test('admin host: robots.txt disallows every crawler', async () => {
+  const res = await inProduction(() => proxy(onAdmin('/robots.txt')));
+  assert.equal(res.status, 200);
+  assert.equal(await res.text(), 'User-agent: *\nDisallow: /\n');
+  assertAdminOffRecord(res, 'robots');
+});
+
+test('site host in production: the editor, login and dashboard move to the admin host', async () => {
+  for (const path of [
+    '/keystatic',
+    '/keystatic/branch/main?x=1',
+    '/auth/keystatic',
+    '/auth/keystatic/enroll',
+    '/auth/keystatic?next=%2Fkeystatic',
+    '/dashboard',
+    '/dashboard/writings?range=30d',
+  ]) {
+    const res = await inProduction(() => proxy(onSite(path, NAVIGATE)));
+    assert.equal(res.status, 308, path);
+    assert.equal(res.headers.get('location'), `${ADMIN_URL}${path}`, path);
+    // Never cached, so a rollback does not strand a browser in a redirect loop.
+    assert.equal(res.headers.get('cache-control'), 'no-store', path);
+  }
+});
+
+test('site host in production: the editor, auth and dashboard APIs are 404 JSON', async () => {
+  const cookie = await signSession({ m: 'passkey', cid: 'abc' }, SECRET);
+  for (const path of [
+    '/api/keystatic',
+    '/api/keystatic/x',
+    '/api/auth/status',
+    '/api/auth/webauthn/authenticate/options',
+    '/api/dashboard/writings',
+  ]) {
+    for (const method of ['GET', 'POST']) {
+      const res = await inProduction(() =>
+        proxy(onSite(path, { cookie: `${SESSION_COOKIE}=${cookie}` }, method))
+      );
+      assert.equal(res.status, 404, `${method} ${path}`);
+      assert.deepEqual(await res.json(), { error: 'not found' }, path);
+      assert.equal(res.headers.get('x-middleware-next'), null, path);
+    }
+  }
+});
+
+test('site host in production: lookalike paths are not moved', async () => {
+  for (const path of ['/keystaticx', '/dashboardx', '/auth/keystaticx']) {
+    const res = await inProduction(() => proxy(onSite(path, NAVIGATE)));
+    assert.equal(res.headers.get('x-middleware-next'), '1', path);
+  }
 });

@@ -10,7 +10,7 @@ import {
   requireAdmin,
   sessionSecret,
 } from '@/lib/auth/guard';
-import { SITE_URL, SITE_HOST } from '@/lib/constants';
+import { ADMIN_URL, SITE_URL, SITE_HOST } from '@/lib/constants';
 
 function reqWithHeaders(headers: Record<string, string>): {
   headers: { get(name: string): string | null };
@@ -53,6 +53,23 @@ test('checkOrigin: production rejects a subdomain', () => {
       checkOrigin(reqWithHeaders({ origin: `https://www.${SITE_HOST}` })),
       false
     );
+  });
+});
+
+test('checkOrigin: production accepts exactly the admin origin', () => {
+  withEnv({ NODE_ENV: 'production', VERCEL_ENV: 'production' }, () => {
+    assert.equal(checkOrigin(reqWithHeaders({ origin: ADMIN_URL })), true);
+    for (const origin of [
+      // The public site moved off every route that checks the origin; a page on
+      // it must not be able to sign the owner out (sign-out CSRF).
+      SITE_URL,
+      `https://evil.${SITE_HOST}`,
+      `${ADMIN_URL}.evil.com`,
+      `${ADMIN_URL}/`,
+      ADMIN_URL.replace('https:', 'http:'),
+    ]) {
+      assert.equal(checkOrigin(reqWithHeaders({ origin })), false, origin);
+    }
   });
 });
 

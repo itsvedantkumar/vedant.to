@@ -29,6 +29,7 @@ import {
   DIARY_VIDEO_PER_ENTRY,
   DIARY_VIDEO_TYPES,
 } from '@/lib/diary/schema';
+import { WRITING_BODY_MAX, WRITING_TITLE_MAX } from '@/lib/writings/limits';
 
 // --- result type -------------------------------------------------------------
 
@@ -257,6 +258,26 @@ export const whisperBodySchema = z.object({
   quizAnswer: z.string().max(1024).optional(),
   quizOnly: z.boolean().optional(),
 });
+
+// --- dashboard ---------------------------------------------------------------
+
+/** `?range=` on /dashboard/analytics. Anything else reads as the default. */
+export const analyticsRangeSchema = z.enum(['7d', '30d', '90d']).catch('7d');
+export type AnalyticsRange = z.output<typeof analyticsRangeSchema>;
+
+/** One writings note as saved from the editor. Never both empty. */
+export const writingInputSchema = z
+  .object({
+    title: z.string().trim().max(WRITING_TITLE_MAX),
+    body: z.string().max(WRITING_BODY_MAX),
+  })
+  .refine((w) => w.title.length > 0 || w.body.trim().length > 0, {
+    message: 'a note needs a title or a body',
+  });
+export type WritingInput = z.output<typeof writingInputSchema>;
+
+/** A note id in a path: a UUID, lowercased. Anything else is no such note. */
+export const writingIdSchema = z.uuid().transform((s) => s.toLowerCase());
 
 // --- diary -------------------------------------------------------------------
 

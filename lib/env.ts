@@ -205,6 +205,46 @@ export function diaryMirrorEnv(): DiaryMirrorEnv | null {
   return null;
 }
 
+// --- dashboard writings ------------------------------------------------------
+
+const writingsSchema = z.object({
+  /** AES-256 key sealing every note at rest: openssl rand -base64 32. */
+  WRITINGS_KEY: optional(
+    z
+      .string()
+      .trim()
+      .regex(/^[A-Za-z0-9+/]{43}=$/)
+  ).catch(undefined),
+});
+
+/**
+ * The 32-byte key, or null when unset or malformed: a key that is not exactly
+ * 32 bytes of standard base64 is no key, and the writings routes answer 503.
+ */
+export function writingsKey(): Buffer | null {
+  const raw = parseGroup('writings', writingsSchema).WRITINGS_KEY;
+  if (!raw) return null;
+  const key = Buffer.from(raw, 'base64');
+  return key.length === 32 ? key : null;
+}
+
+// --- posthog query (dashboard analytics) -------------------------------------
+
+const posthogQuerySchema = z.object({
+  /** Personal API key with query read access. Server only; never NEXT_PUBLIC_. */
+  POSTHOG_PERSONAL_API_KEY: optional(secret).catch(undefined),
+  /** Numeric project id; it becomes a URL path segment, hence digits only. */
+  POSTHOG_PROJECT_ID: optional(z.string().regex(/^\d{1,20}$/)).catch(undefined),
+});
+
+/** Null unless both are set and valid: the analytics page shows "not connected". */
+export function posthogQueryEnv(): { key: string; projectId: string } | null {
+  const env = parseGroup('posthog query', posthogQuerySchema);
+  const key = env.POSTHOG_PERSONAL_API_KEY;
+  const projectId = env.POSTHOG_PROJECT_ID;
+  return key && projectId ? { key, projectId } : null;
+}
+
 // --- keystatic auth ----------------------------------------------------------
 
 const authSchema = z.object({

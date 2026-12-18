@@ -20,8 +20,9 @@ Cloudflare Workers for scheduled jobs and the old site's archive.
 | `app/og/`                    | OG cards, prerendered at build as static PNGs at `/og/<path>`      |
 | `app/rss.xml/`, `feed.json/` | RSS 2.0 and JSON Feed                                              |
 | `app/keystatic/`             | The CMS UI                                                         |
+| `app/dashboard/`             | The back office home, writings and analytics (admin host)          |
 | `app/auth/keystatic/`        | Passkey login and device management                                |
-| `proxy.ts`                   | The `/keystatic` gate and the diary host's router and CSP (Node)   |
+| `proxy.ts`                   | The passkey gate and the admin and diary hosts' routers and CSP    |
 | `instrumentation-client.ts`  | PostHog browser client, production deploys only                    |
 | `lib/`                       | Content readers, feeds, SEO, env (`lib/env.ts`), input validation  |
 | `content/`                   | Keystatic collections: `posts/`, `daily/` (`.mdoc`), `quotes/`     |
@@ -99,8 +100,8 @@ billing issue (every job stops before it starts).
 
 ## Publishing
 
-1. Write in `/keystatic` on the live site. In production Keystatic commits to `main` on
-   GitHub.
+1. Write in `/keystatic` on the admin host (`admin.<your-domain>`). In production Keystatic
+   commits to `main` on GitHub.
 2. Vercel builds the commit: `verify`, then `images:sync`, then `next build`, then `e2e`.
    `postbuild` pings IndexNow on production builds; the browser test runs only on preview
    builds.
@@ -244,6 +245,7 @@ environment variable, domains, first passkeys, the ops Worker and a final check.
 
 ## Docs
 
+- [docs/admin.md](docs/admin.md): the admin host: editor, writings and analytics, and why.
 - [docs/auth.md](docs/auth.md): the `/keystatic` gate and recovery.
 - [docs/diary.md](docs/diary.md): the private, agent-written diary, its keys and recovery.
 - [docs/ops.md](docs/ops.md): Workers, backups, health checks, redacted lines, legacy archive.

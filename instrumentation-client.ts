@@ -1,8 +1,9 @@
 // PostHog browser client; Next runs this once before hydration, production deploys only.
-// Collects: pageviews, page leaves, clicks and submits, exceptions, web vitals, session
-// replay with inputs masked. Excluded: /keystatic, /auth, /api, /whisper
+// Collects: pageviews, page leaves (with scroll depth), clicks and submits, rage clicks
+// (on by default), dead clicks, heatmaps, exceptions, web vitals, session
+// replay with inputs masked. Excluded: /keystatic, /dashboard, /auth, /api, /whisper
 // (lib/analytics.ts), surveys, network timing, Do Not Track visitors. Never
-// starts on the diary host (shouldInitAnalytics).
+// starts on the diary or admin host (shouldInitAnalytics).
 // Sent via /ingest (next.config.mjs rewrites): CSP stays same-origin, no third-party host.
 import posthog from 'posthog-js';
 import {
@@ -35,6 +36,10 @@ if (key && enabled) {
     capture_performance: { web_vitals: true, network_timing: false },
     disable_surveys: true,
     autocapture: { dom_event_allowlist: ['click', 'submit'] },
+    // `capture_heatmaps` replaces the deprecated `enable_heatmaps`. `rageclick`
+    // stays at its default (on, with the `defaults` ignore list for pagers).
+    capture_heatmaps: true,
+    capture_dead_clicks: true,
     session_recording: {
       maskAllInputs: true,
       recordCrossOriginIframes: false,

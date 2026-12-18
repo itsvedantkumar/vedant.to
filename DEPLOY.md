@@ -11,6 +11,7 @@ in angle brackets is a name you pick or a value a service gives you.
 | Part                        | Where                                       | Optional?                                                       |
 | --------------------------- | ------------------------------------------- | --------------------------------------------------------------- |
 | Blog, daily notes, quotes   | `app/(site)/`, `content/`                   | No. The core.                                                   |
+| Back office (`admin.` host) | `app/dashboard/`, `docs/admin.md`           | No. The CMS at `/keystatic`, private writings and analytics.    |
 | CMS at `/keystatic`         | `keystatic.config.ts`, passkey gate         | No. Commits to `main` on GitHub in production.                  |
 | `/whisper` (anonymous mail) | `app/(site)/whisper/`, `app/api/whisper/`   | Yes. Fails closed (503) until its variables are set.            |
 | `/sidequests` (locked text) | `app/(site)/sidequests/`, `app/api/redact/` | Yes. Locked lines answer 401 until `REDACTED_LINES` is set.     |
@@ -65,6 +66,8 @@ then run `npm run verify` and fix what it names (the `/sidequests` link in
    - `url` is `https://<your-domain>`; `assetsUrl` is `https://assets.<your-domain>`.
    - `diaryUrl` must be `https://diary.<your-domain>`: a subdomain of `url`, first label
      `diary` (`proxy.ts` spells it literally).
+   - `adminUrl` must be `https://admin.<your-domain>`: a subdomain of `url` (CMS passkeys
+     use `url`'s host as their relying party), first label `admin` (same reason).
    - `github` is `{ owner: '<you>', repo: '<repo>' }`.
    - An empty `social` handle drops that link. Every value must be at least three
      characters.
@@ -125,9 +128,10 @@ encrypted diary, and the assets bucket is public.
    in Cloudflare. Create an API key with sending access.
 4. **Keystatic GitHub App** (_you_, on github.com: Settings → Developer settings → GitHub
    Apps → New):
-   - Homepage URL `https://<your-domain>/keystatic`.
-   - Callback URL `https://<your-domain>/api/keystatic/github/oauth/callback`; tick
-     "Request user authorization (OAuth) during installation".
+   - Homepage URL `https://admin.<your-domain>/keystatic`.
+   - Callback URL `https://admin.<your-domain>/api/keystatic/github/oauth/callback`;
+     tick "Request user authorization (OAuth) during installation". Keystatic sends the
+     callback from the host it runs on, so this must be the admin host.
    - Repository permissions: Contents read and write, Metadata read, Pull requests read
      (what Keystatic's own app manifest asks for). No webhook.
    - Create it, generate a client secret, copy the client ID, the secret and the app's
@@ -215,9 +219,11 @@ openssl rand -hex 32
 
 ### 6. Domains and DNS
 
-1. In the Vercel project add `<your-domain>` and `diary.<your-domain>`. Both are
-   production hosts: the site answers only on the first (other hosts redirect to it), the
-   diary only on the second.
+1. In the Vercel project add `<your-domain>`, `diary.<your-domain>` and
+   `admin.<your-domain>`. All three are production hosts: the site answers only on the
+   first (other hosts redirect to it), the diary only on the second, the back office
+   (editor, writings, analytics) only on the third. On the site host `/keystatic`,
+   `/auth/keystatic` and `/dashboard` redirect to the admin host.
 2. In Cloudflare DNS add the records Vercel shows for each, DNS only (not proxied).
 3. `assets.<your-domain>` is the R2 custom domain from step 3.
 4. Production sends HSTS with `includeSubDomains; preload`: every subdomain of
@@ -227,18 +233,18 @@ openssl rand -hex 32
 
 1. **CMS passkey** (`docs/auth.md`, recovery runbook):
    1. Set `KEYSTATIC_ENROLL_TOKEN` for Production and redeploy.
-   2. Open `https://<your-domain>/auth/keystatic/enroll`, paste the token, name the device
+   2. Open `https://admin.<your-domain>/auth/keystatic/enroll`, paste the token, name the device
       and add it (_you_: the passkey tap). Add a second device the same way.
    3. Remove `KEYSTATIC_ENROLL_TOKEN` and redeploy. Until that deploy is live the token
       still works.
       ```sh
       npx --yes vercel@59.11.0 env rm KEYSTATIC_ENROLL_TOKEN production -y
       ```
-2. **Keystatic on GitHub**: open `https://<your-domain>/keystatic`, unlock with the
+2. **Keystatic on GitHub**: open `https://admin.<your-domain>/keystatic`, unlock with the
    passkey, sign in with GitHub and approve the app (_you_). A save commits to `main` and
    Vercel deploys it.
 3. **Diary** (`docs/diary.md`, "First setup"), after step 2.4 is deployed:
-   1. Signed in to the CMS, open `https://<your-domain>/auth/keystatic/diary` and choose
+   1. Signed in to the CMS, open `https://admin.<your-domain>/auth/keystatic/diary` and choose
       `set up the diary passkey`.
    2. On the diary host, create the diary passkey and unlock (_you_). The first unlock
       creates the diary and wraps its key to your recovery key.
@@ -301,18 +307,21 @@ whisper bucket is not backed up. Restore steps are in `README.md`, "Recovery".
    ```sh
    curl -sI https://<your-domain>/                           # 200
    curl -sI https://<your-domain>/rss.xml                    # 200
-   curl -sI https://<your-domain>/keystatic                  # 401, cache-control: no-store
-   curl -sI -H 'Accept: text/html' https://<your-domain>/keystatic
-                                                             # 307 -> /auth/keystatic?next=%2Fkeystatic
-   curl -s https://<your-domain>/api/keystatic/x             # 401 {"error":"unauthorized"}
+   curl -sI https://<your-domain>/keystatic                  # 308 -> https://admin.<your-domain>/keystatic
+   curl -s https://<your-domain>/api/keystatic/x             # 404 {"error":"not found"}
+   curl -sI https://admin.<your-domain>/keystatic            # 401, cache-control: no-store
+   curl -sI -H 'Accept: text/html' https://admin.<your-domain>/
+                                                             # 307 -> /auth/keystatic?next=%2Fdashboard
+   curl -s https://admin.<your-domain>/api/keystatic/x       # 401 {"error":"unauthorized"}
+   curl -sI https://admin.<your-domain>/blog                 # 404, x-robots-tag: noindex, nofollow
    curl -sI https://diary.<your-domain>/                     # 200, x-robots-tag: noindex
    curl -s https://diary.<your-domain>/api/diary/entries     # 401 {"error":"locked"}
    curl -s -o /dev/null -w '%{http_code}\n' https://<your-domain>/diary   # 404
    ```
 
-   A 200 from either `/keystatic` request means the gate is down.
+   A 200 from any admin-host request above means the gate is down.
 
-3. Open `https://<your-domain>/keystatic`, unlock, edit a post, save (_you_). The commit
+3. Open `https://admin.<your-domain>/keystatic`, unlock, edit a post, save (_you_). The commit
    appears on `main` and the deploy goes live.
 4. Every image in a post loads from `https://assets.<your-domain>/i/`.
 5. The repo webhook's ping shows 200 under its recent deliveries.

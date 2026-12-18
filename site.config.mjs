@@ -25,6 +25,13 @@ export const site = {
    */
   diaryUrl: 'https://diary.vedant.to',
   /**
+   * The owner's back office (docs/admin.md): the editor, private writings and
+   * analytics, behind the CMS passkey. A subdomain of `url`, so existing CMS
+   * passkeys (relying party `url`'s host) keep working there. Its first label
+   * must stay `admin`, which proxy.ts's matcher spells literally.
+   */
+  adminUrl: 'https://admin.vedant.to',
+  /**
    * Copy the diary's files to a second store every night (docs/diary.md). The
    * ops Worker then treats a missing or failing copy as a backup failure and
    * mails. A fork without the `DIARY_MIRROR_*` variables sets this false.
@@ -69,3 +76,4 @@ export const siteHost = new URL(site.url).host;
 export const assetsHost = new URL(site.assetsUrl).host;
 export const legacyHost = new URL(site.legacyUrl).host;
 export const diaryHost = new URL(site.diaryUrl).host;
+export const adminHost = new URL(site.adminUrl).host;
