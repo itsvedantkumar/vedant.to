@@ -12,6 +12,8 @@ older training data: read `node_modules/next/dist/docs/` before using a Next API
   `KEYSTATIC_SECRET` non-empty (placeholders work; the secret needs 32+ characters).
 - `npm run test:file -- tests/<name>.test.ts`: one test file. `npm test`: all unit tests.
 - `npm run test:integration`: Redis tests; needs `redis-server` on `PATH`.
+- `npm run e2e:dashboard` (after `npm run build`): writings save and sign-out in Chrome and
+  WebKit; needs `redis-server`.
 - `npm run lint` · `npm run typecheck` · `npm run format`.
 - `npm run check`: content audit + identity check + `eslint . --quiet` + unit tests.
 - `npm run verify`: `tsc --noEmit` + `check` + `prettier --check .`. The pre-push hook runs

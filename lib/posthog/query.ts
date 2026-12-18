@@ -70,8 +70,9 @@ FROM events
 WHERE event = '$pageview' AND ${since(days, 2)}`;
 }
 
+/** Per day, in the project's timezone; `today` (same timezone) anchors the strip's end. */
 export function perDaySql(days: Days): string {
-  return `SELECT toDate(timestamp) AS day, uniq(distinct_id) AS visitors
+  return `SELECT toDate(timestamp) AS day, uniq(distinct_id) AS visitors, toDate(now()) AS today
 FROM events
 WHERE event = '$pageview' AND ${since(days)}
 GROUP BY day
@@ -170,14 +171,17 @@ export type DayCount = { day: string; visitors: number };
 
 const DAY_MS = 86_400_000;
 
-/** Days in order, with a zero for each day PostHog had no row for. */
-export function mapPerDay(rows: unknown[][]): DayCount[] {
+/**
+ * Every day of the period, oldest first, ending today: the window reaches back
+ * `days` × 24 hours, so it touches `days + 1` dates. Days without a row are 0,
+ * so quiet days at either end still show. No rows at all means no visitors.
+ */
+export function mapPerDay(rows: unknown[][], days: Days): DayCount[] {
+  if (rows.length === 0) return [];
   const counts = new Map(rows.map(([day, visitors]) => [String(day), num(visitors)]));
-  const days = [...counts.keys()].sort();
-  if (days.length === 0) return [];
+  const today = Date.parse(String(rows[0][2]));
   const out: DayCount[] = [];
-  const last = Date.parse(days[days.length - 1]);
-  for (let t = Date.parse(days[0]); t <= last; t += DAY_MS) {
+  for (let t = today - days * DAY_MS; t <= today; t += DAY_MS) {
     const day = new Date(t).toISOString().slice(0, 10);
     out.push({ day, visitors: counts.get(day) ?? 0 });
   }
@@ -225,12 +229,19 @@ const DEVICE_NAMES: Record<string, string> = {
 
 export type DeviceShare = { label: string; share: number };
 
+/** Shares by plain name; every unknown device type counts once, as `other`. */
 export function mapDevices(rows: unknown[][]): DeviceShare[] {
-  const total = rows.reduce((sum, [, visitors]) => sum + num(visitors), 0);
+  const byLabel = new Map<string, number>();
+  let total = 0;
+  for (const [device, visitors] of rows) {
+    const label = DEVICE_NAMES[String(device)] ?? 'other';
+    byLabel.set(label, (byLabel.get(label) ?? 0) + num(visitors));
+    total += num(visitors);
+  }
   if (total === 0) return [];
-  return rows.map(([device, visitors]) => ({
-    label: DEVICE_NAMES[String(device)] ?? 'other',
-    share: Math.round((num(visitors) / total) * 100),
+  return [...byLabel].map(([label, visitors]) => ({
+    label,
+    share: Math.round((visitors / total) * 100),
   }));
 }
 
@@ -266,7 +277,7 @@ export async function fetchTotals(env: PostHogQueryEnv, days: Days): Promise<Tot
 }
 
 export async function fetchPerDay(env: PostHogQueryEnv, days: Days): Promise<DayCount[]> {
-  return mapPerDay(await runHogQL(env, perDaySql(days)));
+  return mapPerDay(await runHogQL(env, perDaySql(days)), days);
 }
 
 /** Top pages; read depth is extra, so its failure leaves the pages without it. */

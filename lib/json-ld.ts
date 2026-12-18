@@ -68,14 +68,12 @@ export function articleSchema({
 
 // Emitted once site-wide (root layout) so search engines can resolve the site
 // and its author as entities — a knowledge-panel / sitelinks signal.
+// One object with a @graph, never a top-level array: a script Safari runs in
+// the page (no bundle of ours contains it) reads `@context` off the top-level
+// value and threw on the array, an error PostHog recorded on Safari visits.
 export function siteSchema() {
-  return [
-    {
-      '@context': 'https://schema.org',
-      '@type': 'WebSite',
-      name: SITE_NAME,
-      url: SITE_URL,
-    },
-    { '@context': 'https://schema.org', ...person },
-  ];
+  return {
+    '@context': 'https://schema.org',
+    '@graph': [{ '@type': 'WebSite', name: SITE_NAME, url: SITE_URL }, person],
+  };
 }

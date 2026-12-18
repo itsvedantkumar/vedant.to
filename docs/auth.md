@@ -19,8 +19,10 @@ In production the CMS, its login and the dashboard live on the admin host,
 host, and `/api/keystatic*`, `/api/auth/*` and `/api/dashboard/*` answer 404. Passkeys keep
 the site's host as their rpID, which the admin subdomain may claim, so devices enrolled before
 the move still work; the only accepted WebAuthn origin in production is the admin origin, and
-`checkOrigin` accepts exactly the site origin and the admin origin. Previews and local dev have
-no admin host: everything below is served by path on their own host.
+`checkOrigin` accepts exactly the admin origin there (the site origin is refused, so a page on
+the public site cannot sign the owner out). Previews accept the site origin and their own
+`*.vercel.app` origin; local dev accepts the site origin and localhost. Previews and local dev
+have no admin host: everything below is served by path on their own host.
 
 ## Request flow
 

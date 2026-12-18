@@ -7,12 +7,13 @@ import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { NoticeText, type Notice } from '@/components/diary/notice';
-import { SITE_URL } from '@/lib/constants';
+import { ADMIN_URL } from '@/lib/constants';
 
 const html = (notice: Notice) =>
   renderToStaticMarkup(createElement(NoticeText, { notice }));
 
-const SETUP_LINK = `href="${SITE_URL}/auth/keystatic/diary"`;
+// The CMS lives on the admin host; the site host only redirects there.
+const SETUP_LINK = `href="${ADMIN_URL}/auth/keystatic/diary"`;
 
 test('no PRF output before the diary exists: set up again from the CMS', () => {
   const text = html('no-prf-first');

@@ -1,6 +1,6 @@
 // What the diary says when it cannot open, or cannot add a passkey, in plain words.
 
-import { SITE_URL } from '@/lib/constants';
+import { ADMIN_URL } from '@/lib/constants';
 import type { EnrollFailure, UnlockFailure } from '@/lib/diary/unlock';
 import { FOCUS_RING } from '@/lib/styles';
 
@@ -15,8 +15,11 @@ export type Notice =
   | 'wrong-key'
   | 'unsupported';
 
-/** The CMS page that mints the diary's one-time setup link (app/auth/keystatic/diary). */
-const SETUP_URL = `${SITE_URL}/auth/keystatic/diary`;
+/**
+ * The CMS page that mints the diary's one-time setup link
+ * (app/auth/keystatic/diary), on the admin host where the CMS lives.
+ */
+const SETUP_URL = `${ADMIN_URL}/auth/keystatic/diary`;
 
 const LINK = `underline underline-offset-2 ${FOCUS_RING}`;
 
