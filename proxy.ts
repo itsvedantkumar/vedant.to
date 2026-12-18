@@ -158,17 +158,21 @@ const MOVED_API = /^\/api\/(?:keystatic|auth|dashboard)(?:\/|$)/;
  * Every response is off the record and carries this proxy's CSP, never the
  * public one.
  */
-async function adminProxy(req: NextRequest, path: string): Promise<NextResponse> {
+async function adminProxy(req: NextRequest, paths: RoutePaths): Promise<NextResponse> {
+  const gated = matching(GATED_PATH, paths);
   let res: NextResponse;
-  if (path === '/') {
+  if (req.nextUrl.pathname === '/') {
     res = await gate(req, '/dashboard');
-  } else if (GATED_PATH.test(path)) {
-    res = canonical(req) ?? (await gate(req, path));
-  } else if (path === '/robots.txt' && (req.method === 'GET' || req.method === 'HEAD')) {
+  } else if (gated) {
+    res = canonical(req) ?? (await gate(req, gated));
+  } else if (
+    req.nextUrl.pathname === '/robots.txt' &&
+    (req.method === 'GET' || req.method === 'HEAD')
+  ) {
     res = new NextResponse('User-agent: *\nDisallow: /\n', {
       headers: { 'Content-Type': 'text/plain; charset=utf-8' },
     });
-  } else if (ADMIN_PASSTHROUGH.test(path)) {
+  } else if (paths.every((path) => ADMIN_PASSTHROUGH.test(path))) {
     res = NextResponse.next();
   } else {
     res = new NextResponse('not found', { status: 404 });
@@ -188,14 +192,18 @@ async function adminProxy(req: NextRequest, path: string): Promise<NextResponse>
  * can still mint or use a session. Null for every other path. Never cached,
  * so a rollback of the move cannot strand a browser in a redirect loop.
  */
-function moved(req: NextRequest, path: string): NextResponse | null {
-  const { search } = req.nextUrl;
-  if (MOVED_PAGE.test(path)) {
-    const res = NextResponse.redirect(`${ADMIN_URL}${path}${search}`, 308);
+function moved(req: NextRequest, paths: RoutePaths): NextResponse | null {
+  const page = matching(MOVED_PAGE, paths);
+  if (page) {
+    // The resolved reading when it is the one that moved; otherwise the path as
+    // asked, so the admin host meets the same spelling (resolving it here would
+    // turn `/keystatic/a%2F..%2F..%2Fblog` into `/blog`).
+    const to = page === paths[0] ? page : req.nextUrl.pathname;
+    const res = NextResponse.redirect(`${ADMIN_URL}${to}${req.nextUrl.search}`, 308);
     res.headers.set('Cache-Control', 'no-store');
     return res;
   }
-  if (MOVED_API.test(path)) {
+  if (matching(MOVED_API, paths)) {
     return deny(404, JSON.stringify({ error: 'not found' }), {
       'Content-Type': 'application/json',
     });
@@ -243,34 +251,47 @@ function isNavigation(req: NextRequest): boolean {
   return (req.headers.get('accept') ?? '').includes('text/html');
 }
 
+/** The ways the router may read one request path; see routePaths(). */
+type RoutePaths = readonly [resolved: string, decoded: string];
+
 /**
- * The path the app router will serve: `req.nextUrl.pathname` stays
- * percent-encoded, while routing decodes it, so `/%64ashboard` reaches the
- * dashboard. Decoded and with dot segments resolved here, every rule below
- * sees the route that will run. Null when the encoding is malformed.
+ * The paths the app router may serve: `req.nextUrl.pathname` stays
+ * percent-encoded while routing decodes it, so `/%64ashboard` reaches the
+ * dashboard; an encoded `%2F` may or may not act as a separator, so
+ * `/keystatic/a%2F..%2F..%2Fblog` may be the editor or `/blog`. Both readings
+ * are returned, dot segments resolved and not: a rule that gates or moves
+ * applies when either reading matches, so no spelling slips past it. Null when
+ * the encoding is malformed.
  */
-function routePath(req: NextRequest): string | null {
+function routePaths(req: NextRequest): RoutePaths | null {
   try {
-    return new URL(`http://h${decodeURIComponent(req.nextUrl.pathname)}`).pathname;
+    const decoded = decodeURIComponent(req.nextUrl.pathname);
+    return [new URL(`http://h${decoded}`).pathname, decoded];
   } catch {
     return null;
   }
 }
 
+/** The first reading `rule` matches, to gate or move by. */
+function matching(rule: RegExp, paths: RoutePaths): string | undefined {
+  return paths.find((path) => rule.test(path));
+}
+
 export async function proxy(req: NextRequest): Promise<NextResponse> {
   const host = req.headers.get('host');
   if (isDiaryHost(host)) return diaryProxy(req);
-  const path = routePath(req);
-  if (path === null) return deny(400, 'bad request path');
-  if (isAdminHost(host)) return adminProxy(req, path);
+  const paths = routePaths(req);
+  if (paths === null) return deny(400, 'bad request path');
+  if (isAdminHost(host)) return adminProxy(req, paths);
   if (runtimeEnv().VERCEL_ENV === 'production') {
-    const res = moved(req, path);
+    const res = moved(req, paths);
     if (res) return res;
   }
   // The host matchers below name a host pattern, not the exact host, so a
   // look-alike host can land here on any path; the gate is for GATED_PATH only.
-  if (!GATED_PATH.test(path)) return NextResponse.next();
-  return canonical(req) ?? gate(req, path);
+  const gated = matching(GATED_PATH, paths);
+  if (!gated) return NextResponse.next();
+  return canonical(req) ?? gate(req, gated);
 }
 
 /**
@@ -346,7 +367,7 @@ export const config = {
     '/auth/keystatic/:path*',
     '/api/auth/:path*',
     // Any percent-encoded path: routing decodes it, so `/%64ashboard` is the
-    // dashboard; routePath() decodes it here too and the rules above apply.
+    // dashboard; routePaths() decodes it here too and the rules above apply.
     '/((?!_next/static|_next/image).*%.*)',
     // The diary host (site.config.mjs diaryUrl), every path but build output.
     // A literal because Next reads matchers statically; isDiaryHost() decides

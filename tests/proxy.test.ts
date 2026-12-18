@@ -622,6 +622,33 @@ test('admin host: Keystatic’s own encoded separators reach the editor unchange
   assert.equal(res.headers.get('location'), null);
 });
 
+// `%2F..` may or may not climb out of the editor's path, depending on how the
+// router reads it; either way the request is the editor's until proven not.
+const CLIMB = '/keystatic/a%2F..%2F..%2Fblog';
+
+test('site host in production: an encoded climb out of the editor still moves', async () => {
+  const page = await inProduction(() => proxy(onSite(CLIMB, NAVIGATE)));
+  assert.equal(page.status, 308);
+  assert.equal(page.headers.get('location'), `${ADMIN_URL}${CLIMB}`);
+  const api = await inProduction(() =>
+    proxy(onSite('/api/keystatic/a%2F..%2F..%2Fx', {}, 'POST'))
+  );
+  assert.equal(api.status, 404);
+});
+
+test('an encoded climb out of the editor is gated outside production and on the admin host', async () => {
+  const local = await proxy(request(CLIMB, NAVIGATE));
+  assert.equal(local.status, 307);
+  assert.equal(new URL(local.headers.get('location') ?? '').pathname, '/auth/keystatic');
+  const admin = await inProduction(() => proxy(onAdmin(CLIMB, NAVIGATE)));
+  assert.equal(admin.status, 307);
+  // Out of the login's passthrough into the editor: gated, not passed.
+  const fromLogin = await inProduction(() =>
+    proxy(onAdmin('/auth/keystatic/..%2F..%2Fkeystatic', NAVIGATE))
+  );
+  assert.equal(fromLogin.status, 307);
+});
+
 test('outside production an encoded dashboard path goes to its canonical spelling', async () => {
   const res = await proxy(request('/%64ashboard/analytics', NAVIGATE));
   assert.equal(res.status, 308);
