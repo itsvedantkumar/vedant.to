@@ -56,9 +56,9 @@ test('matcher runs on the admin paths and nothing public', () => {
     '/api/keystatic',
     '/api/keystatic/github/oauth/callback',
     '/dashboard',
-    '/dashboard/writings/x',
-    '/api/dashboard/writings',
-    '/api/dashboard/writings/x',
+    '/dashboard/analytics/x',
+    '/api/dashboard/any',
+    '/api/dashboard/any/x',
     // Matched so production can move them to the admin host.
     '/auth/keystatic',
     '/auth/keystatic/enroll',
@@ -82,13 +82,13 @@ test('outside production the login pages and APIs pass through untouched', async
 });
 
 test('outside production the dashboard is gated by path like the CMS', async () => {
-  const nav = await proxy(request('/dashboard/writings?x=1', NAVIGATE));
+  const nav = await proxy(request('/dashboard/analytics?x=1', NAVIGATE));
   assert.equal(nav.status, 307);
   const location = new URL(nav.headers.get('location') ?? '');
   assert.equal(location.pathname, '/auth/keystatic');
-  assert.equal(location.searchParams.get('next'), '/dashboard/writings?x=1');
+  assert.equal(location.searchParams.get('next'), '/dashboard/analytics?x=1');
 
-  const api = await proxy(request('/api/dashboard/writings', { accept: '*/*' }, 'POST'));
+  const api = await proxy(request('/api/dashboard/any', { accept: '*/*' }, 'POST'));
   assert.equal(api.status, 401);
   assert.deepEqual(await api.json(), { error: 'unauthorized' });
 
@@ -420,11 +420,7 @@ test('admin host: a forged session cookie is refused like none', async () => {
   }
   const api = await inProduction(() =>
     proxy(
-      onAdmin(
-        '/api/dashboard/writings',
-        { cookie: `${SESSION_COOKIE}=${forged}` },
-        'POST'
-      )
+      onAdmin('/api/dashboard/any', { cookie: `${SESSION_COOKIE}=${forged}` }, 'POST')
     )
   );
   assert.equal(api.status, 401);
@@ -432,8 +428,8 @@ test('admin host: a forged session cookie is refused like none', async () => {
 
 test('admin host: dashboard and editor APIs without a session → 401 JSON', async () => {
   for (const path of [
-    '/api/dashboard/writings',
-    '/api/dashboard/writings/x',
+    '/api/dashboard/any',
+    '/api/dashboard/any/x',
     '/api/keystatic/tree',
   ]) {
     const res = await inProduction(() => proxy(onAdmin(path, { accept: '*/*' }, 'POST')));
@@ -445,12 +441,7 @@ test('admin host: dashboard and editor APIs without a session → 401 JSON', asy
 
 test('admin host: a passkey session reaches `/`, the dashboard and the editor with a nonce CSP', async () => {
   const cookie = await signSession({ m: 'passkey', cid: 'abc' }, SECRET);
-  for (const path of [
-    '/',
-    '/dashboard/writings',
-    '/keystatic',
-    '/api/dashboard/writings',
-  ]) {
+  for (const path of ['/', '/dashboard/analytics', '/keystatic', '/api/dashboard/any']) {
     const res = await inProduction(() =>
       proxy(onAdmin(path, { ...NAVIGATE, cookie: `${SESSION_COOKIE}=${cookie}` }))
     );
@@ -524,7 +515,7 @@ test('site host in production: the editor, login and dashboard move to the admin
     '/auth/keystatic/enroll',
     '/auth/keystatic?next=%2Fkeystatic',
     '/dashboard',
-    '/dashboard/writings?range=30d',
+    '/dashboard/analytics?range=30d',
   ]) {
     const res = await inProduction(() => proxy(onSite(path, NAVIGATE)));
     assert.equal(res.status, 308, path);
@@ -541,7 +532,7 @@ test('site host in production: the editor, auth and dashboard APIs are 404 JSON'
     '/api/keystatic/x',
     '/api/auth/status',
     '/api/auth/webauthn/authenticate/options',
-    '/api/dashboard/writings',
+    '/api/dashboard/any',
   ]) {
     for (const method of ['GET', 'POST']) {
       const res = await inProduction(() =>
@@ -572,7 +563,7 @@ test('matcher runs on percent-encoded paths, not on build output', () => {
   for (const url of [
     '/%64ashboard',
     '/%61uth/keystatic',
-    '/api/%64ashboard/writings',
+    '/api/%64ashboard/any',
     '/%6Beystatic',
   ]) {
     assert.equal(matches(url), true, url);
@@ -592,7 +583,7 @@ test('site host in production: encoded editor, login and dashboard paths move to
     assert.equal(res.status, 308, path);
     assert.equal(res.headers.get('location'), `${ADMIN_URL}${to}`, path);
   }
-  for (const path of ['/api/%64ashboard/writings', '/api/%61uth/status']) {
+  for (const path of ['/api/%64ashboard/any', '/api/%61uth/status']) {
     const res = await inProduction(() => proxy(onSite(path, {}, 'POST')));
     assert.equal(res.status, 404, path);
     assert.deepEqual(await res.json(), { error: 'not found' }, path);
@@ -609,14 +600,14 @@ test('admin host: encoded and dot-segment paths go to their canonical, gated spe
     assert.equal(page.headers.get('location'), `https://${ADMIN_HOST}/dashboard?x=1`);
     assertAdminOffRecord(page, '/%64ashboard');
   }
-  // Starts like the ungated auth API, decodes to the writings API: gated, not
+  // Starts like the ungated auth API, decodes to a dashboard API: gated, not
   // passed through, at every hop.
   const api = await inProduction(() =>
-    proxy(onAdmin('/api/auth/..%2F%64ashboard/writings', {}, 'POST'))
+    proxy(onAdmin('/api/auth/..%2F%64ashboard/any', {}, 'POST'))
   );
   assert.equal(api.status, 308);
   const to = new URL(api.headers.get('location') ?? '').pathname;
-  assert.equal(to, '/api/auth/..%2Fdashboard/writings');
+  assert.equal(to, '/api/auth/..%2Fdashboard/any');
   const there = await inProduction(() => proxy(onAdmin(to, {}, 'POST')));
   assert.equal(there.status, 401);
 });
@@ -632,11 +623,11 @@ test('admin host: Keystatic’s own encoded separators reach the editor unchange
 });
 
 test('outside production an encoded dashboard path goes to its canonical spelling', async () => {
-  const res = await proxy(request('/%64ashboard/writings', NAVIGATE));
+  const res = await proxy(request('/%64ashboard/analytics', NAVIGATE));
   assert.equal(res.status, 308);
   assert.equal(
     new URL(res.headers.get('location') ?? '').pathname,
-    '/dashboard/writings'
+    '/dashboard/analytics'
   );
 });
 

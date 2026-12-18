@@ -1,10 +1,11 @@
-// Browser test of the dashboard's writings: `npm run e2e:dashboard`, after
+// Browser test of the dashboard's sign-out: `npm run e2e:dashboard`, after
 // `npm run build`. Needs redis-server (brew install redis); WebKit runs when
 // installed (npx playwright-core install webkit).
 //
 // The production build under `next start`, a throwaway redis-server behind the
-// Upstash-shaped bridge, a throwaway writings key and a session cookie signed
-// with the server's own secret. Outside Vercel production there is no admin
+// Upstash-shaped bridge (sign-out bumps the session epoch there) and a session
+// cookie signed with the server's own secret. PostHog is unset, so analytics
+// shows its "not connected" page. Outside Vercel production there is no admin
 // host, so the dashboard is served by path on localhost.
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -21,7 +22,6 @@ import {
 } from '@/tests/helpers/upstash-bridge';
 
 const SECRET = randomBytes(32).toString('hex');
-const NOTE_URL = /\/dashboard\/writings\/[0-9a-f-]{36}$/;
 
 let local: LocalUpstash | undefined;
 let server: Server | undefined;
@@ -34,7 +34,6 @@ before(async () => {
     KEYSTATIC_SESSION_SECRET: SECRET,
     UPSTASH_REDIS_REST_URL: local.url,
     UPSTASH_REDIS_REST_TOKEN: 'local-test',
-    WRITINGS_KEY: randomBytes(32).toString('base64'),
     VERCEL_ENV: undefined,
     VERCEL_URL: undefined,
     POSTHOG_PERSONAL_API_KEY: undefined,
@@ -78,16 +77,8 @@ async function signedIn(browser: Browser): Promise<BrowserContext> {
   return context;
 }
 
-/** Everything a reader could see: visible text and every field's value. */
-const shown = (page: Page) =>
-  page.evaluate(() =>
-    [
-      document.body.innerText,
-      ...[...document.querySelectorAll('input, textarea')].map(
-        (field) => (field as HTMLInputElement).value
-      ),
-    ].join('\n')
-  );
+/** Everything a reader could see. */
+const shown = (page: Page) => page.evaluate(() => document.body.innerText);
 
 /** Waits for the address; on a timeout, says where the page is and what it shows. */
 async function reach(page: Page, url: RegExp): Promise<void> {
@@ -98,61 +89,20 @@ async function reach(page: Page, url: RegExp): Promise<void> {
   }
 }
 
-test('the first save keeps what was typed while it was saving', async (t) => {
+const NOT_CONNECTED = 'analytics isn’t connected yet';
+
+test('after sign-out, Back shows the sign-in page, never a dashboard page', async (t) => {
   if (redisMissing) return t.skip('redis-server is not installed (brew install redis)');
   for (const { name, browser } of browsers) {
     const context = await signedIn(browser);
     const page = await context.newPage();
-    await page.goto('/dashboard/writings/new');
-    const body = page.getByLabel('body');
-    await page.getByLabel('title').fill('kept');
-    await body.fill('before save');
-
-    // Hold the first save until more has been typed.
-    const { promise: typed, resolve: release } = Promise.withResolvers<void>();
-    await page.route('**/api/dashboard/writings', async (route) => {
-      await typed;
-      await route.fallback();
-    });
-    await page.keyboard.press('ControlOrMeta+s');
-    await body.pressSequentially(' and after');
-    release();
-
-    await reach(page, NOTE_URL);
-    await page.getByRole('status').filter({ hasText: 'saved' }).waitFor();
-    await page.waitForLoadState('networkidle');
-    assert.equal(await body.inputValue(), 'before save and after', name);
-
-    // The second save goes to the same note, and a reload shows all of it.
-    await page.keyboard.press('ControlOrMeta+s');
-    await page.getByRole('status').filter({ hasText: 'saved' }).waitFor();
-    await page.reload();
-    assert.equal(
-      await page.getByLabel('body').inputValue(),
-      'before save and after',
-      name
-    );
-    await context.close();
-  }
-});
-
-test('after sign-out, Back shows the sign-in page, never the note', async (t) => {
-  if (redisMissing) return t.skip('redis-server is not installed (brew install redis)');
-  for (const { name, browser } of browsers) {
-    const context = await signedIn(browser);
-    const secret = `private line ${randomBytes(6).toString('hex')}`;
-    const made = await context.request.post('/api/dashboard/writings', {
-      headers: { origin: SITE_URL },
-      data: { title: `note for ${name}`, body: secret },
-    });
-    assert.equal(made.status(), 201, name);
-
-    const page = await context.newPage();
-    await page.goto('/dashboard/writings');
-    await page.getByRole('link', { name: `note for ${name}` }).click();
-    await reach(page, NOTE_URL);
-    assert.ok((await shown(page)).includes(secret), `${name}: the note opened`);
+    await page.goto('/dashboard');
+    // Client navigations, so the router cache holds the analytics page.
+    await page.getByRole('link', { name: /^analytics/ }).click();
+    await reach(page, /\/dashboard\/analytics$/);
+    await page.getByText(NOT_CONNECTED).waitFor();
     await page.getByRole('link', { name: '← admin' }).click();
+    await reach(page, /\/dashboard$/);
     await page.getByRole('button', { name: 'sign out' }).click();
     await reach(page, /\/auth\/keystatic$/);
 
@@ -160,7 +110,10 @@ test('after sign-out, Back shows the sign-in page, never the note', async (t) =>
     // nothing to wait on but time: give either outcome a moment to show.
     await page.goBack({ waitUntil: 'commit' });
     await page.waitForTimeout(1500);
-    assert.ok(!(await shown(page)).includes(secret), `${name}: Back showed the note`);
+    assert.ok(
+      !(await shown(page)).includes(NOT_CONNECTED),
+      `${name}: Back showed analytics`
+    );
     await context.close();
   }
 });

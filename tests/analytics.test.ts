@@ -41,7 +41,7 @@ test('pathnameOf extracts the path from an absolute URL and rejects junk', () =>
 });
 
 test('the dashboard is never tracked', () => {
-  for (const p of ['/dashboard', '/dashboard/writings', '/dashboard/analytics']) {
+  for (const p of ['/dashboard', '/dashboard/analytics', '/dashboard/any/x']) {
     assert.equal(isTrackedPath(p), false, p);
   }
 });

@@ -13,7 +13,7 @@ test('keeps a /keystatic path with its query', () => {
 test('keeps a dashboard path with its query', () => {
   assert.equal(safeNext('/dashboard'), '/dashboard');
   assert.equal(safeNext('/dashboard?range=30d'), '/dashboard?range=30d');
-  assert.equal(safeNext('/dashboard/writings/abc'), '/dashboard/writings/abc');
+  assert.equal(safeNext('/dashboard/analytics/abc'), '/dashboard/analytics/abc');
   assert.equal(
     safeNext('/dashboard/analytics?range=90d'),
     '/dashboard/analytics?range=90d'
