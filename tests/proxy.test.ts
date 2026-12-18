@@ -649,6 +649,21 @@ test('an encoded climb out of the editor is gated outside production and on the 
   assert.equal(fromLogin.status, 307);
 });
 
+test('other letter cases of the editor are gated and moved too', async () => {
+  const page = await inProduction(() => proxy(onSite('/Keystatic/zz', NAVIGATE)));
+  assert.equal(page.status, 308);
+  const api = await inProduction(() => proxy(onSite('/api/KEYSTATIC/zz', {}, 'POST')));
+  assert.equal(api.status, 404);
+  const local = await proxy(request('/Keystatic', NAVIGATE));
+  assert.equal(local.status, 307);
+});
+
+test('site host in production: a move keeps Keystatic’s own %2F', async () => {
+  const path = '/keystatic/branch/feat%2Fx/collection/quotes';
+  const res = await inProduction(() => proxy(onSite(path, NAVIGATE)));
+  assert.equal(res.headers.get('location'), `${ADMIN_URL}${path}`);
+});
+
 test('outside production an encoded dashboard path goes to its canonical spelling', async () => {
   const res = await proxy(request('/%64ashboard/analytics', NAVIGATE));
   assert.equal(res.status, 308);

@@ -135,7 +135,7 @@ function diaryProxy(req: NextRequest): NextResponse {
 }
 
 /** The paths behind the passkey session: the editor and the dashboard, pages and APIs. */
-const GATED_PATH = /^\/(?:api\/)?(?:keystatic|dashboard)(?:\/|$)/;
+const GATED_PATH = /^\/(?:api\/)?(?:keystatic|dashboard)(?:\/|$)/i;
 
 /** Paths on the admin host that go through ungated: the login and its API, and assets. */
 const ADMIN_PASSTHROUGH =
@@ -145,10 +145,10 @@ const ADMIN_PASSTHROUGH =
 const ADMIN_ROBOTS = 'noindex, nofollow';
 
 /** Pages that live on the admin host in production; the site host sends them there. */
-const MOVED_PAGE = /^\/(?:keystatic|auth\/keystatic|dashboard)(?:\/|$)/;
+const MOVED_PAGE = /^\/(?:keystatic|auth\/keystatic|dashboard)(?:\/|$)/i;
 
 /** Their APIs: on the site host in production they do not exist. */
-const MOVED_API = /^\/api\/(?:keystatic|auth|dashboard)(?:\/|$)/;
+const MOVED_API = /^\/api\/(?:keystatic|auth|dashboard)(?:\/|$)/i;
 
 /**
  * The admin host (docs/admin.md), production only. `/` is the dashboard home,
@@ -193,12 +193,10 @@ async function adminProxy(req: NextRequest, paths: RoutePaths): Promise<NextResp
  * so a rollback of the move cannot strand a browser in a redirect loop.
  */
 function moved(req: NextRequest, paths: RoutePaths): NextResponse | null {
-  const page = matching(MOVED_PAGE, paths);
-  if (page) {
-    // The resolved reading when it is the one that moved; otherwise the path as
-    // asked, so the admin host meets the same spelling (resolving it here would
-    // turn `/keystatic/a%2F..%2F..%2Fblog` into `/blog`).
-    const to = page === paths[0] ? page : req.nextUrl.pathname;
+  if (matching(MOVED_PAGE, paths)) {
+    // The path as asked, canonically spelled: `%2F` stays (Keystatic's own
+    // branch names carry it), and the admin host gates the same spelling.
+    const to = canonicalPath(req.nextUrl.pathname);
     const res = NextResponse.redirect(`${ADMIN_URL}${to}${req.nextUrl.search}`, 308);
     res.headers.set('Cache-Control', 'no-store');
     return res;
@@ -304,17 +302,22 @@ export async function proxy(req: NextRequest): Promise<NextResponse> {
  */
 function canonical(req: NextRequest): NextResponse | null {
   const { pathname } = req.nextUrl;
-  const spelled = pathname.replace(/%[0-9A-Fa-f]{2}/g, (escape) => {
-    const char = String.fromCharCode(parseInt(escape.slice(1), 16));
-    return /[A-Za-z0-9._~-]/.test(char) ? char : escape;
-  });
-  const target = new URL(`http://h${spelled}`).pathname;
+  const target = canonicalPath(pathname);
   if (target === pathname) return null;
   const url = req.nextUrl.clone();
   url.pathname = target;
   const res = NextResponse.redirect(url, 308);
   res.headers.set('Cache-Control', 'no-store');
   return res;
+}
+
+/** `pathname` with only unreserved escapes decoded and dot segments resolved. */
+function canonicalPath(pathname: string): string {
+  const spelled = pathname.replace(/%[0-9A-Fa-f]{2}/g, (escape) => {
+    const char = String.fromCharCode(parseInt(escape.slice(1), 16));
+    return /[A-Za-z0-9._~-]/.test(char) ? char : escape;
+  });
+  return new URL(`http://h${spelled}`).pathname;
 }
 
 /**
