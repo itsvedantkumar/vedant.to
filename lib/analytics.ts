@@ -1,6 +1,6 @@
 // Pure helpers for the PostHog client in instrumentation-client.ts. No
 // posthog import here so tests can load this without a browser.
-import { ADMIN_HOST, DIARY_HOST } from '@/lib/constants';
+import { ADMIN_HOST, DIARY_HOST, SITE_HOST } from '@/lib/constants';
 import { DIARY_DEV_HOST } from '@/lib/diary/headers.mjs';
 
 /**
@@ -55,6 +55,27 @@ export function pathnameOf(url: unknown): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * The owner mark: a browser that has signed into admin carries `own=1` on the
+ * site and every subdomain, and the site's page script marks its PostHog
+ * person as internal, so the analytics page leaves its visits out.
+ *
+ * A marker, not a credential. Anyone can set it in their own browser, and all
+ * it does there is hide that browser's visits. No server code reads it. Not
+ * HttpOnly because the page script must read it.
+ */
+export const OWNER_COOKIE = 'own';
+
+/** Set-Cookie value for the owner mark; 400 days, the most browsers keep. */
+export function ownerCookie(): string {
+  return `${OWNER_COOKIE}=1; Domain=${SITE_HOST}; Path=/; Max-Age=34560000; SameSite=Lax; Secure`;
+}
+
+/** True when `document.cookie` holds the exact entry `own=1`. */
+export function isOwnerBrowser(cookie: string): boolean {
+  return cookie.split('; ').includes(`${OWNER_COOKIE}=1`);
 }
 
 /** The slice of the posthog-js client the recorder switch needs. */
