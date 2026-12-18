@@ -133,6 +133,7 @@ type Seen = {
   traffic?: string;
   ip?: string | null;
   city?: string;
+  radius?: number | null;
   deviceType?: string;
   os?: string;
   browser?: string;
@@ -171,6 +172,7 @@ function seenRow(s: Seen): unknown[] {
     null,
     s.paths ?? ['/'],
     [],
+    s.radius === undefined ? 20 : s.radius,
     NOW,
   ];
 }
@@ -532,6 +534,21 @@ test('four group cards count people and open their group; the latest five link o
   // what they used and where they are count the same seven.
   assert.ok(html.includes('aria-label="computer 71%, phone 29%"'));
   assert.ok(html.includes('<title>India: 7</title>'));
+});
+
+test('where they are names only cities known within 50 km', async (t) => {
+  connect();
+  const people: Seen[] = [
+    { id: 'p1', last: ago(1), city: 'Example Near' },
+    { id: 'p2', last: ago(2), city: 'Example Near' },
+    { id: 'p3', last: ago(3), city: 'Example Wide', radius: 200 },
+    { id: 'p4', last: ago(4), city: 'Example Bare', radius: null },
+  ];
+  mockPostHog(t, new Map(censusAnswers('30d', { people })), NETS);
+  const text = textOf(await render('30d'));
+  assert.ok(text.includes('top cities: Example Near 2'), text);
+  assert.ok(!text.includes('Example Wide'));
+  assert.ok(!text.includes('Example Bare'));
 });
 
 test('a population of nobody, or of unknown networks, says so in the group cards', async (t) => {

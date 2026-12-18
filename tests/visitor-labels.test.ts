@@ -11,6 +11,7 @@ import {
   homeCountryOf,
   loyaltyOf,
   networkKindWords,
+  placeOf,
   placeWords,
   readsOf,
   sectionOf,
@@ -18,6 +19,7 @@ import {
   sourceSiteOf,
   tagOf,
   viewOf,
+  visitorName,
   whenWords,
 } from '@/lib/visitors/labels';
 
@@ -34,6 +36,7 @@ function visitor(over: Partial<Visitor> = {}): Visitor {
     ip: '203.0.113.9',
     city: 'Example City',
     region: null,
+    placeRadiusKm: 20,
     countryCode: 'IN',
     country: 'India',
     geoZone: 'Asia/Kolkata',
@@ -85,6 +88,8 @@ function visitor(over: Partial<Visitor> = {}): Visitor {
       cores: null,
       languages: null,
       connection: null,
+      touchPoints: null,
+      pixelRatio: null,
     },
     ...over,
   };
@@ -157,7 +162,9 @@ test('source words: channels in plain words, sites as said', () => {
 
 test('device words', () => {
   const d = (device: string | null, os: string | null, deviceType: string | null) =>
-    deviceWords(visitor({ device, os, deviceType }));
+    deviceWords(
+      visitor({ device, os, deviceType, screenWidth: null, screenHeight: null })
+    );
   assert.equal(d('iPhone', 'iOS', 'Mobile'), 'iphone');
   assert.equal(d('iPad', 'iOS', 'Tablet'), 'ipad');
   assert.equal(d(null, 'Android', 'Mobile'), 'android phone');
@@ -172,17 +179,162 @@ test('device words', () => {
   assert.equal(d(null, null, null), 'unknown device');
 });
 
+/** A visitor with the stored device facts `facts` laid over none. */
+const withFacts = (over: Partial<Visitor>, facts: Partial<Visitor['facts']>) => {
+  const v = visitor(over);
+  return { ...v, facts: { ...v.facts, ...facts } };
+};
+
+test('device words: an iPhone is named by its screen size, either way up', () => {
+  const phone = (screenWidth: number | null, screenHeight: number | null) =>
+    deviceWords(visitor({ screenWidth, screenHeight }));
+  assert.equal(phone(402, 874), 'iphone 16 pro / 17 / 17 pro');
+  assert.equal(phone(874, 402), 'iphone 16 pro / 17 / 17 pro');
+  assert.equal(phone(440, 956), 'iphone 16 pro max / 17 pro max');
+  assert.equal(phone(420, 912), 'iphone air');
+  assert.equal(phone(393, 852), 'iphone 14 pro / 15 / 15 pro / 16');
+  assert.equal(phone(430, 932), 'iphone 14 pro max / 15 plus / 15 pro max / 16 plus');
+  assert.equal(phone(390, 844), 'iphone 12 / 12 pro / 13 / 13 pro / 14 / 16e');
+  assert.equal(phone(428, 926), 'iphone 12 pro max / 13 pro max / 14 plus');
+  assert.equal(phone(375, 812), 'iphone x / xs / 11 pro / 12 mini / 13 mini');
+  assert.equal(phone(414, 896), 'iphone xr / xs max / 11 / 11 pro max');
+  assert.equal(phone(375, 667), 'iphone se / 6s / 7 / 8');
+  assert.equal(phone(414, 736), 'iphone 6s plus / 7 plus / 8 plus');
+  assert.equal(phone(320, 568), 'iphone se (1st) / 5s');
+  // A size no iPhone has, or none at all: just an iPhone.
+  assert.equal(phone(400, 800), 'iphone');
+  assert.equal(phone(null, null), 'iphone');
+});
+
+test('device words: an iPad on iPadOS Safari reports a Mac, but has touch points', () => {
+  const mac = { device: null, os: 'Mac OS X', deviceType: 'Desktop' };
+  assert.equal(deviceWords(withFacts(mac, { touchPoints: '5' })), 'ipad');
+  assert.equal(deviceWords(withFacts(mac, { touchPoints: '1' })), 'mac');
+  assert.equal(deviceWords(withFacts(mac, { touchPoints: null })), 'mac');
+});
+
+test('device words: a Mac is named by its chip when the GPU string gives it', () => {
+  const mac = { device: null, os: 'Mac OS X', deviceType: 'Desktop' };
+  const gpu = (g: string | null) => deviceWords(withFacts(mac, { gpu: g }));
+  assert.equal(
+    gpu('ANGLE (Apple, ANGLE Metal Renderer: Apple M3 Pro, Unspecified Version)'),
+    'mac (m3 pro)'
+  );
+  assert.equal(gpu('Apple M2'), 'mac (m2)');
+  assert.equal(gpu('Apple M4 Max'), 'mac (m4 max)');
+  // Safari hides the chip behind a generic name.
+  assert.equal(gpu('Apple GPU'), 'mac');
+  assert.equal(gpu(null), 'mac');
+});
+
+test('device words: an Android device is named by the model its browser reports', () => {
+  const android = (deviceType: string, model: string | null) =>
+    deviceWords(withFacts({ device: null, os: 'Android', deviceType }, { model }));
+  assert.equal(android('Mobile', 'Pixel 9'), 'android phone (pixel 9)');
+  assert.equal(android('Tablet', 'SM-X710'), 'android tablet (sm-x710)');
+  assert.equal(android('Mobile', null), 'android phone');
+  assert.equal(android('Mobile', ''), 'android phone');
+});
+
+/** A home line proxycheck gave no place for: PostHog's GeoIP decides. */
+const LINE_NET = {
+  name: 'example broadband',
+  kind: 'line' as const,
+  asn: null,
+  org: null,
+};
+const onLine = (over: Partial<Visitor>) => visitor({ network: LINE_NET, ...over });
+
+test('place: PostHog’s city counts only within 50 km, and never on mobile data', () => {
+  assert.equal(placeOf(onLine({ placeRadiusKm: 20 })).city, 'Example City');
+  assert.equal(placeOf(onLine({ placeRadiusKm: 50 })).city, 'Example City');
+  assert.equal(placeOf(onLine({ placeRadiusKm: 51 })).city, null);
+  assert.equal(placeOf(onLine({ placeRadiusKm: null })).city, null);
+  assert.equal(
+    placeOf(onLine({ network: null, placeRadiusKm: 20 })).city,
+    'Example City'
+  );
+  assert.equal(placeOf(visitor({ placeRadiusKm: 20 })).city, null);
+});
+
+test('place: proxycheck’s place wins over a conflicting PostHog city', () => {
+  const v = onLine({
+    city: 'Example Far',
+    region: 'Example Far Region',
+    placeRadiusKm: 20,
+    network: {
+      ...LINE_NET,
+      place: {
+        city: 'Example Near (Industrial Layout)',
+        region: 'Example Near Region',
+        country: 'India',
+        countryCode: 'IN',
+      },
+    },
+  });
+  assert.deepEqual(placeOf(v), {
+    city: 'Example Near',
+    region: 'Example Near Region',
+    country: 'India',
+    countryCode: 'IN',
+  });
+  assert.equal(placeWords(v, 'IN'), 'example near');
+});
+
+test('place: on mobile data even proxycheck’s city is the carrier’s hub, so only the region shows', () => {
+  const v = visitor({
+    network: {
+      name: 'jio',
+      kind: 'mobile',
+      asn: null,
+      org: null,
+      place: {
+        city: 'Example Hub',
+        region: 'Example Region',
+        country: 'India',
+        countryCode: 'IN',
+      },
+    },
+  });
+  assert.equal(placeOf(v).city, null);
+  assert.equal(placeWords(v, 'IN'), 'example region, city unknown');
+});
+
+test('place words: a city not known gives way to its region, and says so', () => {
+  const guess = { city: 'Example City', region: 'Example Region' };
+  assert.equal(placeWords(onLine({ ...guess, placeRadiusKm: 20 }), 'IN'), 'example city');
+  assert.equal(
+    placeWords(onLine({ ...guess, placeRadiusKm: 200 }), 'IN'),
+    'example region, city unknown'
+  );
+  assert.equal(
+    placeWords(onLine({ ...guess, placeRadiusKm: null }), 'IN'),
+    'example region, city unknown'
+  );
+  const munich = {
+    city: 'Example Town',
+    countryCode: 'DE',
+    country: 'Germany',
+    placeRadiusKm: 500,
+  };
+  assert.equal(
+    placeWords(onLine({ ...munich, region: 'Example Land' }), 'IN'),
+    'example land, city unknown, de'
+  );
+  assert.equal(placeWords(onLine({ ...munich, region: null }), 'IN'), 'germany');
+});
+
 test('place words: the country only when it is not the usual one', () => {
   assert.equal(
-    placeWords(visitor({ city: 'Example City', countryCode: 'IN' }), 'IN'),
+    placeWords(onLine({ city: 'Example City', countryCode: 'IN' }), 'IN'),
     'example city'
   );
   assert.equal(
-    placeWords(visitor({ city: 'London', countryCode: 'GB' }), 'IN'),
+    placeWords(onLine({ city: 'London', countryCode: 'GB' }), 'IN'),
     'london, gb'
   );
-  assert.equal(placeWords(visitor({ city: null, country: 'Germany' }), 'IN'), 'germany');
-  assert.equal(placeWords(visitor({ city: null, country: null }), 'IN'), 'somewhere');
+  assert.equal(placeWords(onLine({ city: null, country: 'Germany' }), 'IN'), 'germany');
+  assert.equal(placeWords(onLine({ city: null, country: null }), 'IN'), 'somewhere');
   const rows = [
     visitor({ countryCode: 'IN' }),
     visitor({ countryCode: 'US' }),
@@ -190,6 +342,15 @@ test('place words: the country only when it is not the usual one', () => {
   ];
   assert.equal(homeCountryOf(rows), 'IN');
   assert.equal(homeCountryOf([]), null);
+});
+
+test('a visitor’s name is the same on every load, short, and differs between visitors', () => {
+  const ids = ['01938a7e-0000-7000-8000-000000000001', 'phx-reader', 'qa'];
+  for (const id of ids) {
+    assert.match(visitorName(id), /^[a-z]+-[a-z]+$/);
+    assert.equal(visitorName(id), visitorName(id));
+  }
+  assert.equal(new Set(ids.map(visitorName)).size, ids.length);
 });
 
 test('when words, compared as instants and printed in the project’s own date', () => {

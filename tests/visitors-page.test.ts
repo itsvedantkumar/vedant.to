@@ -32,6 +32,7 @@ const {
   readingSql,
   seenSql,
 } = await import('@/lib/visitors/query');
+const { visitorName } = await import('@/lib/visitors/labels');
 
 /** The newest believable Chrome among clicks, per month (see `CHROME_SQL`). */
 const CHROME: unknown[][] = [['2026-12-01', 159]];
@@ -45,6 +46,7 @@ const HOME = '203.0.113.1';
 const PHONE = '203.0.113.2';
 const RELAY = '203.0.113.3';
 const FAR = '203.0.113.5';
+const TOWN = '203.0.113.6';
 
 const entry = (
   asn: string,
@@ -61,9 +63,29 @@ const entry = (
 /** proxycheck v3 entries by address, in its real shape. */
 const NETS: Record<string, unknown> = {
   [HOME]: entry('AS64500', 'Example Broadband Ltd', 'Business'),
-  [PHONE]: entry('AS64501', 'Example Mobile', 'Wireless'),
+  [PHONE]: {
+    ...entry('AS64501', 'Example Mobile', 'Wireless'),
+    location: {
+      continent_name: 'Asia',
+      country_name: 'India',
+      country_code: 'IN',
+      region_name: 'Example Region',
+      city_name: 'Example Hub',
+      latitude: 0,
+      longitude: 0,
+    },
+  },
   [RELAY]: entry('AS64502', 'Example CDN', 'Hosting', true, 'iCloud'),
   [FAR]: entry('AS64503', 'Example Line', 'Residential'),
+  [TOWN]: {
+    ...entry('AS64504', 'Example Fibre', 'Residential'),
+    location: {
+      country_name: 'India',
+      country_code: 'IN',
+      region_name: 'Example Near Region',
+      city_name: 'Example Near (Industrial Layout)',
+    },
+  },
 };
 
 type Seen = {
@@ -93,9 +115,10 @@ type Seen = {
   height?: number | null;
   paths?: string[];
   shared?: string[];
+  radius?: number | null;
 };
 
-/** One `seen` row, 30 columns, in the query's order (lib/visitors/query.ts). */
+/** One `seen` row, 31 columns, in the query's order (lib/visitors/query.ts). */
 function seenRow(s: Seen): unknown[] {
   const or = <T>(v: T | undefined, d: T) => (v === undefined ? d : v);
   return [
@@ -128,6 +151,7 @@ function seenRow(s: Seen): unknown[] {
     '',
     or(s.paths, ['/']),
     or(s.shared, []),
+    or(s.radius, 20),
     NOW,
   ];
 }
@@ -358,7 +382,10 @@ test('list: people only, newest first, each row saying who, where, how and what 
   ]);
   assert.ok(text.includes('showing everyone · 2 visitors'));
   // The reader: device · place, the loyalty tag, when, then the second line.
-  assert.ok(text.includes('android phone · example city'));
+  // On mobile data: the region only, though proxycheck names its hub's city.
+  assert.ok(text.includes('android phone · example region, city unknown'));
+  // Each row starts with the visitor's stable name.
+  assert.ok(text.includes(`${visitorName('reader')}android phone`));
   assert.ok(text.includes('regular'));
   assert.ok(text.includes('2h ago'));
   assert.ok(
@@ -682,12 +709,17 @@ test('visitor: what is known, and each visit with its pages, clicks out, copies 
   const html = await renderVisitor(ID);
   const text = textOf(html);
 
-  assert.ok(html.includes('>android phone · example city</h1>'), 'title');
+  assert.ok(
+    html.includes('>android phone (pixel 9) · example region, city unknown</h1>'),
+    'title'
+  );
+  assert.ok(text.includes(visitorName(ID)), 'name');
   assert.ok(text.includes('came back'));
   const facts: [string, string][] = [
-    ['device', 'pixel 9 · android 16 · chrome 158'],
+    ['device', 'android phone (pixel 9) · android 16 · chrome 158'],
     ['hardware', 'adreno 740 · 8 gb · 412 × 915'],
-    ['place', 'example city, example region, india'],
+    ['place', 'example region, india · city unknown'],
+    ['id', ID],
     ['network', 'example mobile · mobile data · AS64501'],
     ['address', PHONE],
     ['language and clock', 'en-in, hi · asia/kolkata'],
@@ -713,6 +745,95 @@ test('visitor: what is known, and each visit with its pages, clicks out, copies 
   assert.ok(text.includes('copied “the cost of being wrong is small”'));
   // A page that never reported its time.
   assert.ok(text.includes('daily, Dec 2, 2026left at once'));
+});
+
+const PLACE_NOTE =
+  'an internet address only points to an area; on mobile data it is usually the carrier’s hub, not the person.';
+
+test('visitor: proxycheck’s place wins over a conflicting PostHog city; both are shown beneath', async (t) => {
+  connect();
+  mockServices(
+    t,
+    visitorAnswers([
+      seenRow({ ...READER, id: ID, ip: TOWN, type: 'Desktop', os: 'Windows' }),
+    ])
+  );
+  const html = await renderVisitor(ID);
+  const text = textOf(html);
+  assert.ok(html.includes('>windows pc · example near</h1>'), 'title');
+  assert.ok(
+    text.includes(
+      'placeexample near, example near region, india' +
+        'posthog says: example city, example region, india (within about 20 km)' +
+        'proxycheck says: example near (industrial layout), example near region, india' +
+        PLACE_NOTE
+    ),
+    text
+  );
+});
+
+test('visitor: on mobile data only the region shows, though proxycheck names a city', async (t) => {
+  connect();
+  mockServices(t, visitorAnswers([READER_ONE]));
+  const html = await renderVisitor(ID);
+  const text = textOf(html);
+  assert.ok(
+    html.includes('>android phone (pixel 9) · example region, city unknown</h1>'),
+    'title'
+  );
+  assert.ok(
+    text.includes(
+      'placeexample region, india · city unknown' +
+        'posthog says: example city, example region, india (within about 20 km)' +
+        'proxycheck says: example hub, example region, india' +
+        PLACE_NOTE
+    ),
+    text
+  );
+});
+
+test('visitor: without proxycheck’s place, PostHog’s city counts only within 50 km', async (t) => {
+  const line = { ...READER, id: ID, ip: HOME, type: 'Desktop', os: 'Windows' };
+  for (const [radius, place] of [
+    [20, 'example city, example region, india'],
+    [200, 'example region, india · city unknown'],
+    [null, 'example region, india · city unknown'],
+  ] as const) {
+    connect();
+    mockServices(t, visitorAnswers([seenRow({ ...line, radius })]));
+    const text = textOf(await renderVisitor(ID));
+    const within = radius === null ? '' : ` (within about ${radius} km)`;
+    assert.ok(
+      text.includes(
+        `place${place}posthog says: example city, example region, india${within}${PLACE_NOTE}`
+      ),
+      `radius ${radius}: ${text}`
+    );
+    assert.ok(!text.includes('proxycheck says'));
+    t.mock.restoreAll();
+  }
+});
+
+test('visitor: a network cached before places were kept shows only what PostHog says', async (t) => {
+  connect();
+  const store = new VisitorRedis();
+  store.store.set(`visitors:net:${PHONE}`, {
+    name: 'example mobile',
+    kind: 'mobile',
+    asn: 'AS64501',
+    org: null,
+  });
+  setRedis(store);
+  mockServices(t, visitorAnswers([READER_ONE]));
+  const text = textOf(await renderVisitor(ID));
+  assert.ok(
+    text.includes(
+      'posthog says: example city, example region, india (within about 20 km)' +
+        PLACE_NOTE
+    ),
+    text
+  );
+  assert.ok(!text.includes('proxycheck says'));
 });
 
 test('visitor: sparse facts leave their rows out instead of showing them empty', async (t) => {
@@ -742,6 +863,8 @@ test('visitor: sparse facts leave their rows out instead of showing them empty',
   for (const term of ['hardware', 'place', 'address', 'language and clock']) {
     assert.ok(!html.includes(`>${term}</dt>`), term);
   }
+  assert.ok(!text.includes('says:'));
+  assert.ok(!text.includes(PLACE_NOTE));
   assert.ok(text.includes('networkunknown'));
   assert.ok(text.includes('deviceunknown device'));
 });

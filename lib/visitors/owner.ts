@@ -10,6 +10,9 @@ import { redis } from '@/lib/redis';
 import { isPublicAddress } from '@/lib/visitors/network';
 
 const KEEP_SECONDS = 400 * 86_400;
+// @upstash/redis has no timeout of its own and retries: a slow Redis must not
+// hold a valid sign-in or an admin page past this.
+const RECORD_WAIT_MS = 1_000;
 
 const ownerKey = (ip: string) => `visitors:owner-ip:${ip}`;
 
@@ -18,19 +21,31 @@ type Store = {
   mget(...keys: string[]): Promise<unknown[]>;
 };
 
-/** Notes the request's platform-verified address as the owner's. Call only after a session check. */
+/**
+ * Notes the request's platform-verified address as the owner's, waiting at
+ * most a second for Redis. Call only after a session check.
+ */
 export async function recordOwnerAddress(req: {
   headers: { get(name: string): string | null };
 }): Promise<void> {
   const store = redis as Store | null;
   const ip = getTrustedIP(req);
   if (!store || !isPublicAddress(ip)) return;
+  const timeout = Promise.withResolvers<'timeout'>();
+  const timer = setTimeout(() => timeout.resolve('timeout'), RECORD_WAIT_MS);
   try {
-    await store.set(ownerKey(ip), 1, { ex: KEEP_SECONDS });
+    const done = await Promise.race([
+      store.set(ownerKey(ip), 1, { ex: KEEP_SECONDS }),
+      timeout.promise,
+    ]);
+    if (done === 'timeout')
+      console.error('analytics: owner address not recorded (timeout)');
   } catch (err) {
     console.error(
       `analytics: owner address not recorded (${err instanceof Error ? err.name : 'error'})`
     );
+  } finally {
+    clearTimeout(timer);
   }
 }
 

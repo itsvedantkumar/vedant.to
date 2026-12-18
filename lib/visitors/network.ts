@@ -9,11 +9,20 @@ import { proxycheckKey } from '@/lib/env';
 import { redis } from '@/lib/redis';
 
 export type NetworkKind = 'mobile' | 'line' | 'vpn' | 'data-centre' | 'unknown';
+/** Where proxycheck places an address, as it says it (each part at most 60 characters). */
+export type NetworkPlace = {
+  city: string | null;
+  region: string | null;
+  country: string | null;
+  countryCode: string | null;
+};
 export type Network = {
   name: string;
   kind: NetworkKind;
   asn: string | null;
   org: string | null;
+  /** Absent on answers cached before places were kept, and when proxycheck gave none. */
+  place?: NetworkPlace;
 };
 
 const ENDPOINT = 'https://proxycheck.io/v3/';
@@ -62,19 +71,39 @@ export function isPublicAddress(ip: string): boolean {
 
 const cacheKey = (ip: string) => `visitors:net:${ip}`;
 
+const part = z.string().max(NAME_MAX).nullable();
 const cachedSchema = z.object({
   name: z.string().max(NAME_MAX),
   kind: z.enum(NETWORK_KINDS),
   asn: z.string().nullable(),
   org: z.string().nullable(),
+  place: z
+    .object({ city: part, region: part, country: part, countryCode: part })
+    .optional()
+    .catch(undefined),
 });
 
 const text = z.string().nullish().catch(null);
 const flag = z.boolean().nullish().catch(null);
+/** A provider's free text, capped: it reaches the page as text only. */
+const capped = z
+  .string()
+  .transform((s) => s.trim().slice(0, NAME_MAX) || null)
+  .nullish()
+  .catch(null);
 const entrySchema = z.object({
   network: z.object({ asn: text, provider: text, organisation: text, type: text }),
   detections: z.object({ vpn: flag, proxy: flag, tor: flag, hosting: flag }),
   operator: z.object({ name: z.string() }).nullish(),
+  location: z
+    .object({
+      city_name: capped,
+      region_name: capped,
+      country_name: capped,
+      country_code: capped,
+    })
+    .nullish()
+    .catch(null),
 });
 type Entry = z.output<typeof entrySchema>;
 
@@ -124,12 +153,22 @@ function networkOf(entry: Entry): Network {
     name = (operator === 'icloud' ? 'icloud private relay' : operator).slice(0, NAME_MAX);
   }
   const org = entry.network.organisation ? networkName(entry.network.organisation) : '';
-  return {
+  const network: Network = {
     name,
     kind,
     asn: entry.network.asn?.slice(0, NAME_MAX) ?? null,
     org: org && org !== name ? org : null,
   };
+  const at = entry.location;
+  if (at && (at.city_name || at.region_name || at.country_name || at.country_code)) {
+    network.place = {
+      city: at.city_name ?? null,
+      region: at.region_name ?? null,
+      country: at.country_name ?? null,
+      countryCode: at.country_code ?? null,
+    };
+  }
+  return network;
 }
 
 const UTC_DAY = () => new Date().toISOString().slice(0, 10);

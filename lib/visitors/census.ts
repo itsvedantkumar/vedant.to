@@ -4,8 +4,10 @@
 // PostHog's events (the source of truth) and written back to PostHog as person
 // properties, so its own screens and the cards' SQL can leave the same people
 // out. Labels the stored copy does not know yet travel as `pending` ids.
+import { createHash } from 'node:crypto';
 import { runHogQL, type Audience, type PostHogQueryEnv } from '@/lib/posthog/query';
 import { setPersonProperties, type PersonUpdate } from '@/lib/posthog/capture';
+import { redis } from '@/lib/redis';
 import type { AnalyticsRange } from '@/lib/validation';
 import {
   judge,
@@ -68,6 +70,9 @@ export type Facts = {
   cores: string | null;
   languages: string | null;
   connection: string | null;
+  /** `navigator.maxTouchPoints`: above 1 on an iPad that says it is a Mac. */
+  touchPoints: string | null;
+  pixelRatio: string | null;
 };
 
 /** One row of the `seen` query, its stored properties, and what the census made of them. */
@@ -78,10 +83,13 @@ export type Visitor = Head & {
   sessions: number;
   days: number;
   ip: string | null;
+  /** PostHog's GeoIP guess; `placeOf` (lib/visitors/labels.ts) decides what is shown. */
   city: string | null;
   region: string | null;
   countryCode: string | null;
   country: string | null;
+  /** How far off GeoIP says its guess may be, in km; null when it did not say. */
+  placeRadiusKm: number | null;
   device: string | null;
   os: string | null;
   osVersion: string | null;
@@ -137,6 +145,11 @@ export type Census = {
 };
 
 const SAVE_MAX = 500;
+// PostHog applies a $set to its persons table minutes later, so the stored
+// labels read back stay stale in between; what was last sent per visitor is
+// kept here so loads in that gap do not send (and bill) the same $set again.
+const SENT_SECONDS = 7 * 86_400;
+const SENT_WRITES_AT_ONCE = 50;
 const COPY_MAX = 80;
 const NETWORK_KINDS: readonly string[] = [
   'mobile',
@@ -217,6 +230,7 @@ function baseOf(row: unknown[]): Base {
     botName: text(row[26]),
     paths: strings(row[27]),
     shared: strings(row[28]),
+    placeRadiusKm: numberOrNull(row[29]),
   };
 }
 
@@ -250,6 +264,8 @@ function factsOf(row: unknown[] | undefined): Facts {
     cores: text(r[18]),
     languages: text(r[19]),
     connection: text(r[20]),
+    touchPoints: text(r[21]),
+    pixelRatio: text(r[22]),
   };
 }
 
@@ -385,7 +401,7 @@ export async function takeCensus(
     )
   );
   return {
-    now: text(seen[0]?.[29]) ?? new Date().toISOString(),
+    now: text(seen[0]?.[30]) ?? new Date().toISOString(),
     visitors,
     pending: {
       automated: visitors
@@ -439,14 +455,21 @@ const STORED_KEY: Record<string, keyof Stored> = {
   net_org: 'netOrg',
 };
 
+type SentStore = {
+  mget(...keys: string[]): Promise<unknown[]>;
+  set(key: string, value: string, opts: { ex: number }): Promise<unknown>;
+};
+
 /**
  * Writes the census's labels to PostHog: only the keys that differ from the
- * stored ones, newest visitors first, at most 500 a load (the rest follow on
- * later loads). True when nothing needed saving or PostHog took it. Never throws.
+ * stored ones, skipping a visitor whose changes are exactly what was last sent
+ * (remembered in Redis for 7 days), newest visitors first, at most 500 a load
+ * (the rest follow on later loads). Without Redis, or when it fails, every
+ * change is sent. True when nothing needed saving or PostHog took it. Never throws.
  */
 export async function saveLabels(census: Census): Promise<boolean> {
   try {
-    const updates: PersonUpdate[] = [];
+    const wanted: (PersonUpdate & { hash: string })[] = [];
     const newestFirst = [...census.visitors].sort(
       (a, b) => Date.parse(b.lastSeen) - Date.parse(a.lastSeen)
     );
@@ -455,10 +478,50 @@ export async function saveLabels(census: Census): Promise<boolean> {
       for (const [key, value] of Object.entries(labelsOf(v))) {
         if (v.stored[STORED_KEY[key]] !== value) set[key] = value;
       }
-      if (Object.keys(set).length > 0) updates.push({ id: v.id, set });
-      if (updates.length === SAVE_MAX) break;
+      if (Object.keys(set).length === 0) continue;
+      const hash = createHash('sha256')
+        .update(JSON.stringify(set))
+        .digest('hex')
+        .slice(0, 16);
+      wanted.push({ id: v.id, set, hash });
     }
-    return updates.length === 0 ? true : await setPersonProperties(updates);
+    if (wanted.length === 0) return true;
+
+    const store = redis as SentStore | null;
+    let memoWorks = store !== null;
+    let updates = wanted;
+    if (store) {
+      try {
+        const sent = await store.mget(...wanted.map((u) => `visitors:sent:${u.id}`));
+        updates = wanted.filter((u, i) => String(sent[i]) !== u.hash);
+      } catch (err) {
+        console.error(
+          `analytics: label memo not read (${err instanceof Error ? err.name : 'error'})`
+        );
+        memoWorks = false;
+      }
+    }
+    updates = updates.slice(0, SAVE_MAX);
+    if (updates.length === 0) return true;
+    const saved = await setPersonProperties(updates.map(({ id, set }) => ({ id, set })));
+    if (saved && store && memoWorks) {
+      try {
+        for (let i = 0; i < updates.length; i += SENT_WRITES_AT_ONCE) {
+          await Promise.all(
+            updates
+              .slice(i, i + SENT_WRITES_AT_ONCE)
+              .map((u) =>
+                store.set(`visitors:sent:${u.id}`, u.hash, { ex: SENT_SECONDS })
+              )
+          );
+        }
+      } catch (err) {
+        console.error(
+          `analytics: label memo not written (${err instanceof Error ? err.name : 'error'})`
+        );
+      }
+    }
+    return saved;
   } catch (err) {
     console.error(
       `analytics: labels not saved (${err instanceof Error ? err.name : 'unknown'})`
@@ -585,6 +648,6 @@ export async function fetchVisitor(
   return {
     visitor,
     visits: visitsOf(timeline, sessions, recordings),
-    now: text(row[29]) ?? new Date().toISOString(),
+    now: text(row[30]) ?? new Date().toISOString(),
   };
 }

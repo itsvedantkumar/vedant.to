@@ -14,6 +14,7 @@ import {
   placeWords,
   sectionOf,
   tagOf,
+  visitorName,
   whenWords,
   type View,
 } from '@/lib/visitors/labels';
@@ -148,6 +149,7 @@ export function VisitorRows({
               prefetch={false}
               className={`group block min-h-11 py-2.5 ${FOCUS_RING}`}
             >
+              <span className={`block text-xs ${MUTED}`}>{visitorName(v.id)}</span>
               <span className="flex items-center gap-2">
                 <span className="min-w-0 truncate text-sm text-gray-900 group-hover:text-blue-600 dark:text-zinc-100 dark:group-hover:text-blue-400 transition-colors">
                   {visitorTitle(v, home)}

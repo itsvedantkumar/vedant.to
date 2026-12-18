@@ -640,6 +640,41 @@ test('Redis failing to record the owner’s address does not stop the sign-in', 
   assert.deepEqual(errors, ['analytics: owner address not recorded (Error)']);
 });
 
+test(
+  'a Redis that never answers holds the sign-in for at most a second',
+  { timeout: 5_000 },
+  async (t) => {
+    const device = newAuthenticator(1);
+    await enroll(device);
+    const original = fake.set.bind(fake);
+    t.mock.method(
+      fake,
+      'set',
+      async (key: string, value: never, opts?: { ex?: number }) =>
+        key.startsWith('visitors:owner-ip:')
+          ? new Promise<never>(() => {})
+          : original(key, value, opts)
+    );
+    const errors: string[] = [];
+    t.mock.method(console, 'error', (line: string) => errors.push(line));
+
+    const started = performance.now();
+    const res = await withEnv({ NODE_ENV: 'production', VERCEL_ENV: 'production' }, () =>
+      loginFrom(device, 2, {
+        origin: ADMIN_URL,
+        host: ADMIN_HOST,
+        rpId: SITE_HOST,
+        ip: OWNER_IP,
+      })
+    );
+    const took = performance.now() - started;
+    assert.ok(took < 2_000, `sign-in took ${Math.round(took)} ms`);
+    assert.equal(res.status, 200, `login refused: ${res.status}`);
+    assert.ok(setCookies(res).get('ks_session'), 'login set no session');
+    assert.deepEqual(errors, ['analytics: owner address not recorded (timeout)']);
+  }
+);
+
 test('a refused sign-in on the admin host sets no owner cookie', async () => {
   const device = newAuthenticator(1);
   await enroll(device);

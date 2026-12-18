@@ -15,7 +15,13 @@ import {
 import { FOCUS_RING } from '@/lib/styles';
 import type { AnalyticsRange } from '@/lib/validation';
 import type { Visitor } from '@/lib/visitors/census';
-import { viewOf, type Group, type GroupDim, type View } from '@/lib/visitors/labels';
+import {
+  placeOf,
+  viewOf,
+  type Group,
+  type GroupDim,
+  type View,
+} from '@/lib/visitors/labels';
 import { Donut, FlowChart, WorldMap } from './charts';
 import { LiveCard } from './live-card';
 import { TrendCard, type PeriodWords } from './trend-card';
@@ -336,8 +342,12 @@ export function AnalyticsReport({
         </Card>
         <Card title="where they are" span={8}>
           {settled(view, (value) => {
+            // The shown place: only a known city reaches the top cities.
             const places = mapPlaces(
-              value.rows.map((v) => [v.countryCode, v.country, v.city, 1])
+              value.rows.map((v) => {
+                const at = placeOf(v);
+                return [at.countryCode, at.country, at.city, 1];
+              })
             );
             return places.countries.length === 0 ? (
               <Empty />
