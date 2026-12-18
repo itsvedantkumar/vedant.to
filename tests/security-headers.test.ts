@@ -5,7 +5,7 @@ import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import nextConfig from '../next.config.mjs';
-import { DIARY_HOST, SITE_HOST } from '@/lib/constants';
+import { ADMIN_HOST, DIARY_HOST, SITE_HOST } from '@/lib/constants';
 
 const require = createRequire(import.meta.url);
 const { default: loadCustomRoutes } = require('next/dist/lib/load-custom-routes.js');
@@ -129,8 +129,79 @@ test('production redirects stray hosts to the site, never the site or the diary'
   assert.ok(hostRule, 'production host redirect');
   assert.equal(applies(hostRule, '/', SITE_HOST), false);
   assert.equal(applies(hostRule, '/', DIARY_HOST), false);
+  assert.equal(applies(hostRule, '/', ADMIN_HOST), false);
   assert.equal(applies(hostRule, '/', 'x.vercel.app'), true);
   assert.equal(applies(hostRule, '/', `x${DIARY_HOST}`), true);
+  assert.equal(applies(hostRule, '/', `x${ADMIN_HOST}`), true);
+});
+
+test('the admin host gets its own static set and no static CSP', async () => {
+  for (const path of [
+    '/',
+    '/dashboard',
+    '/keystatic',
+    '/auth/keystatic',
+    '/robots.txt',
+    '/_next/static/chunks/a.js',
+  ]) {
+    const headers = await headersFor(path, ADMIN_HOST);
+    assert.equal(headers.get('x-robots-tag'), 'noindex, nofollow', path);
+    assert.equal(headers.get('referrer-policy'), 'same-origin', path);
+    assert.equal(headers.get('x-frame-options'), 'SAMEORIGIN', path);
+    assert.equal(headers.get('x-content-type-options'), 'nosniff', path);
+    assert.equal(headers.get('cross-origin-opener-policy'), 'same-origin', path);
+    assert.equal(headers.get('permissions-policy'), SITE_PERMISSIONS, path);
+    // proxy.ts owns the admin host's CSP; a second one would break the nonce.
+    assert.equal(headers.get('content-security-policy'), undefined, path);
+  }
+});
+
+test('the dashboard gets its CSP from proxy.ts, never the static public one', async () => {
+  for (const host of [SITE_HOST, 'example.test']) {
+    for (const path of [
+      '/dashboard',
+      '/dashboard/writings/x',
+      '/api/dashboard/writings',
+    ]) {
+      const headers = await headersFor(path, host);
+      assert.equal(headers.get('content-security-policy'), undefined, `${host}${path}`);
+      assert.equal(headers.get('x-frame-options'), 'DENY', `${host}${path}`);
+      assert.equal(headers.get('permissions-policy'), SITE_PERMISSIONS, `${host}${path}`);
+    }
+  }
+  // Pages that merely start with the word keep the public policy.
+  assert.match(
+    (await headersFor('/dashboards', SITE_HOST)).get('content-security-policy') ?? '',
+    /default-src 'self'/
+  );
+});
+
+test('on the admin host, and only there, `/` is the dashboard before any file route', async () => {
+  const { rewrites } = await loadCustomRoutes({ ...nextConfig });
+  const before: RewriteRoute[] = rewrites.beforeFiles.map((r: object) =>
+    buildCustomRoute('rewrite', r, '', false)
+  );
+  const home = before.filter((r) => r.destination === '/dashboard');
+  assert.equal(home.length, 1);
+  assert.equal(applies(home[0], '/', ADMIN_HOST), true);
+  assert.equal(applies(home[0], '/blog', ADMIN_HOST), false);
+  for (const host of [SITE_HOST, DIARY_HOST, `x${ADMIN_HOST}`, 'localhost:3000']) {
+    assert.equal(applies(home[0], '/', host), false, host);
+  }
+});
+
+test('the PostHog proxy does not exist on the admin host', async () => {
+  const { rewrites } = await loadCustomRoutes({ ...nextConfig });
+  const ingest = [...rewrites.beforeFiles, ...rewrites.afterFiles, ...rewrites.fallback]
+    .map((r: object) => buildCustomRoute('rewrite', r, '', false) as CustomRoute)
+    .filter((r) => r.source.startsWith('/ingest'));
+  for (const path of ['/ingest/e', '/ingest/static/array.js']) {
+    assert.equal(
+      ingest.some((r) => applies(r, path, ADMIN_HOST)),
+      false,
+      path
+    );
+  }
 });
 
 test('the PostHog proxy does not exist on the diary host', async () => {

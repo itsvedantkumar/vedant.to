@@ -12,7 +12,20 @@ const {
   SOCIAL_LINKS,
   DIARY_URL,
   DIARY_HOST,
+  ADMIN_URL,
+  ADMIN_HOST,
 } = await import('@/lib/constants');
+
+test('site-config: the admin host is an https subdomain of the site', () => {
+  const url = new URL(ADMIN_URL);
+  assert.equal(url.protocol, 'https:');
+  assert.equal(url.origin, ADMIN_URL, 'ADMIN_URL is a bare origin, no trailing slash');
+  assert.equal(ADMIN_HOST, url.host);
+  // CMS passkeys are bound to the site's relying party, which only a subdomain shares.
+  assert.ok(ADMIN_HOST.endsWith(`.${SITE_HOST}`), ADMIN_HOST);
+  // proxy.ts's matcher spells the label, `admin\..+`, as a literal.
+  assert.match(ADMIN_HOST, /^admin\./);
+});
 
 test('site-config: SITE_URL has no trailing slash', () => {
   assert.ok(!SITE_URL.endsWith('/'), `SITE_URL must not end with /: ${SITE_URL}`);

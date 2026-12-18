@@ -11,15 +11,28 @@ Exactly two credentials exist:
 2. **The `x-enroll-token` header**, accepted only while `KEYSTATIC_ENROLL_TOKEN` is set on
    Vercel. It enrolls and removes passkeys. It never opens the CMS and never mints a session.
 
+## Where it lives
+
+In production the CMS, its login and the dashboard live on the admin host,
+`admin.<your-domain>` (`site.config.mjs` `adminUrl`, [admin.md](admin.md)). On the site host
+`/keystatic*`, `/auth/keystatic*` and `/dashboard*` answer 308 to the same path on the admin
+host, and `/api/keystatic*`, `/api/auth/*` and `/api/dashboard/*` answer 404. Passkeys keep
+the site's host as their rpID, which the admin subdomain may claim, so devices enrolled before
+the move still work; the only accepted WebAuthn origin in production is the admin origin, and
+`checkOrigin` accepts exactly the site origin and the admin origin. Previews and local dev have
+no admin host: everything below is served by path on their own host.
+
 ## Request flow
 
-`proxy.ts` gates everything under `/keystatic` and `/api/keystatic`, and nothing else:
+`proxy.ts` gates everything under `/keystatic`, `/dashboard`, `/api/keystatic` and
+`/api/dashboard`, plus `/` on the admin host (which is the dashboard home), and nothing else:
 
 1. **Missing `KEYSTATIC_SESSION_SECRET`** → 503 for everyone.
 2. **Valid passkey session** → allowed through, with a per-request CSP nonce.
 3. **Otherwise** → a page load (GET or HEAD with `Sec-Fetch-Mode: navigate` or an HTML
    `Accept`) gets 307 to `/auth/keystatic?next=<path>`; anything else gets 401 JSON. Both carry
-   `Cache-Control: no-store`.
+   `Cache-Control: no-store`. After login, `safeNext` returns only to `/dashboard*`,
+   `/keystatic*` or the diary setup page, and falls back to `/dashboard`.
 
 The proxy makes no network call. A request without a session carries no credential the proxy
 accepts, so there is nothing to rate limit. `app/api/keystatic/[...params]/route.ts` checks
@@ -117,19 +130,20 @@ attacker-hosted page on it.
 `.next/server/middleware-manifest.json` is **empty** after a build, because proxy compiles to
 the Node server rather than the edge server. Look in
 `.next/server/functions-config-manifest.json`, under `/_middleware`, which carries
-`runtime: nodejs` and the four matchers.
+`runtime: nodejs` and its matchers.
 
 Better, check the running site:
 
 ```
-curl -sI https://vedant.to/keystatic                     # 401, cache-control: no-store
-curl -sI -H 'Accept: text/html' https://vedant.to/keystatic
-                                                          # 307 -> /auth/keystatic?next=%2Fkeystatic
-curl -s https://vedant.to/api/keystatic/x                # 401 {"error":"unauthorized"}
+curl -sI https://admin.<your-domain>/keystatic           # 401, cache-control: no-store
+curl -sI -H 'Accept: text/html' https://admin.<your-domain>/
+                                                          # 307 -> /auth/keystatic?next=%2Fdashboard
+curl -s https://admin.<your-domain>/api/keystatic/x      # 401 {"error":"unauthorized"}
+curl -sI https://<your-domain>/keystatic                 # 308 -> https://admin.<your-domain>/keystatic
 ```
 
-A 200 from any of those means the gate is not doing its job. No response carries
-`WWW-Authenticate`.
+A 200 from any of the admin-host requests means the gate is not doing its job. No response
+carries `WWW-Authenticate`.
 
 The diary ([docs/diary.md](diary.md)) has its own passkeys (registered for the diary host,
 never these) and its own session:
@@ -171,7 +185,8 @@ replayed even under concurrent requests.
 
 ## Enrolling a device
 
-With a passkey: unlock at `/auth/keystatic`, go to `/auth/keystatic/enroll`, add the device.
+With a passkey: unlock at `/auth/keystatic` on the admin host, go to `/auth/keystatic/enroll`,
+add the device.
 
 ## Recovery runbook (first device, or every device lost)
 
@@ -193,9 +208,10 @@ Logging out revokes every session. If a leaked cookie must die without logging i
   fires for hardware keys. iCloud Keychain and Google Password Manager passkeys always report
   `signCount: 0`. Treat it as a signal, not a control.
 - **Preview deploys are a separate credential namespace.** Passkeys enrolled on a
-  `*.vercel.app` preview have that rpID and will not work on `vedant.to`, and the reverse. A
-  preview needs its own enrollment with the token.
-- **Origin comparison is a literal string match.** If `www.vedant.to` is ever served, it must
-  be added to the `origins` array in `lib/webauthn/config.ts`.
+  `*.vercel.app` preview have that rpID and will not work on the admin host, and the reverse.
+  A preview needs its own enrollment with the token.
+- **Origin comparison is a literal string match.** Production accepts the admin origin only;
+  any other host that must sign in has to be added to the `origins` array in
+  `lib/webauthn/config.ts`.
 - **Keep at least two passkeys enrolled.** With one, losing that device means the recovery
   runbook above.

@@ -9,7 +9,7 @@ import {
   syncSessionRecording,
   UNTRACKED_PREFIXES,
 } from '@/lib/analytics';
-import { DIARY_HOST, SITE_HOST } from '@/lib/constants';
+import { ADMIN_HOST, DIARY_HOST, SITE_HOST } from '@/lib/constants';
 
 test('public pages are tracked', () => {
   for (const p of ['/', '/blog', '/blog/some-post', '/daily/17-august-2026', '/quotes']) {
@@ -38,6 +38,17 @@ test('pathnameOf extracts the path from an absolute URL and rejects junk', () =>
   assert.equal(pathnameOf('not a url'), null);
   assert.equal(pathnameOf(undefined), null);
   assert.equal(pathnameOf(42), null);
+});
+
+test('the dashboard is never tracked', () => {
+  for (const p of ['/dashboard', '/dashboard/writings', '/dashboard/analytics']) {
+    assert.equal(isTrackedPath(p), false, p);
+  }
+});
+
+test('PostHog never starts on the admin host', () => {
+  const on = { key: 'phc_x', deployEnv: 'production', hostname: ADMIN_HOST };
+  assert.equal(shouldInitAnalytics(on), false);
 });
 
 test('the whisper form is never tracked', () => {

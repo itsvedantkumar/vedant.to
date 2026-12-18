@@ -9,7 +9,7 @@ import { SESSION_COOKIE, verifySession, type SessionPayload } from '@/lib/auth/s
 import { getTrustedIP } from '@/lib/request';
 import { limitStrict, makeRatelimit } from '@/lib/ratelimit';
 import { authEnv, isProduction, runtimeEnv } from '@/lib/env';
-import { SITE_ORIGIN_RE, SITE_URL, escapeRegExp } from '@/lib/constants';
+import { ADMIN_URL, SITE_ORIGIN_RE, SITE_URL, escapeRegExp } from '@/lib/constants';
 import { getSessionEpoch } from '@/lib/webauthn/store';
 
 type HeaderBag = { headers: { get(name: string): string | null } };
@@ -116,6 +116,11 @@ export function checkOrigin(req: HeaderBag): boolean {
   if (isProduction()) {
     // Exact origin only — a dangling CNAME on a subdomain would otherwise be a
     // valid CSRF origin for the admin API, since the allowlist is not a wildcard.
+    // The admin host (docs/admin.md) is named exactly for the same reason.
+    // On Vercel production every caller lives on the admin host (the site host
+    // answers /api/auth/* and /api/dashboard/* with 404), so the public site's
+    // origin is refused there: a page on it could otherwise force a sign-out.
+    if (runtimeEnv().VERCEL_ENV === 'production') return origin === ADMIN_URL;
     if (SITE_ORIGIN_RE.test(origin)) return true;
     // Preview deploys only. Accepting any *.vercel.app in production would
     // admit an attacker-hosted page on that shared domain.

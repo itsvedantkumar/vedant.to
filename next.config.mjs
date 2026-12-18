@@ -1,13 +1,21 @@
 import { DIARY_REFERRER, DIARY_ROBOTS, diaryHostPattern } from './lib/diary/headers.mjs';
 import { contentRedirectsIn } from './lib/legacy-redirects.mjs';
 import { escapeRegExp } from './scripts/regex.mjs';
-import { assetsHost, diaryHost, site, siteHost } from './site.config.mjs';
+import { adminHost, assetsHost, diaryHost, site, siteHost } from './site.config.mjs';
 
 // The diary's hosts (docs/diary.md). Its responses carry none of the public
 // site's static headers: proxy.ts gives them a nonce CSP and no-store, and the
 // last rule below adds the rest. Two CSP headers on one response would be
 // intersected by the browser and break the nonce policy.
 const DIARY_HOSTS = [{ type: 'host', value: diaryHostPattern(diaryHost) }];
+
+// The admin host (docs/admin.md), production only in effect: proxy.ts serves
+// it only there. Like the diary's, its CSP comes from proxy.ts, so none of the
+// rules that carry a static CSP or the public site's set may apply to it.
+const ADMIN_HOSTS = [{ type: 'host', value: escapeRegExp(adminHost) }];
+
+// Every host with its own header set, kept out of the public site's rules.
+const OWN_HEADER_HOSTS = [...DIARY_HOSTS, ...ADMIN_HOSTS];
 
 const isProd = process.env.NODE_ENV === 'production';
 
@@ -19,8 +27,8 @@ const DEV_EVAL = isProd ? '' : " 'unsafe-eval'";
 // CSP for every public route. Static: it takes no per-request input, so it
 // belongs in a build-time header rather than in the proxy, where producing it
 // cost a function invocation on every page view, feed fetch and image request.
-// /keystatic and /api/keystatic are excluded here and get a nonce-based policy
-// from proxy.ts instead — two CSP headers on one response would be
+// /keystatic, /dashboard and their APIs are excluded here and get a nonce-based
+// policy from proxy.ts instead — two CSP headers on one response would be
 // intersected by the browser and break the CMS.
 const PUBLIC_CSP = [
   "default-src 'self'",
@@ -78,10 +86,12 @@ export default {
         ? [
             {
               source: '/:path*',
-              // The diary is its own production host, not a stray alias.
+              // The diary and the admin host are their own production hosts,
+              // not stray aliases.
               missing: [
                 { type: 'host', value: escapeRegExp(siteHost) },
                 { type: 'host', value: escapeRegExp(diaryHost) },
+                ...ADMIN_HOSTS,
               ],
               destination: `${site.url}/:path*`,
               permanent: true,
@@ -108,29 +118,32 @@ export default {
       // proxy rewrite as external whenever the URL the proxy sees differs
       // from the one the server resolves against (on Vercel builds it trusts
       // the Host header and https), and an external rewrite loses the host.
+      // The admin host's `/` is the dashboard home, the same way.
       beforeFiles: [
         { source: '/', has: DIARY_HOSTS, destination: '/diary' },
         { source: '/record', has: DIARY_HOSTS, destination: '/diary/record' },
+        { source: '/', has: ADMIN_HOSTS, destination: '/dashboard' },
       ],
       afterFiles: [
         {
           source: '/ingest/static/:path*',
           destination: 'https://us-assets.i.posthog.com/static/:path*',
-          // PostHog never loads on the diary; its proxy does not exist there.
-          missing: DIARY_HOSTS,
+          // PostHog never loads on the diary or the admin host; its proxy
+          // does not exist there.
+          missing: OWN_HEADER_HOSTS,
         },
         {
           source: '/ingest/:path*',
           destination: 'https://us.i.posthog.com/:path*',
-          missing: DIARY_HOSTS,
+          missing: OWN_HEADER_HOSTS,
         },
       ],
     };
   },
   async headers() {
-    // Public CSP is the static PUBLIC_CSP above. Only /keystatic and
-    // /api/keystatic get a per-request policy, from proxy.ts, because
-    // theirs carries a nonce (that route is force-dynamic, so a fresh nonce
+    // Public CSP is the static PUBLIC_CSP above. Only /keystatic, /dashboard
+    // and their APIs get a per-request policy, from proxy.ts, because
+    // theirs carries a nonce (those routes are force-dynamic, so a fresh nonce
     // every request is safe). Public routes stay on 'unsafe-inline' because
     // they're statically prerendered and a nonce baked into static HTML at
     // build time would never match a later request's — that was tried and
@@ -140,12 +153,12 @@ export default {
       {
         // Same exclusions the proxy's matcher used to carry, so the set of
         // responses that carry a public CSP is unchanged: build output, the
-        // favicon, /images and /.well-known never had one, and the two
-        // keystatic prefixes get theirs from proxy.ts.
+        // favicon, /images and /.well-known never had one, and the keystatic
+        // and dashboard prefixes get theirs from proxy.ts.
         source:
-          '/((?!_next/static|_next/image|favicon\\.ico|images/|\\.well-known/|keystatic|api/keystatic).*)',
+          '/((?!_next/static|_next/image|favicon\\.ico|images/|\\.well-known/|keystatic|api/keystatic|dashboard(?:/|$)|api/dashboard(?:/|$)).*)',
         headers: [{ key: 'Content-Security-Policy', value: PUBLIC_CSP }],
-        missing: DIARY_HOSTS,
+        missing: OWN_HEADER_HOSTS,
       },
       {
         source: '/keystatic(.*)',
@@ -157,9 +170,10 @@ export default {
           { key: 'Permissions-Policy', value: PERMISSIONS_POLICY },
           ...HSTS,
         ],
-        missing: DIARY_HOSTS,
+        missing: OWN_HEADER_HOSTS,
       },
       {
+        // The dashboard falls under this rule too: it is never framed, so DENY.
         source: '/((?!keystatic).*)',
         headers: [
           { key: 'X-Content-Type-Options', value: 'nosniff' },
@@ -169,7 +183,22 @@ export default {
           { key: 'Permissions-Policy', value: PERMISSIONS_POLICY },
           ...HSTS,
         ],
-        missing: DIARY_HOSTS,
+        missing: OWN_HEADER_HOSTS,
+      },
+      {
+        // The admin host: off the record, framed only by itself (Keystatic),
+        // and it tells no other site which admin page a link came from.
+        source: '/:path*',
+        has: ADMIN_HOSTS,
+        headers: [
+          { key: 'X-Robots-Tag', value: 'noindex, nofollow' },
+          { key: 'X-Content-Type-Options', value: 'nosniff' },
+          { key: 'X-Frame-Options', value: 'SAMEORIGIN' },
+          { key: 'Cross-Origin-Opener-Policy', value: 'same-origin' },
+          { key: 'Referrer-Policy', value: 'same-origin' },
+          { key: 'Permissions-Policy', value: PERMISSIONS_POLICY },
+          ...HSTS,
+        ],
       },
       {
         source: '/:path*',

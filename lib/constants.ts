@@ -1,7 +1,7 @@
 // Derived from site.config.mjs, the one file a fork edits. Keep this module
 // free of literals: `npm run check` (scripts/check-identity.mjs) fails the
 // build if the owner's name, domain or handles appear anywhere else.
-import { diaryHost, site, siteHost } from '@/site.config.mjs';
+import { adminHost, diaryHost, site, siteHost } from '@/site.config.mjs';
 
 export const SITE_URL = site.url;
 export const SITE_HOST = siteHost;
@@ -9,6 +9,8 @@ export const ASSETS_URL = site.assetsUrl;
 export const LEGACY_URL = site.legacyUrl;
 export const DIARY_URL = site.diaryUrl;
 export const DIARY_HOST = diaryHost;
+export const ADMIN_URL = site.adminUrl;
+export const ADMIN_HOST = adminHost;
 export const SITE_NAME = site.name;
 export const AUTHOR = site.author;
 export const SITE_DESCRIPTION = site.description;

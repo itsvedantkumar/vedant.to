@@ -6,7 +6,7 @@
 
 import { redis } from '@/lib/redis';
 import { authEnv, runtimeEnv } from '@/lib/env';
-import { DIARY_HOST, SITE_HOST, SITE_NAME } from '@/lib/constants';
+import { ADMIN_URL, DIARY_HOST, SITE_HOST, SITE_NAME } from '@/lib/constants';
 import { DIARY_DEV_HOST } from '@/lib/diary/headers.mjs';
 import { diaryOrigin } from '@/lib/diary/host';
 
@@ -47,8 +47,11 @@ export function getRelyingParty(req: {
 
   const { VERCEL_ENV, VERCEL_URL } = runtimeEnv();
 
+  // Production signs in on the admin host alone (docs/admin.md). The rpID stays
+  // the site's, which the admin subdomain may claim, so passkeys enrolled
+  // before the move keep working.
   if (VERCEL_ENV === 'production') {
-    return { rpID: PROD_RP_ID, rpName, origins: [`https://${PROD_RP_ID}`] };
+    return { rpID: PROD_RP_ID, rpName, origins: [ADMIN_URL] };
   }
 
   if (VERCEL_ENV === 'preview') {

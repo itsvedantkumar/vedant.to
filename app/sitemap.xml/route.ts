@@ -6,8 +6,9 @@ import { SITE_URL } from '@/lib/constants';
 export const dynamic = 'force-static';
 
 // 'keystatic' covers both /keystatic and /auth/keystatic — matched at any depth.
+// 'dashboard' is the private back office (docs/admin.md).
 // Only page files become routes, and `_`-prefixed folders are skipped below.
-const EXCLUDED = new Set(['api', 'keystatic', 'whisper', 'diary']);
+const EXCLUDED = new Set(['api', 'keystatic', 'whisper', 'diary', 'dashboard']);
 
 const PAGE_FILE = /^page\.(tsx|ts|jsx|js)$/;
 const isRouteGroup = (name: string) => name.startsWith('(') && name.endsWith(')');

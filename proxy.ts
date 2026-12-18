@@ -1,9 +1,11 @@
 // Next 16 renamed the middleware.ts file convention to proxy.ts; this is that file.
 import { NextRequest, NextResponse } from 'next/server';
+import { isAdminHost } from '@/lib/admin/host';
 import { SESSION_COOKIE, verifySession } from '@/lib/auth/session';
+import { ADMIN_URL } from '@/lib/constants';
 import { DIARY_REFERRER, DIARY_ROBOTS } from '@/lib/diary/headers.mjs';
 import { isDiaryHost } from '@/lib/diary/host';
-import { authEnv, isProduction, r2Env } from '@/lib/env';
+import { authEnv, isProduction, r2Env, runtimeEnv } from '@/lib/env';
 
 // The gate decides on the session cookie alone: an HMAC check, no network. A
 // request without a valid passkey session carries no credential the gate
@@ -20,14 +22,15 @@ const IS_PROD = isProduction();
 const DEV_EVAL = IS_PROD ? '' : " 'unsafe-eval'";
 
 /**
- * CSP for /keystatic and /api/keystatic. Public routes get theirs statically
+ * CSP for the gated paths (GATED_PATH) and every admin-host response. Public
+ * routes get theirs statically
  * from next.config.mjs: that policy takes no per-request input, so emitting it
  * here would put an edge invocation on every page view to produce a constant
  * string. The two are deliberately different — this one trusts GitHub's API and
  * avatars because the CMS talks to them, and the public one must not.
  *
- * Nonce-based script-src works here because /keystatic is force-dynamic
- * (app/keystatic/layout.tsx), so every request gets a fresh nonce matching what
+ * Nonce-based script-src works here because /keystatic and /dashboard are
+ * force-dynamic (their layout.tsx), so every request gets a fresh nonce matching what
  * was just rendered. Public routes are statically prerendered, so a nonce baked
  * in at build time could never match a later request — which is why they stay
  * on 'unsafe-inline'.
@@ -131,8 +134,78 @@ function diaryProxy(req: NextRequest): NextResponse {
   return res;
 }
 
-/** What the four CMS entries of the matcher below cover. */
-const CMS_PATH = /^\/(?:api\/)?keystatic(?:\/|$)/;
+/** The paths behind the passkey session: the editor and the dashboard, pages and APIs. */
+const GATED_PATH = /^\/(?:api\/)?(?:keystatic|dashboard)(?:\/|$)/;
+
+/** Paths on the admin host that go through ungated: the login and its API, and assets. */
+const ADMIN_PASSTHROUGH =
+  /^\/(?:auth\/keystatic(?:\/|$)|api\/auth\/|_next\/|images\/|icon\.png$|apple-icon\.png$|favicon\.ico$)/;
+
+/** What the admin host's own robots header and robots.txt say: nothing here is for crawlers. */
+const ADMIN_ROBOTS = 'noindex, nofollow';
+
+/** Pages that live on the admin host in production; the site host sends them there. */
+const MOVED_PAGE = /^\/(?:keystatic|auth\/keystatic|dashboard)(?:\/|$)/;
+
+/** Their APIs: on the site host in production they do not exist. */
+const MOVED_API = /^\/api\/(?:keystatic|auth|dashboard)(?:\/|$)/;
+
+/**
+ * The admin host (docs/admin.md), production only. `/` is the dashboard home,
+ * which next.config.mjs rewrites `/` to on this host; the editor and the
+ * dashboard are gated; the login, its API and assets pass through; every
+ * other path, the public site and the PostHog proxy included, is a 404 here.
+ * Every response is off the record and carries this proxy's CSP, never the
+ * public one.
+ */
+async function adminProxy(req: NextRequest): Promise<NextResponse> {
+  const { pathname } = req.nextUrl;
+  let res: NextResponse;
+  if (pathname === '/') {
+    res = await gate(req, '/dashboard');
+  } else if (GATED_PATH.test(pathname)) {
+    res = await gate(req, pathname);
+  } else if (
+    pathname === '/robots.txt' &&
+    (req.method === 'GET' || req.method === 'HEAD')
+  ) {
+    res = new NextResponse('User-agent: *\nDisallow: /\n', {
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+    });
+  } else if (ADMIN_PASSTHROUGH.test(pathname)) {
+    res = NextResponse.next();
+  } else {
+    res = new NextResponse('not found', { status: 404 });
+  }
+  if (!res.headers.has('Content-Security-Policy')) {
+    res.headers.set('Content-Security-Policy', buildCSP());
+  }
+  res.headers.set('Cache-Control', 'no-store');
+  res.headers.set('X-Robots-Tag', ADMIN_ROBOTS);
+  return res;
+}
+
+/**
+ * The site host (any host but the diary's and the admin's) in production: the
+ * editor, its login and the dashboard moved to the admin host. Pages get a
+ * 308 to the same path there; APIs are 404 so nothing on the public origin
+ * can still mint or use a session. Null for every other path. Never cached,
+ * so a rollback of the move cannot strand a browser in a redirect loop.
+ */
+function moved(req: NextRequest): NextResponse | null {
+  const { pathname, search } = req.nextUrl;
+  if (MOVED_PAGE.test(pathname)) {
+    const res = NextResponse.redirect(`${ADMIN_URL}${pathname}${search}`, 308);
+    res.headers.set('Cache-Control', 'no-store');
+    return res;
+  }
+  if (MOVED_API.test(pathname)) {
+    return deny(404, JSON.stringify({ error: 'not found' }), {
+      'Content-Type': 'application/json',
+    });
+  }
+  return null;
+}
 
 /**
  * Allows the request through to the actual Keystatic route render. The nonce
@@ -175,11 +248,26 @@ function isNavigation(req: NextRequest): boolean {
 }
 
 export async function proxy(req: NextRequest): Promise<NextResponse> {
-  if (isDiaryHost(req.headers.get('host'))) return diaryProxy(req);
-  // The diary matcher below names a host pattern, not the exact host, so a
-  // look-alike host can land here on any path; the gate is for the CMS only.
-  if (!CMS_PATH.test(req.nextUrl.pathname)) return NextResponse.next();
+  const host = req.headers.get('host');
+  if (isDiaryHost(host)) return diaryProxy(req);
+  if (isAdminHost(host)) return adminProxy(req);
+  if (runtimeEnv().VERCEL_ENV === 'production') {
+    const res = moved(req);
+    if (res) return res;
+  }
+  // The host matchers below name a host pattern, not the exact host, so a
+  // look-alike host can land here on any path; the gate is for GATED_PATH only.
+  const { pathname } = req.nextUrl;
+  if (!GATED_PATH.test(pathname)) return NextResponse.next();
+  return gate(req, pathname);
+}
 
+/**
+ * The passkey gate: a valid session passes with a nonce CSP; a page load
+ * without one goes to the login page, which returns to `nextPath` (plus this
+ * request's query); any other request gets a status it can act on.
+ */
+async function gate(req: NextRequest, nextPath: string): Promise<NextResponse> {
   const secret = authEnv().KEYSTATIC_SESSION_SECRET;
 
   // Fail closed: a gate that cannot verify a session denies everyone.
@@ -190,10 +278,9 @@ export async function proxy(req: NextRequest): Promise<NextResponse> {
   }
 
   if (isNavigation(req)) {
-    const { pathname, search } = req.nextUrl;
     const url = req.nextUrl.clone();
     url.pathname = LOGIN_PATH;
-    url.search = `?next=${encodeURIComponent(pathname + search)}`;
+    url.search = `?next=${encodeURIComponent(nextPath + req.nextUrl.search)}`;
     const res = NextResponse.redirect(url, 307);
     res.headers.set('Content-Security-Policy', buildCSP());
     res.headers.set('Cache-Control', 'no-store');
@@ -217,12 +304,25 @@ export const config = {
     '/keystatic/:path*',
     '/api/keystatic',
     '/api/keystatic/:path*',
+    '/dashboard',
+    '/dashboard/:path*',
+    '/api/dashboard/:path*',
+    // Not gated: matched so production can move them to the admin host.
+    '/auth/keystatic',
+    '/auth/keystatic/:path*',
+    '/api/auth/:path*',
     // The diary host (site.config.mjs diaryUrl), every path but build output.
     // A literal because Next reads matchers statically; isDiaryHost() decides
-    // exactly, and anything else that matched passes untouched (CMS_PATH).
+    // exactly, and anything else that matched passes untouched (GATED_PATH).
     {
       source: '/((?!_next/static|_next/image).*)',
       has: [{ type: 'host', value: 'diary\\..+' }],
+    },
+    // The admin host (site.config.mjs adminUrl), the same way: isAdminHost()
+    // decides exactly.
+    {
+      source: '/((?!_next/static|_next/image).*)',
+      has: [{ type: 'host', value: 'admin\\..+' }],
     },
   ],
 };
