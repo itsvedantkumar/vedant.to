@@ -3,7 +3,7 @@
 // words. viewOf picks who a page counts: current people, the owner's own
 // visitors only when asked for.
 import { CHANNELS, siteLabel, type LabelCount } from '@/lib/posthog/query';
-import type { Depth, Loyalty, Reading, Visitor } from '@/lib/visitors/census';
+import type { Depth, Facts, Loyalty, Reading, Visitor } from '@/lib/visitors/census';
 import type { NetworkKind } from '@/lib/visitors/network';
 
 export type GroupDim = 'loyalty' | 'reads' | 'depth' | 'network';
@@ -133,16 +133,57 @@ function valueOf(visitor: Visitor, dim: GroupDim): string {
   return visitor[dim];
 }
 
-/** What kind of device, in plain words. */
-export function deviceWords(
-  visitor: Pick<Visitor, 'device' | 'os' | 'deviceType'>
-): string {
-  const { device, os, deviceType } = visitor;
-  if (device === 'iPhone' || (os === 'iOS' && deviceType === 'Mobile')) return 'iphone';
+/**
+ * iPhone models by screen size in CSS pixels, portrait (narrow × tall). Safari
+ * never reports the model, so the screen size is the most precise signal there
+ * is: models that share a size are all named.
+ */
+export const IPHONE_SCREENS: Readonly<Record<string, string>> = {
+  '402x874': 'iphone 16 pro / 17 / 17 pro',
+  '440x956': 'iphone 16 pro max / 17 pro max',
+  '420x912': 'iphone air',
+  '393x852': 'iphone 14 pro / 15 / 15 pro / 16',
+  '430x932': 'iphone 14 pro max / 15 plus / 15 pro max / 16 plus',
+  '390x844': 'iphone 12 / 12 pro / 13 / 13 pro / 14 / 16e',
+  '428x926': 'iphone 12 pro max / 13 pro max / 14 plus',
+  '375x812': 'iphone x / xs / 11 pro / 12 mini / 13 mini',
+  '414x896': 'iphone xr / xs max / 11 / 11 pro max',
+  '375x667': 'iphone se / 6s / 7 / 8',
+  '414x736': 'iphone 6s plus / 7 plus / 8 plus',
+  '320x568': 'iphone se (1st) / 5s',
+};
+
+/** An Apple chip in a WebGL renderer string; Safari says only `Apple GPU`. */
+const APPLE_CHIP = /Apple (M\d+(?: (?:Pro|Max|Ultra))?)/;
+
+type DeviceSource = Pick<
+  Visitor,
+  'device' | 'os' | 'deviceType' | 'screenWidth' | 'screenHeight'
+> & { facts: Pick<Facts, 'model' | 'gpu' | 'touchPoints'> };
+
+/**
+ * What kind of device, as precisely as the browser lets on: an iPhone by its
+ * screen size, a Mac by its chip when the GPU string names it, an Android
+ * device by the model its browser reports.
+ */
+export function deviceWords(visitor: DeviceSource): string {
+  const { device, os, deviceType, facts, screenWidth: w, screenHeight: h } = visitor;
+  if (device === 'iPhone' || (os === 'iOS' && deviceType === 'Mobile')) {
+    const size = w && h ? `${Math.min(w, h)}x${Math.max(w, h)}` : '';
+    return IPHONE_SCREENS[size] ?? 'iphone';
+  }
   if (device === 'iPad' || (os === 'iOS' && deviceType === 'Tablet')) return 'ipad';
-  if (os === 'Android' && deviceType === 'Mobile') return 'android phone';
-  if (os === 'Android' && deviceType === 'Tablet') return 'android tablet';
-  if (os === 'Mac OS X' || os === 'macOS') return 'mac';
+  const mac = os === 'Mac OS X' || os === 'macOS';
+  // iPadOS Safari reports itself as a Mac; a Mac has no touch screen.
+  if (mac && Number(facts.touchPoints) > 1) return 'ipad';
+  if (os === 'Android' && (deviceType === 'Mobile' || deviceType === 'Tablet')) {
+    const words = deviceType === 'Mobile' ? 'android phone' : 'android tablet';
+    return facts.model ? `${words} (${facts.model.toLowerCase()})` : words;
+  }
+  if (mac) {
+    const chip = facts.gpu?.match(APPLE_CHIP);
+    return chip ? `mac (${chip[1].toLowerCase()})` : 'mac';
+  }
   if (os === 'Windows') return 'windows pc';
   if (os === 'Linux') return 'linux pc';
   if (os === 'Chrome OS' || os === 'ChromeOS') return 'chromebook';
@@ -152,12 +193,62 @@ export function deviceWords(
   return 'unknown device';
 }
 
+/**
+ * PostHog's GeoIP city counts only within this many km. Its own radius is 200
+ * to 500 km on Indian mobile data, where its cities matched another database
+ * for none of the visitors checked.
+ */
+export const CITY_RADIUS_KM = 50;
+
+/** Where a visitor is, as far as it is known: `city` null when it is not. */
+export type Place = {
+  city: string | null;
+  region: string | null;
+  country: string | null;
+  countryCode: string | null;
+};
+
+type PlaceSource = Pick<
+  Visitor,
+  'city' | 'region' | 'country' | 'countryCode' | 'placeRadiusKm' | 'network'
+>;
+
+/** proxycheck's district in brackets dropped: `Example City (Industrial Layout)` → `Example City`. */
+const cityName = (city: string | null): string | null =>
+  city?.replace(/\s*\(.*\)\s*$/, '').trim() || null;
+
+/**
+ * The place a visitor is shown at. proxycheck's place for the latest address
+ * when it has one (it named the right city where PostHog's GeoIP named another
+ * 500 km away); else PostHog's, its city only within `CITY_RADIUS_KM`. On
+ * mobile data the city is never known: both name the carrier's hub.
+ */
+export function placeOf(visitor: PlaceSource): Place {
+  const mobile = visitor.network?.kind === 'mobile';
+  const at = visitor.network?.place;
+  if (at) {
+    return {
+      city: mobile ? null : cityName(at.city),
+      region: at.region,
+      country: at.country,
+      countryCode: at.countryCode,
+    };
+  }
+  const radius = visitor.placeRadiusKm;
+  const near = radius !== null && radius <= CITY_RADIUS_KM;
+  return {
+    city: near && !mobile ? visitor.city : null,
+    region: visitor.region,
+    country: visitor.country,
+    countryCode: visitor.countryCode,
+  };
+}
+
 /** The most common country code among the rows: the one a place need not name. */
-export function homeCountryOf(
-  visitors: readonly Pick<Visitor, 'countryCode'>[]
-): string | null {
+export function homeCountryOf(visitors: readonly PlaceSource[]): string | null {
   const counts = new Map<string, number>();
-  for (const { countryCode } of visitors) {
+  for (const v of visitors) {
+    const { countryCode } = placeOf(v);
     if (countryCode) counts.set(countryCode, (counts.get(countryCode) ?? 0) + 1);
   }
   let best: string | null = null;
@@ -165,19 +256,166 @@ export function homeCountryOf(
   return best;
 }
 
-/** `city`, with `, <cc>` when abroad; else the country; else `somewhere`. */
-export function placeWords(
-  visitor: Pick<Visitor, 'city' | 'countryCode' | 'country'>,
-  homeCountry: string | null
-): string {
-  const { city, countryCode, country } = visitor;
-  if (city) {
-    const abroad = countryCode && countryCode !== homeCountry;
-    return abroad
-      ? `${city.toLowerCase()}, ${countryCode.toLowerCase()}`
-      : city.toLowerCase();
-  }
+/**
+ * The known city; else `<region>, city unknown`; with `, <cc>` either way when
+ * abroad. Without a region, the country; else `somewhere`.
+ */
+export function placeWords(visitor: PlaceSource, homeCountry: string | null): string {
+  const { city, region, country, countryCode } = placeOf(visitor);
+  const abroad =
+    countryCode && countryCode !== homeCountry ? `, ${countryCode.toLowerCase()}` : '';
+  if (city) return `${city.toLowerCase()}${abroad}`;
+  if (region) return `${region.toLowerCase()}, city unknown${abroad}`;
   return country ? country.toLowerCase() : 'somewhere';
+}
+
+// Kind, neutral words only: a visitor's name is shown beside what they read.
+const ADJECTIVES = [
+  'amber',
+  'bright',
+  'brisk',
+  'calm',
+  'candid',
+  'clever',
+  'cosy',
+  'curious',
+  'dapper',
+  'eager',
+  'early',
+  'easy',
+  'fair',
+  'fond',
+  'gentle',
+  'glad',
+  'golden',
+  'good',
+  'grand',
+  'happy',
+  'hardy',
+  'honest',
+  'humble',
+  'jolly',
+  'keen',
+  'kind',
+  'lively',
+  'loyal',
+  'lucky',
+  'mellow',
+  'merry',
+  'mild',
+  'modest',
+  'neat',
+  'nimble',
+  'noble',
+  'patient',
+  'plucky',
+  'polite',
+  'proud',
+  'quick',
+  'quiet',
+  'ready',
+  'rosy',
+  'shy',
+  'silver',
+  'sleek',
+  'snug',
+  'sober',
+  'steady',
+  'sunny',
+  'swift',
+  'tidy',
+  'tender',
+  'thrifty',
+  'true',
+  'warm',
+  'wise',
+  'witty',
+  'young',
+  'zesty',
+  'breezy',
+  'cheery',
+  'deft',
+] as const;
+
+const ANIMALS = [
+  'badger',
+  'bat',
+  'bear',
+  'beaver',
+  'bee',
+  'bison',
+  'crane',
+  'crow',
+  'deer',
+  'dolphin',
+  'dove',
+  'duck',
+  'eagle',
+  'egret',
+  'elk',
+  'falcon',
+  'finch',
+  'fox',
+  'frog',
+  'gecko',
+  'goat',
+  'goose',
+  'hare',
+  'hawk',
+  'heron',
+  'horse',
+  'ibis',
+  'koala',
+  'lark',
+  'lemur',
+  'lion',
+  'llama',
+  'lynx',
+  'magpie',
+  'marten',
+  'mole',
+  'moose',
+  'moth',
+  'newt',
+  'otter',
+  'owl',
+  'panda',
+  'parrot',
+  'pelican',
+  'puffin',
+  'quail',
+  'rabbit',
+  'raven',
+  'robin',
+  'seal',
+  'sparrow',
+  'squirrel',
+  'stork',
+  'swan',
+  'tiger',
+  'toad',
+  'turtle',
+  'walrus',
+  'whale',
+  'wolf',
+  'wombat',
+  'wren',
+  'yak',
+  'zebra',
+] as const;
+
+/**
+ * A short name for a visitor that stays the same on every load: FNV-1a of the
+ * PostHog id picks an adjective and an animal, e.g. `quiet-otter`. Not unique
+ * (4,096 names); the id beside it on the visitor's page is.
+ */
+export function visitorName(id: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < id.length; i++) {
+    hash ^= id.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return `${ADJECTIVES[hash % ADJECTIVES.length]}-${ANIMALS[(hash >>> 6) % ANIMALS.length]}`;
 }
 
 const MONTHS = [

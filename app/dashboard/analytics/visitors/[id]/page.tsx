@@ -9,7 +9,13 @@ import { posthogQueryEnv } from '@/lib/env';
 import { POSTHOG_APP_URL } from '@/lib/posthog/query';
 import { formatDuration } from '@/lib/posthog/format';
 import { fetchVisitor, type Step, type Visit, type Visitor } from '@/lib/visitors/census';
-import { deviceWords, networkKindWords, tagOf } from '@/lib/visitors/labels';
+import {
+  deviceWords,
+  networkKindWords,
+  placeOf,
+  tagOf,
+  visitorName,
+} from '@/lib/visitors/labels';
 import { visitorIdSchema } from '@/lib/validation';
 import { Card, NotConnected } from '@/components/dashboard/analytics/report';
 import { Empty, Failed, MUTED } from '@/components/dashboard/analytics/ui';
@@ -81,8 +87,44 @@ function gpuWords(raw: string): string {
 const joined = (parts: (string | number | null | undefined)[], by = ' · '): string =>
   parts.filter((p) => p !== null && p !== undefined && p !== '').join(by);
 
-/** What is known about a visitor, as `[term, words]`; unknown facts are left out. */
-function factsOf(v: Visitor, now: string): [string, string][] {
+const PLACE_NOTE =
+  'an internet address only points to an area; on mobile data it is usually the carrier’s hub, not the person.';
+
+/**
+ * The place shown (lib/visitors/labels.ts `placeOf`), then what each address
+ * database says as it says it, and a note on how far to trust them.
+ */
+function placeFact(v: Visitor): Fact {
+  const at = placeOf(v);
+  const country = at.country ?? at.countryCode;
+  const area = joined([at.region, country], ', ');
+  const notes: string[] = [];
+  const posthog = joined([v.city, v.region, v.country], ', ');
+  if (posthog) {
+    const radius =
+      v.placeRadiusKm === null ? '' : ` (within about ${Math.round(v.placeRadiusKm)} km)`;
+    notes.push(`posthog says: ${posthog}${radius}`.toLowerCase());
+  }
+  const said = v.network?.place;
+  const proxycheck = said
+    ? joined([said.city, said.region, said.country ?? said.countryCode], ', ')
+    : '';
+  if (proxycheck) notes.push(`proxycheck says: ${proxycheck}`.toLowerCase());
+  if (notes.length > 0) notes.push(PLACE_NOTE);
+  const words = at.city
+    ? joined([at.city, area], ', ')
+    : area
+      ? `${area} · city unknown`
+      : notes.length > 0
+        ? 'city unknown'
+        : '';
+  return { term: 'place', words: words.toLowerCase(), notes };
+}
+
+type Fact = { term: string; words: string | null; notes?: string[] };
+
+/** What is known about a visitor; unknown facts are left out. */
+function factsOf(v: Visitor, now: string): Fact[] {
   const screen =
     v.screenWidth && v.screenHeight ? `${v.screenWidth} × ${v.screenHeight}` : null;
   const network = v.network
@@ -93,42 +135,46 @@ function factsOf(v: Visitor, now: string): [string, string][] {
         v.network.org,
       ])
     : 'unknown';
-  const facts: [string, string | null][] = [
-    [
-      'device',
-      joined([
-        v.facts.model?.toLowerCase() ?? deviceWords(v),
+  const facts: Fact[] = [
+    {
+      term: 'device',
+      words: joined([
+        deviceWords(v),
         joined([v.os, v.osVersion], ' ').toLowerCase(),
         joined([v.browser, v.browserVersion], ' ').toLowerCase(),
       ]),
-    ],
-    [
-      'hardware',
-      joined([
+    },
+    {
+      term: 'hardware',
+      words: joined([
         v.facts.gpu && gpuWords(v.facts.gpu),
         v.facts.memoryGb && `${v.facts.memoryGb} gb`,
         screen,
       ]),
-    ],
-    ['place', joined([v.city, v.region, v.country], ', ').toLowerCase()],
-    ['network', network],
-    ['address', v.ip],
-    [
-      'language and clock',
-      joined([v.facts.languages ?? v.language, v.zone]).toLowerCase(),
-    ],
-    ['first seen', `${dayWords(v.firstSeen, now)}, came in ${v.sourceSite}`],
-    [
-      'visits',
-      joined([
+    },
+    placeFact(v),
+    { term: 'network', words: network },
+    { term: 'address', words: v.ip },
+    { term: 'id', words: v.id },
+    {
+      term: 'language and clock',
+      words: joined([v.facts.languages ?? v.language, v.zone]).toLowerCase(),
+    },
+    {
+      term: 'first seen',
+      words: `${dayWords(v.firstSeen, now)}, came in ${v.sourceSite}`,
+    },
+    {
+      term: 'visits',
+      words: joined([
         v.sessions > 1
           ? `${counted(v.sessions, 'visit')} on ${counted(v.days, 'day')}`
           : counted(v.sessions, 'visit'),
         counted(v.views, 'page'),
       ]),
-    ],
+    },
   ];
-  return facts.filter((f): f is [string, string] => Boolean(f[1]));
+  return facts.filter((f) => Boolean(f.words));
 }
 
 function StepItem({ step, titles }: { step: Step; titles: Map<string, string> }) {
@@ -259,23 +305,29 @@ export default async function VisitorPage({
     <div data-wide>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <h1 className={`min-w-0 break-words ${H1}`}>
-          {visitorTitle(visitor, visitor.countryCode)}
+          {visitorTitle(visitor, placeOf(visitor).countryCode)}
         </h1>
         {tag && (
           <span className={tagClass(tag === 'you' || tag === 'probably you')}>{tag}</span>
         )}
       </div>
-      {automated && <p className={`mt-1 text-sm ${MUTED}`}>{visitor.verdict.why}</p>}
+      <p className={`mt-1 text-sm ${MUTED}`}>{visitorName(visitor.id)}</p>
+      {automated && <p className={`text-sm ${MUTED}`}>{visitor.verdict.why}</p>}
       <div className="mt-6 grid grid-cols-1 gap-4 lg:grid-cols-12">
         <Card title="what we know" span={4}>
           <dl className="grid grid-cols-1 gap-x-5 text-sm sm:grid-cols-[max-content_1fr] sm:gap-y-2">
-            {factsOf(visitor, now).map(([term, words]) => (
+            {factsOf(visitor, now).map(({ term, words, notes }) => (
               <Fragment key={term}>
                 <dt className={`mt-2.5 text-xs first:mt-0 sm:mt-0 sm:text-sm ${MUTED}`}>
                   {term}
                 </dt>
                 <dd className="min-w-0 wrap-anywhere text-gray-800 dark:text-zinc-300">
                   {words}
+                  {notes?.map((note) => (
+                    <span key={note} className={`mt-1 block text-[13px] ${MUTED}`}>
+                      {note}
+                    </span>
+                  ))}
                 </dd>
               </Fragment>
             ))}

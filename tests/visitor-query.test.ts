@@ -21,12 +21,13 @@ const OWNER =
 
 const COLUMNS =
   "uniq($session_id), uniq(toDate(timestamp)), countIf(event = '$pageview'), countIf(event = '$autocapture'), argMax(properties.$ip, timestamp), argMax(properties.$geoip_city_name, timestamp), argMax(properties.$geoip_subdivision_1_name, timestamp), argMax(properties.$geoip_country_code, timestamp), argMax(properties.$geoip_country_name, timestamp), argMax(properties.$geoip_time_zone, timestamp), argMax(properties.$timezone, timestamp), argMax(properties.$device_type, timestamp), argMax(properties.$device, timestamp), argMax(properties.$os, timestamp), argMax(properties.$os_version, timestamp), argMax(properties.$browser, timestamp), argMax(toInt(properties.$browser_version), timestamp), argMax(properties.$browser_language, timestamp), argMax(properties.$screen_width, timestamp), argMax(properties.$screen_height, timestamp), argMax(properties.$webview_app, timestamp), argMax(properties.$virt_traffic_type, timestamp), argMax(properties.$virt_bot_name, timestamp), groupUniqArrayIf(40)(properties.$pathname, event = '$pageview'), " +
-  `groupUniqArrayIf(5)(properties.$ip, (properties.$ip, toDate(timestamp)) IN (${OWNER})), now()`;
+  `groupUniqArrayIf(5)(properties.$ip, (properties.$ip, toDate(timestamp)) IN (${OWNER})), ` +
+  'argMax(toFloat(properties.$geoip_accuracy_radius), timestamp), now()';
 
 const ACTIVITY = "event IN ('$pageview', '$pageleave', '$autocapture')";
 
 const PROFILE =
-  'toString(person.properties.$internal_or_test_user), person.properties.visitor_kind, person.properties.visitor_why, person.properties.visitor_mine, person.properties.visitor_loyalty, person.properties.visitor_reads, person.properties.visitor_depth, person.properties.visitor_source, person.properties.net_name, person.properties.net_kind, person.properties.net_asn, person.properties.net_org, person.properties.device_model, person.properties.device_platform_version, person.properties.device_arch, person.properties.device_gpu, person.properties.device_memory_gb, person.properties.device_cores, person.properties.languages, person.properties.connection';
+  'toString(person.properties.$internal_or_test_user), person.properties.visitor_kind, person.properties.visitor_why, person.properties.visitor_mine, person.properties.visitor_loyalty, person.properties.visitor_reads, person.properties.visitor_depth, person.properties.visitor_source, person.properties.net_name, person.properties.net_kind, person.properties.net_asn, person.properties.net_org, person.properties.device_model, person.properties.device_platform_version, person.properties.device_arch, person.properties.device_gpu, person.properties.device_memory_gb, person.properties.device_cores, person.properties.languages, person.properties.connection, person.properties.device_touch_points, person.properties.device_pixel_ratio';
 
 test('OWNER_DAYS: page views of browsers marked as the owner’s', () => {
   assert.equal(OWNER_DAYS, OWNER);

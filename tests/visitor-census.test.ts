@@ -100,7 +100,7 @@ type Seen = {
   shared?: string[];
 };
 
-/** One `seen` row, 30 columns, in the query's order. */
+/** One `seen` row, 31 columns, in the query's order. */
 function seenRow(s: Seen): unknown[] {
   return [
     s.id,
@@ -132,6 +132,7 @@ function seenRow(s: Seen): unknown[] {
     '',
     s.paths ?? ['/'],
     s.shared ?? [],
+    20,
     NOW,
   ];
 }
@@ -532,6 +533,70 @@ test('saveLabels: a 500 returns false without throwing; nothing to change asks n
   assert.equal(calls.batches.length, 1);
   assert.equal(await saveLabels({ ...census, visitors: [] }), true);
   assert.equal(calls.batches.length, 1);
+});
+
+const sentKeys = () => redis.sets.filter((s) => s.key.startsWith('visitors:sent:'));
+
+test('saveLabels: a second load inside PostHog’s delay does not send the same labels again', async (t) => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = 'phc_test_token';
+  const calls = mockServices(t, censusAnswers());
+  // The stored labels stay stale between the two loads, as they do for the
+  // few minutes PostHog takes to apply a $set.
+  const census = await takeCensus(ENV, '30d');
+  assert.equal(await saveLabels(census), true);
+  assert.equal(await saveLabels(census), true);
+  assert.equal(calls.batches.length, 1);
+  const sent = (calls.batches[0] as Batch).batch.length;
+  assert.equal(sentKeys().length, sent);
+  assert.ok(sentKeys().every((s) => s.ex === 7 * 86_400));
+});
+
+test('saveLabels: a label that changed since the last send is sent again', async (t) => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = 'phc_test_token';
+  const calls = mockServices(t, censusAnswers());
+  const census = await takeCensus(ENV, '30d');
+  assert.equal(await saveLabels(census), true);
+  const changed = {
+    ...census,
+    visitors: census.visitors.map((v) =>
+      v.id === 'reader' ? { ...v, depth: 'part' as const } : v
+    ),
+  };
+  assert.equal(await saveLabels(changed), true);
+  assert.equal(calls.batches.length, 2);
+  const { batch } = calls.batches[1] as Batch;
+  assert.deepEqual(
+    batch.map((b) => b.properties.distinct_id),
+    ['reader']
+  );
+  assert.equal(batch[0].properties.$set.visitor_depth, 'part');
+});
+
+test('saveLabels: a failed send leaves no memo, so the next load retries', async (t) => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = 'phc_test_token';
+  t.mock.method(console, 'error', () => {});
+  const calls = mockServices(t, censusAnswers(), 500);
+  const census = await takeCensus(ENV, '30d');
+  assert.equal(await saveLabels(census), false);
+  assert.equal(sentKeys().length, 0);
+  assert.equal(await saveLabels(census), false);
+  assert.equal(calls.batches.length, 2);
+});
+
+test('saveLabels: with Redis down it sends as before and logs only the error name', async (t) => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = 'phc_test_token';
+  const errors: string[] = [];
+  t.mock.method(console, 'error', (line: string) => errors.push(line));
+  const calls = mockServices(t, censusAnswers());
+  const census = await takeCensus(ENV, '30d');
+  redis.broken = true;
+  assert.equal(await saveLabels(census), true);
+  assert.equal(await saveLabels(census), true);
+  assert.equal(calls.batches.length, 2);
+  assert.ok(errors.includes('analytics: label memo not read (Error)'));
+  assert.ok(
+    errors.every((line) => !line.includes('reader') && !line.includes('redis down'))
+  );
 });
 
 // --- one visitor -----------------------------------------------------------------

@@ -322,3 +322,73 @@ test('hostile provider names are capped at 60 characters', async (t) => {
   const name = (await lookupNetworks([LINE])).get(LINE)?.name ?? '';
   assert.equal(name.length, 60);
 });
+
+/** proxycheck's `location` object, in its real shape. */
+const location = (city: string, region: string) => ({
+  continent_name: 'Asia',
+  continent_code: 'AS',
+  country_name: 'India',
+  country_code: 'IN',
+  region_name: region,
+  region_code: 'XX',
+  city_name: city,
+  postal_code: '000000',
+  latitude: 0,
+  longitude: 0,
+  timezone: 'Asia/Kolkata',
+  currency: { name: 'Rupee', code: 'INR', symbol: '₹' },
+});
+
+test('the place proxycheck reports is kept with the network and cached with it', async (t) => {
+  const { urls } = mockProxycheck(t, () =>
+    Response.json({
+      status: 'ok',
+      [PHONE]: {
+        ...ENTRIES[PHONE],
+        location: location('Example City', 'Example Region'),
+      },
+    })
+  );
+  const place = {
+    city: 'Example City',
+    region: 'Example Region',
+    country: 'India',
+    countryCode: 'IN',
+  };
+  assert.deepEqual((await lookupNetworks([PHONE])).get(PHONE)?.place, place);
+  assert.deepEqual((await lookupNetworks([PHONE])).get(PHONE)?.place, place);
+  assert.equal(urls.length, 1);
+});
+
+test('a cached network from before places were kept is still used, without one', async (t) => {
+  const { urls } = mockProxycheck(t);
+  fake.store.set(`visitors:net:${LINE}`, {
+    name: 'excitel',
+    kind: 'line',
+    asn: 'AS64500',
+    org: null,
+  });
+  const got = (await lookupNetworks([LINE])).get(LINE);
+  assert.equal(urls.length, 0);
+  assert.equal(got?.name, 'excitel');
+  assert.equal(got?.place, undefined);
+});
+
+test('a hostile city from proxycheck is capped at 60 characters', async (t) => {
+  mockProxycheck(t, () =>
+    Response.json({
+      status: 'ok',
+      [LINE]: {
+        ...ENTRIES[LINE],
+        location: {
+          ...location(`<script>${'x'.repeat(200)}`, 'Example Region'),
+          country_name: null,
+        },
+      },
+    })
+  );
+  const place = (await lookupNetworks([LINE])).get(LINE)?.place;
+  assert.equal(place?.city?.length, 60);
+  assert.equal(place?.country, null);
+  assert.equal(place?.countryCode, 'IN');
+});

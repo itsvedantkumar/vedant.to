@@ -31,16 +31,17 @@ const SEEN_COLUMNS =
   'argMax(properties.$virt_bot_name, timestamp), ' +
   "groupUniqArrayIf(40)(properties.$pathname, event = '$pageview'), " +
   `groupUniqArrayIf(5)(properties.$ip, (properties.$ip, toDate(timestamp)) IN (${OWNER_DAYS})), ` +
-  'now()';
+  'argMax(toFloat(properties.$geoip_accuracy_radius), timestamp), now()';
 
 /**
  * One row per visitor seen in the range or the period before it, newest first:
  * `[id, first, last, current, sessions, days, views, clicks, ip, city, region,
  * countryCode, country, geoZone, zone, deviceType, device, os, osVersion,
  * browser, browserVersion, language, screenWidth, screenHeight, webviewApp,
- * traffic, botName, paths, shared, now]`. `shared` holds up to five addresses
- * the visitor used on a day the owner's browsers used them. `'one'` is the same
- * row for the visitor `{id}`, all-time.
+ * traffic, botName, paths, shared, radiusKm, now]`. `shared` holds up to five
+ * addresses the visitor used on a day the owner's browsers used them;
+ * `radiusKm` is GeoIP's own accuracy radius for the latest place. `'one'` is
+ * the same row for the visitor `{id}`, all-time.
  */
 export function seenSql(range: AnalyticsRange | 'one'): string {
   if (range === 'one') {
@@ -90,13 +91,15 @@ const PROFILE_COLUMNS = [
     'device_cores',
     'languages',
     'connection',
+    'device_touch_points',
+    'device_pixel_ratio',
   ].map((p) => `person.properties.${p}`),
 ].join(', ');
 
 /**
  * Stored person properties per id: `[id, owner, kind, why, mine, loyalty, reads,
  * depth, source, netName, netKind, netAsn, netOrg, model, platformVersion, arch,
- * gpu, memoryGb, cores, languages, connection]`.
+ * gpu, memoryGb, cores, languages, connection, touchPoints, pixelRatio]`.
  */
 export function profilesSql(one?: 'one'): string {
   const base = `SELECT distinct_id, ${PROFILE_COLUMNS} FROM person_distinct_ids`;
