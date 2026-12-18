@@ -102,6 +102,12 @@ route's 503 gives `HTTP 503`, and a Worker without `DIARY_BACKUP_TOKEN` or `DIAR
 Pruning never runs on a day the snapshot failed, so a fetch that keeps failing cannot age every
 copy out; the backup-failed email fires instead.
 
+PostHog has its own alert, made by `scripts/posthog-setup.mjs`: `No page views in a day`
+emails the PostHog account owner when a day passes with no page view, which means capture
+broke. Switch it off by setting the alert's `enabled` to `false` in PostHog. The same script
+adds the `Filter Bot Events` transformation; switch that off by setting its `enabled` to
+`false` (Data pipelines → Transformations). Events it already dropped are gone.
+
 ## Deploy
 
 ```sh
@@ -183,6 +189,11 @@ A sensitive value cannot be read back from Vercel; keep any value you will need 
 whisper quiz, the redacted-lines map) in the `secrets` catalog. The ops Worker's secrets are
 `RESEND_API_KEY`, `GITHUB_WEBHOOK_SECRET` and `DIARY_BACKUP_TOKEN` (see [Deploy](#deploy)).
 `DIARY_BACKUP_TOKEN` must equal the Vercel Production value of the same name.
+
+`PROXYCHECK_API_KEY` serves two things: the whisper form's VPN check and the analytics
+page's network lookups ([visitors.md](visitors.md)). The analytics side is capped at 200
+lookups a load and 600 a UTC day, leaving 400 of the free 1,000 a day for the whisper form.
+Without the key both run keyless under the same caps.
 
 The diary's second copy adds five Vercel Production variables: `DIARY_MIRROR_ENDPOINT`,
 `DIARY_MIRROR_REGION`, `DIARY_MIRROR_BUCKET`, `DIARY_MIRROR_KEY_ID` and

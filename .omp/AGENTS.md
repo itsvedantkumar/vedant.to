@@ -41,6 +41,10 @@ older training data: read `node_modules/next/dist/docs/` before using a Next API
   live services (`tests/setup.mjs` clears their variables).
 - Work in a git worktree per branch, cut from fresh `origin/main`; never in the main checkout.
 - Production failures are fixed forward. No force-push.
+- Analytics: every HogQL query that counts activity filters by event name (`$pageview`,
+  `$pageleave`, `$autocapture`, …); the dashboard's own `$set` label writes must never count
+  as a visit. Card queries take an `Audience` so the owner and bots stay out
+  (docs/visitors.md).
 - Reader errors are the agent's job, not the owner's: at the start of real work here, query
   PostHog (project 505234) for `$exception` events of the last 14 days, grouped by
   `properties.$exception_types[1]` and `$exception_values[1]`, through `mcp__secrets_run` with
@@ -51,6 +55,9 @@ older training data: read `node_modules/next/dist/docs/` before using a Next API
 ## Docs
 
 - `README.md`: setup, gates, publishing, recovery.
+- `docs/admin.md`: the admin host: editor, analytics dashboard and its HogQL queries.
+- `docs/visitors.md`: how analytics tells the owner, bots and real visitors apart; the
+  rules and thresholds (`lib/visitors/judge.ts`, `labels.ts`) and the PostHog setup script.
 - `docs/auth.md`: `/keystatic` passkey gate and recovery runbook.
 - `docs/diary.md`: the diary: encryption, agent link (MCP), backups, recovery runbook.
 - `docs/ops.md`: Workers, backups, health checks, secrets, redacted lines, legacy archive.

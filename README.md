@@ -20,10 +20,12 @@ Cloudflare Workers for scheduled jobs and the old site's archive.
 | `app/og/`                    | OG cards, prerendered at build as static PNGs at `/og/<path>`      |
 | `app/rss.xml/`, `feed.json/` | RSS 2.0 and JSON Feed                                              |
 | `app/keystatic/`             | The CMS UI                                                         |
-| `app/dashboard/`             | The back office home and analytics (admin host)                    |
+| `app/dashboard/`             | The back office home, analytics and visitors (admin host)          |
 | `app/auth/keystatic/`        | Passkey login and device management                                |
 | `proxy.ts`                   | The passkey gate and the admin and diary hosts' routers and CSP    |
 | `instrumentation-client.ts`  | PostHog browser client, production deploys only                    |
+| `lib/posthog/`               | Analytics queries (HogQL) and label writes to PostHog              |
+| `lib/visitors/`              | Who each visitor is: owner, bot or person; groups; network lookups |
 | `lib/`                       | Content readers, feeds, SEO, env (`lib/env.ts`), input validation  |
 | `content/`                   | Keystatic collections: `posts/`, `daily/` (`.mdoc`), `quotes/`     |
 | `scripts/`                   | Content audit, identity check, image sync, deploy helpers, restore |
@@ -178,6 +180,26 @@ last 30 days.
   virtual passkey, an agent over MCP). Diary changes need it green before merge; the Vercel
   build does not run it.
 
+## Analytics and visitors
+
+PostHog records visits on production only (`instrumentation-client.ts`); every visitor gets
+an anonymous profile with the device facts the browser gives without a prompt. The admin
+host's analytics page (`/dashboard/analytics`) draws its own cards from PostHog queries.
+
+Before counting, it sorts every visitor: the owner's own devices (marked when he signs into
+admin) and anyone on his home line that day are left out, bots are left out by where they
+come from and how they behave, and the rest are grouped by how often they come, what they
+read, how far they read and what network they are on. A visitors list and a page per
+visitor show the detail. The verdicts are written back to PostHog so its own screens agree.
+
+- Design, rules and thresholds, failure behaviour: [docs/visitors.md](docs/visitors.md);
+  the admin host itself: [docs/admin.md](docs/admin.md).
+- Code: `lib/visitors/`, `lib/posthog/`, `app/dashboard/analytics/`,
+  `components/dashboard/analytics/`, `scripts/posthog-setup.mjs` (PostHog's bot filter,
+  cohorts and capture alert; run by hand).
+- Tests: `tests/visitor-*.test.ts`, `tests/posthog-*.test.ts`, `tests/analytics-*.test.ts`,
+  `tests/visitors-page.test.ts`.
+
 ## /whisper and /sidequests
 
 `/whisper` takes anonymous messages behind a personal-trivia quiz kept in `WHISPER_QUIZ`.
@@ -250,6 +272,7 @@ environment variable, domains, first passkeys, the ops Worker and a final check.
 - [docs/diary.md](docs/diary.md): the private, agent-written diary, its keys and recovery.
 - [docs/ops.md](docs/ops.md): Workers, backups, health checks, redacted lines, legacy archive.
 - [docs/security.md](docs/security.md): scanners and repository security settings.
+- [docs/visitors.md](docs/visitors.md): telling the owner's visits and bots from real visitors, and the groups.
 - [docs/style.md](docs/style.md): the style guide (colours, type, controls) and its lint rule.
 - [DEPLOY.md](DEPLOY.md): a fork from zero to a live copy.
 - [.env.example](.env.example): every environment variable.
