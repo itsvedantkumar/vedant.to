@@ -6,7 +6,6 @@ import { FOCUS_RING } from '@/lib/styles';
 
 const TOOLS = [
   { href: '/keystatic', name: 'editor', what: 'blog, daily, quotes' },
-  { href: '/dashboard/writings', name: 'writings', what: 'your private notes' },
   { href: '/dashboard/analytics', name: 'analytics', what: 'who read what' },
 ] as const;
 

@@ -6,7 +6,7 @@ import { QUIET_BUTTON } from '@/components/dashboard/styles';
 /**
  * Ends every session (POST /api/auth/logout), then loads the sign-in page in
  * full: a client-side navigation would keep the router cache, so Back could
- * show a private note again without asking the server.
+ * show a private page again without asking the server.
  */
 export function SignOut() {
   const [failed, setFailed] = useState(false);

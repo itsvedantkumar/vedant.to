@@ -11,7 +11,7 @@ in angle brackets is a name you pick or a value a service gives you.
 | Part                        | Where                                       | Optional?                                                       |
 | --------------------------- | ------------------------------------------- | --------------------------------------------------------------- |
 | Blog, daily notes, quotes   | `app/(site)/`, `content/`                   | No. The core.                                                   |
-| Back office (`admin.` host) | `app/dashboard/`, `docs/admin.md`           | No. The CMS at `/keystatic`, private writings and analytics.    |
+| Back office (`admin.` host) | `app/dashboard/`, `docs/admin.md`           | No. The CMS at `/keystatic` and analytics.                      |
 | CMS at `/keystatic`         | `keystatic.config.ts`, passkey gate         | No. Commits to `main` on GitHub in production.                  |
 | `/whisper` (anonymous mail) | `app/(site)/whisper/`, `app/api/whisper/`   | Yes. Fails closed (503) until its variables are set.            |
 | `/sidequests` (locked text) | `app/(site)/sidequests/`, `app/api/redact/` | Yes. Locked lines answer 401 until `REDACTED_LINES` is set.     |
@@ -222,7 +222,7 @@ openssl rand -hex 32
 1. In the Vercel project add `<your-domain>`, `diary.<your-domain>` and
    `admin.<your-domain>`. All three are production hosts: the site answers only on the
    first (other hosts redirect to it), the diary only on the second, the back office
-   (editor, writings, analytics) only on the third. On the site host `/keystatic`,
+   (editor, analytics) only on the third. On the site host `/keystatic`,
    `/auth/keystatic` and `/dashboard` redirect to the admin host.
 2. In Cloudflare DNS add the records Vercel shows for each, DNS only (not proxied).
 3. `assets.<your-domain>` is the R2 custom domain from step 3.

@@ -20,7 +20,7 @@ Cloudflare Workers for scheduled jobs and the old site's archive.
 | `app/og/`                    | OG cards, prerendered at build as static PNGs at `/og/<path>`      |
 | `app/rss.xml/`, `feed.json/` | RSS 2.0 and JSON Feed                                              |
 | `app/keystatic/`             | The CMS UI                                                         |
-| `app/dashboard/`             | The back office home, writings and analytics (admin host)          |
+| `app/dashboard/`             | The back office home and analytics (admin host)                    |
 | `app/auth/keystatic/`        | Passkey login and device management                                |
 | `proxy.ts`                   | The passkey gate and the admin and diary hosts' routers and CSP    |
 | `instrumentation-client.ts`  | PostHog browser client, production deploys only                    |
@@ -245,7 +245,7 @@ environment variable, domains, first passkeys, the ops Worker and a final check.
 
 ## Docs
 
-- [docs/admin.md](docs/admin.md): the admin host: editor, writings and analytics, and why.
+- [docs/admin.md](docs/admin.md): the admin host: editor and analytics, and why.
 - [docs/auth.md](docs/auth.md): the `/keystatic` gate and recovery.
 - [docs/diary.md](docs/diary.md): the private, agent-written diary, its keys and recovery.
 - [docs/ops.md](docs/ops.md): Workers, backups, health checks, redacted lines, legacy archive.

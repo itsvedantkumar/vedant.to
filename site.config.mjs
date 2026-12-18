@@ -25,10 +25,10 @@ export const site = {
    */
   diaryUrl: 'https://diary.vedant.to',
   /**
-   * The owner's back office (docs/admin.md): the editor, private writings and
-   * analytics, behind the CMS passkey. A subdomain of `url`, so existing CMS
-   * passkeys (relying party `url`'s host) keep working there. Its first label
-   * must stay `admin`, which proxy.ts's matcher spells literally.
+   * The owner's back office (docs/admin.md): the editor and analytics, behind
+   * the CMS passkey. A subdomain of `url`, so existing CMS passkeys (relying
+   * party `url`'s host) keep working there. Its first label must stay `admin`,
+   * which proxy.ts's matcher spells literally.
    */
   adminUrl: 'https://admin.vedant.to',
   /**

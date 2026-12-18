@@ -158,11 +158,7 @@ test('the admin host gets its own static set and no static CSP', async () => {
 
 test('the dashboard gets its CSP from proxy.ts, never the static public one', async () => {
   for (const host of [SITE_HOST, 'example.test']) {
-    for (const path of [
-      '/dashboard',
-      '/dashboard/writings/x',
-      '/api/dashboard/writings',
-    ]) {
+    for (const path of ['/dashboard', '/dashboard/analytics/x', '/api/dashboard/any']) {
       const headers = await headersFor(path, host);
       assert.equal(headers.get('content-security-policy'), undefined, `${host}${path}`);
       assert.equal(headers.get('x-frame-options'), 'DENY', `${host}${path}`);
