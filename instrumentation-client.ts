@@ -8,7 +8,9 @@
 // addresses WebRTC's STUN servers see (also a `visitor_network` event on every
 // load), first-touch referrer and utm tags (lib/visitor-facts.ts), and the owner
 // mark on browsers that signed into admin (isOwnerBrowser). Do Not Track
-// visitors are collected too.
+// visitors are collected too. Under the consent switch (lib/consent.ts), a
+// reader asked first gets nothing (no PostHog, facts, fingerprint or id
+// copies) until they agree in the banner, and a reader who said no never does.
 // The person is the server's visitor id (the `vid` cookie proxy.ts sets,
 // lib/visitor-id.ts), so the script's events and the server's page views share it.
 // Copies of the id live in localStorage, IndexedDB and Cache Storage
@@ -29,6 +31,7 @@ import {
   shouldInitAnalytics,
   syncSessionRecording,
 } from '@/lib/analytics';
+import { consentState, whenConsented } from '@/lib/consent';
 import { browserStores, resolveVisitorId } from '@/lib/visitor-backup';
 import {
   adblockFact,
@@ -57,7 +60,18 @@ const enabled = shouldInitAnalytics({
   hostname: window.location.hostname,
 });
 
-if (key && enabled) void start(key);
+if (key && enabled) {
+  whenConsented(
+    () =>
+      consentState({
+        mode: process.env.NEXT_PUBLIC_ANALYTICS_CONSENT,
+        country: null,
+        cookieHeader: document.cookie,
+      }),
+    window,
+    () => void start(key)
+  );
+}
 
 /** Settles the reader's id from the cookie and its stored copies, then starts PostHog. */
 async function start(key: string): Promise<void> {

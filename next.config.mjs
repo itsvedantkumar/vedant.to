@@ -68,6 +68,11 @@ export default {
   // Agent notes live in .omp/AGENTS.md; `next dev` must not write its own.
   agentRules: false,
   pageExtensions: ['ts', 'tsx'],
+  // Always a build-time literal, so with the consent switch off (lib/consent.ts)
+  // the bundler drops the banner: an unset NEXT_PUBLIC_* is never inlined.
+  env: {
+    NEXT_PUBLIC_ANALYTICS_CONSENT: process.env.NEXT_PUBLIC_ANALYTICS_CONSENT ?? 'off',
+  },
   // Force-include content files in serverless function bundles.
   // Vercel's NFT can't trace fs.readdir at runtime, so dynamic pages
   // (like /quotes) won't have content files without this.

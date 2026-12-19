@@ -966,3 +966,62 @@ test('an address the client sent is never the reader’s', async (t) => {
   assert.equal(sent[0].ip, undefined);
   assert.doesNotMatch(sent[0].body, /198\.51\.100\.7/);
 });
+
+/** Runs `fn` with the consent switch at `mode`, then restores it. */
+async function consenting<T>(mode: string, fn: () => Promise<T>): Promise<T> {
+  process.env.NEXT_PUBLIC_ANALYTICS_CONSENT = mode;
+  try {
+    return await fn();
+  } finally {
+    delete process.env.NEXT_PUBLIC_ANALYTICS_CONSENT;
+  }
+}
+
+test('consent on: a reader in Germany is asked first, gets no id and sends nothing', async (t) => {
+  const sent = capturing(t);
+  const fromDE = { ...PAGE, 'x-vercel-ip-country': 'DE' };
+  const asked = await consenting('eu', () => tracked(() => proxy(onSite('/', fromDE))));
+  assert.equal(asked.headers.get('x-middleware-next'), '1');
+  assert.deepEqual(asked.headers.getSetCookie(), [
+    'consent=ask; Path=/; SameSite=Lax; Secure',
+  ]);
+  // A no is remembered: nothing is set, nothing sent.
+  const declined = await consenting('eu', () =>
+    tracked(() => proxy(onSite('/', { ...fromDE, cookie: `consent=no; vid=${KNOWN}` })))
+  );
+  assert.deepEqual(declined.headers.getSetCookie(), []);
+  await settled();
+  assert.deepEqual(sent, []);
+});
+
+test('consent on: a reader who agreed, or one outside Europe, is counted as before', async (t) => {
+  const sent = capturing(t);
+  const agreed = await consenting('eu', () =>
+    tracked(() =>
+      proxy(
+        onSite('/', {
+          ...PAGE,
+          'x-vercel-ip-country': 'DE',
+          cookie: `consent=yes; vid=${KNOWN}`,
+        })
+      )
+    )
+  );
+  assert.equal(siteCookieId(agreed), KNOWN);
+  const fromIN = await consenting('eu', () =>
+    tracked(() => proxy(onSite('/', { ...PAGE, 'x-vercel-ip-country': 'IN' })))
+  );
+  assert.match(siteCookieId(fromIN), UUID);
+  await settled();
+  assert.equal(sent.length, 2);
+});
+
+test('consent off: a reader in Germany is counted and never asked', async (t) => {
+  const sent = capturing(t);
+  const res = await consenting('off', () =>
+    tracked(() => proxy(onSite('/', { ...PAGE, 'x-vercel-ip-country': 'DE' })))
+  );
+  assert.match(siteCookieId(res), UUID);
+  await settled();
+  assert.equal(sent.length, 1);
+});
