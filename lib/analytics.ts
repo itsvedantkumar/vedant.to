@@ -58,24 +58,22 @@ export function pathnameOf(url: unknown): string | null {
 }
 
 /**
- * The owner mark: a browser that has signed into admin carries `own=1` on the
- * site and every subdomain, and the site's page script marks its PostHog
- * person as internal, so the analytics page leaves its visits out.
- *
- * A marker, not a credential. Anyone can set it in their own browser, and all
- * it does there is hide that browser's visits. No server code reads it. Not
- * HttpOnly because the page script must read it.
+ * The owner mark: a browser that signed in to admin carries a mark signed by
+ * the server (signOwnerMark in lib/auth/session.ts) on the site and every
+ * subdomain, until it signs out there. The server labels that browser's
+ * visitor `you` at each visit (lib/visitors/stamp.ts). HttpOnly: no script
+ * needs it, and none may copy it.
  */
 export const OWNER_COOKIE = 'own';
 
-/** Set-Cookie value for the owner mark; 400 days, the most browsers keep. */
-export function ownerCookie(): string {
-  return `${OWNER_COOKIE}=1; Domain=${SITE_HOST}; Path=/; Max-Age=34560000; SameSite=Lax; Secure`;
+/** Set-Cookie value for the owner mark `token`; 400 days, the most browsers keep. */
+export function ownerCookie(token: string): string {
+  return `${OWNER_COOKIE}=${token}; Domain=${SITE_HOST}; Path=/; Max-Age=34560000; SameSite=Lax; Secure; HttpOnly`;
 }
 
-/** True when `document.cookie` holds the exact entry `own=1`. */
-export function isOwnerBrowser(cookie: string): boolean {
-  return cookie.split('; ').includes(`${OWNER_COOKIE}=1`);
+/** Set-Cookie value that ends the owner mark, in the scope it was set with. */
+export function clearOwnerCookie(): string {
+  return `${OWNER_COOKIE}=; Domain=${SITE_HOST}; Path=/; Max-Age=0; SameSite=Lax; Secure; HttpOnly`;
 }
 
 /** The slice of the posthog-js client the recorder switch needs. */

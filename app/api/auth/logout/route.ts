@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { clearOwnerCookie } from '@/lib/analytics';
 import { clearSessionCookie } from '@/lib/auth/session';
 import { checkOrigin, jsonError, requireAdmin } from '@/lib/auth/guard';
 import { isProduction } from '@/lib/env';
@@ -7,18 +8,19 @@ import { revokeSessions } from '@/lib/webauthn/store';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-function headers(): Record<string, string> {
-  return { 'Set-Cookie': clearSessionCookie(), 'Cache-Control': 'no-store' };
-}
-
-/** The browser's cookie is cleared whatever happens to the server-side revocation. */
+/**
+ * The browser's session cookie and owner mark are cleared whatever happens to
+ * the server-side revocation: a signed-out browser is no longer "you".
+ */
 function cleared(res: NextResponse): NextResponse {
-  for (const [name, value] of Object.entries(headers())) res.headers.set(name, value);
+  res.headers.append('Set-Cookie', clearSessionCookie());
+  res.headers.append('Set-Cookie', clearOwnerCookie());
+  res.headers.set('Cache-Control', 'no-store');
   return res;
 }
 
 /**
- * Clears the cookie and bumps the session epoch, which revokes every session,
+ * Clears the cookies and bumps the session epoch, which revokes every session,
  * including a copy of this cookie held elsewhere. Only a current session
  * revokes: anyone can send an Origin header, and logout must not be a way to
  * end the owner's session without holding it.
@@ -39,5 +41,5 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     }
   }
 
-  return NextResponse.json({ ok: true }, { headers: headers() });
+  return cleared(NextResponse.json({ ok: true }));
 }

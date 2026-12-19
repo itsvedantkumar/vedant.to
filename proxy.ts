@@ -1,7 +1,7 @@
 // Next 16 renamed the middleware.ts file convention to proxy.ts; this is that file.
 import { type NextFetchEvent, NextRequest, NextResponse } from 'next/server';
 import { isAdminHost } from '@/lib/admin/host';
-import { isTrackedPath, shouldInitAnalytics } from '@/lib/analytics';
+import { isTrackedPath, OWNER_COOKIE, shouldInitAnalytics } from '@/lib/analytics';
 import { consentCookie, consentState } from '@/lib/consent';
 import { SESSION_COOKIE, verifySession } from '@/lib/auth/session';
 import { ADMIN_URL } from '@/lib/constants';
@@ -11,6 +11,9 @@ import { authEnv, isProduction, r2Env, runtimeEnv } from '@/lib/env';
 import { captureServerPageview } from '@/lib/posthog/capture';
 import {
   adoptedId,
+  DID_COOKIE,
+  didCookie,
+  didOf,
   isVisitorId,
   newVisitorId,
   VISITOR_COOKIE,
@@ -339,6 +342,11 @@ function hostnameOf(req: NextRequest): string {
  * the script is still counted. A reader the consent switch (lib/consent.ts)
  * must ask first, or who said no, gets neither: only the `consent=ask` cookie
  * the page script shows the banner by, until they answer.
+ *
+ * What the reader did goes with the page view: a return visit (a valid id
+ * came in) counts as staying, and the `vd` level the page script last
+ * reported (app/api/seen/route.ts) is kept and raised to it. The owner mark
+ * goes unverified; the page view's labels check it (lib/visitors/stamp.ts).
  */
 function visit(req: NextRequest, event: NextFetchEvent): NextResponse {
   const hostname = hostnameOf(req);
@@ -358,8 +366,14 @@ function visit(req: NextRequest, event: NextFetchEvent): NextResponse {
   const id = firstLoad
     ? (adoptedId(req.headers.get('cookie') ?? '') ?? newVisitorId())
     : own;
+  const reported = didOf(req.cookies.get(DID_COOKIE)?.value);
+  const did = reported === 'c' ? 'c' : !firstLoad || reported === 's' ? 's' : '';
   const res = NextResponse.next();
   res.headers.append('Set-Cookie', visitorCookie(id, hostname));
+  // Raised only where the script has reported; `did` is never below it.
+  if (reported !== null && did !== reported) {
+    res.headers.append('Set-Cookie', didCookie(did || '0', hostname));
+  }
   const env = runtimeEnv();
   if (
     shouldInitAnalytics({
@@ -374,6 +388,9 @@ function visit(req: NextRequest, event: NextFetchEvent): NextResponse {
         firstLoad,
         url: req.nextUrl.href,
         headers: req.headers,
+        ownerMark: req.cookies.get(OWNER_COOKIE)?.value,
+        did,
+        scripted: reported !== null,
       })
     );
   }

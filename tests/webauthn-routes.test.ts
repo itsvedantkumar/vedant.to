@@ -31,7 +31,7 @@ import type {
   RegistrationResponseJSON,
 } from '@simplewebauthn/server';
 import { stub } from '@/tests/alias-hook.mjs';
-import { OWNER_COOKIE, ownerCookie } from '@/lib/analytics';
+import { clearOwnerCookie, OWNER_COOKIE, ownerCookie } from '@/lib/analytics';
 import { ADMIN_HOST, ADMIN_URL, SITE_HOST, SITE_URL } from '@/lib/constants';
 import { afterTasks } from '@/tests/fakes/next-server';
 import { setRedis } from '@/tests/fakes/redis';
@@ -63,7 +63,8 @@ const credentials = await import('@/app/api/auth/webauthn/credentials/route');
 const logoutRoute = await import('@/app/api/auth/logout/route');
 const statusRoute = await import('@/app/api/auth/status/route');
 const store = await import('@/lib/webauthn/store');
-const { signSession } = await import('@/lib/auth/session');
+const { signSession, verifyOwnerMark, verifySession } =
+  await import('@/lib/auth/session');
 const { NextRequest } = await import('next/server');
 
 fake.counterAdvances = store.counterAdvances;
@@ -414,6 +415,10 @@ test('a session minted before logout is refused after it; a fresh login works', 
   const out = await logout({ session });
   assert.equal(out.status, 200);
   assert.equal(setCookies(out).get('ks_session'), '', 'logout did not clear the cookie');
+  assert.ok(
+    out.headers.getSetCookie().includes(clearOwnerCookie()),
+    'logout left the owner mark'
+  );
 
   // The same cookie, replayed from wherever it was copied to.
   assert.equal(await sessionActive(session), false);
@@ -453,10 +458,48 @@ test('a logout without a current session revokes nothing', async () => {
   const session = await sessionFrom(device, 2);
 
   for (const caller of NO_CREDENTIAL.map(([, c]) => c)) {
-    assert.equal((await logout(caller)).status, 200);
+    const out = await logout(caller);
+    assert.equal(out.status, 200);
+    // The browser that asked is signed out all the same, and is no longer "you".
+    assert.deepEqual(out.headers.getSetCookie().slice(0, 2), [
+      setCookieOf(out, 'ks_session'),
+      clearOwnerCookie(),
+    ]);
   }
   assert.equal((await listDevices(session)).status, 200);
 });
+
+test('a logout whose session standing cannot be read still clears both cookies', async (t) => {
+  const device = newAuthenticator(1);
+  await enroll(device);
+  const session = await sessionFrom(device, 2);
+  t.mock.method(fake, 'get', async () => {
+    throw new Error('redis down');
+  });
+  // In production an unreadable epoch is a 503, not a pass.
+  const out = await withEnv({ NODE_ENV: 'production', VERCEL_ENV: 'production' }, () =>
+    logoutRoute.POST(
+      new NextRequest(`${ADMIN_URL}/api/auth/logout`, {
+        method: 'POST',
+        headers: {
+          origin: ADMIN_URL,
+          host: ADMIN_HOST,
+          'content-type': 'application/json',
+          cookie: `ks_session=${session}`,
+        },
+        body: '{}',
+      })
+    )
+  );
+  assert.equal(out.status, 503);
+  assert.equal(setCookies(out).get('ks_session'), '');
+  assert.ok(out.headers.getSetCookie().includes(clearOwnerCookie()));
+});
+
+/** The whole Set-Cookie line `res` sent for cookie `name`. */
+function setCookieOf(res: Response, name: string): string | undefined {
+  return res.headers.getSetCookie().find((line) => line.startsWith(`${name}=`));
+}
 
 // --- (8) the owner mark: set on the admin host's sign-in, nowhere else ------------
 
@@ -526,10 +569,15 @@ test('a sign-in on the admin host in production marks the browser as the owner',
   );
   assert.equal(res.status, 200, `login refused: ${res.status}`);
   assert.ok(setCookies(res).get('ks_session'), 'login set no session');
-  assert.ok(
-    res.headers.getSetCookie().includes(ownerCookie()),
-    'admin sign-in set no owner cookie'
+  const mark = setCookies(res).get(OWNER_COOKIE);
+  assert.equal(
+    await verifyOwnerMark(mark, SECRET),
+    true,
+    'admin sign-in set no owner mark'
   );
+  // A mark opens nothing a session does.
+  assert.equal(await verifySession(mark, SECRET), null);
+  assert.equal(setCookieOf(res, OWNER_COOKIE), ownerCookie(mark ?? ''));
 });
 
 test('a sign-in anywhere else sets no owner cookie', async () => {
@@ -568,7 +616,7 @@ const OWNER_IP = '1.1.1.60';
 /** The owner addresses written to Redis, with their expiry, while `set` is watched. */
 const ownerWrites = (set: { mock: { calls: { arguments: unknown[] }[] } }) =>
   set.mock.calls
-    .filter((c) => String(c.arguments[0]).startsWith('visitors:owner-ip:'))
+    .filter((c) => String(c.arguments[0]).startsWith('visitors:owner-line:'))
     .map((c) => [c.arguments[0], c.arguments[2]]);
 
 test('a sign-in on the admin host in production records the address the platform saw', async (t) => {
@@ -586,7 +634,7 @@ test('a sign-in on the admin host in production records the address the platform
   );
   assert.equal(res.status, 200, `login refused: ${res.status}`);
   assert.deepEqual(ownerWrites(set), [
-    [`visitors:owner-ip:${OWNER_IP}`, { ex: 400 * 86_400 }],
+    [`visitors:owner-line:${OWNER_IP}`, { ex: 7 * 86_400 }],
   ]);
 });
 
@@ -620,7 +668,7 @@ test('Redis failing to record the owner’s address does not stop the sign-in', 
     fake,
     'set',
     async (key: string, value: never, opts?: { ex?: number }) => {
-      if (key.startsWith('visitors:owner-ip:')) throw new Error('redis down');
+      if (key.startsWith('visitors:owner-line:')) throw new Error('redis down');
       return original(key, value, opts);
     }
   );
@@ -651,7 +699,7 @@ test(
       fake,
       'set',
       async (key: string, value: never, opts?: { ex?: number }) =>
-        key.startsWith('visitors:owner-ip:')
+        key.startsWith('visitors:owner-line:')
           ? new Promise<never>(() => {})
           : original(key, value, opts)
     );

@@ -1,20 +1,20 @@
 // The owner's own addresses, as the server saw them: at a passkey sign-in on
-// the admin host and on each signed-in load of the analytics pages. "Probably
-// you" starts only from these. A browser's owner mark alone cannot be trusted
-// for it: anyone can set the cookie, or forge the flag with the public token,
-// and would otherwise hide everyone sharing their home line that day. Kept in
-// Redis for 400 days, renewed on every sign-in and load. Never throws: a Redis
-// failure leaves sign-in and the pages as they are.
+// the admin host, on each signed-in load of the analytics pages, and on each
+// visit of a browser carrying his signed owner mark (lib/visitors/stamp.ts).
+// Another browser on one of them, on a home or office line, is tagged `your
+// wifi`. Kept in Redis for 7 days, renewed each time. Under a new key prefix:
+// the old 400-day `visitors:owner-ip:` keys expire on their own. Never throws:
+// a Redis failure leaves sign-in, the pages and the visit as they are.
 import { getTrustedIP } from '@/lib/request';
 import { redis } from '@/lib/redis';
 import { isPublicAddress } from '@/lib/visitors/network';
 
-const KEEP_SECONDS = 400 * 86_400;
+const KEEP_SECONDS = 7 * 86_400;
 // @upstash/redis has no timeout of its own and retries: a slow Redis must not
 // hold a valid sign-in or an admin page past this.
 const RECORD_WAIT_MS = 1_000;
 
-const ownerKey = (ip: string) => `visitors:owner-ip:${ip}`;
+const ownerKey = (ip: string) => `visitors:owner-line:${ip}`;
 
 type Store = {
   set(key: string, value: unknown, opts: { ex: number }): Promise<unknown>;
@@ -23,7 +23,7 @@ type Store = {
 
 /**
  * Notes the request's platform-verified address as the owner's, waiting at
- * most a second for Redis. Call only after a session check.
+ * most a second for Redis. Call only after a session or owner-mark check.
  */
 export async function recordOwnerAddress(req: {
   headers: { get(name: string): string | null };

@@ -5,8 +5,17 @@
 // (instrumentation-client.ts), so server and browser events share one person.
 // No imports beyond constants: the page script loads this too.
 import { SITE_HOST } from '@/lib/constants';
+import type { Did } from '@/lib/visitors/kind.mjs';
 
 export const VISITOR_COOKIE = 'vid';
+
+/**
+ * What the reader did, as their page script last reported it (`0` nothing,
+ * `s` stayed, `c` clicked; lib/visitors/kind.mjs), set by `/api/seen` and
+ * raised by the proxy on a return visit. Absent means the page script has
+ * never reported from this browser.
+ */
+export const DID_COOKIE = 'vd';
 
 const VISITOR_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -25,9 +34,28 @@ export function isVisitorId(value: unknown): value is string {
  * local hosts drop Secure, since they are served over http.
  */
 export function visitorCookie(id: string, hostname: string): string {
+  return `${VISITOR_COOKIE}=${id}${scopeOf(hostname)}`;
+}
+
+/** The id cookie's attributes on `hostname`, from `; Domain` or `; Path` on. */
+function scopeOf(hostname: string): string {
   const domain = hostname === SITE_HOST ? `; Domain=${SITE_HOST}` : '';
   const secure = hostname === 'localhost' || hostname === '127.0.0.1' ? '' : '; Secure';
-  return `${VISITOR_COOKIE}=${id}${domain}; Path=/; Max-Age=34560000; SameSite=Lax${secure}`;
+  return `${domain}; Path=/; Max-Age=34560000; SameSite=Lax${secure}`;
+}
+
+/**
+ * Set-Cookie value for what the reader did: the id cookie's scope and
+ * lifetime, and HttpOnly, since only the server reads it.
+ */
+export function didCookie(value: '0' | 's' | 'c', hostname: string): string {
+  return `${DID_COOKIE}=${value}${scopeOf(hostname)}; HttpOnly`;
+}
+
+/** The level a `vd` cookie holds, or null when it is absent or malformed. */
+export function didOf(value: string | undefined): Did | null {
+  if (value === '0') return '';
+  return value === 's' || value === 'c' ? value : null;
 }
 
 /** The value of the cookie `name` in a Cookie header (or `document.cookie`), undecoded. */

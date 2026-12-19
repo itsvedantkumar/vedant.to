@@ -1,12 +1,15 @@
 // Server-only writers to PostHog's capture API batch endpoint: the analytics
-// dashboard's verdicts on visitors as person properties, and the site's own
-// page view of each reader (proxy.ts), which counts readers whose browser never
-// runs the page script. Both use the public project token (public by design:
-// anyone can send events with it), never the personal key. A page is right
-// without these writes, so a failure is logged and the next load tries again.
-import { getTrustedIP } from '@/lib/request';
+// dashboard's groups on visitors as person properties; the site's own page
+// view of each reader (proxy.ts), which counts readers whose browser never
+// runs the page script and carries their labels (lib/visitors/stamp.ts); and
+// each page script's report (app/api/seen/route.ts), which carries the labels
+// of a browser that runs it. All use the public project token (public by
+// design: anyone can send events with it), never the personal key. A page is
+// right without these writes, so a failure is logged and the next load tries
+// again.
 import { redis } from '@/lib/redis';
-import { NOT_A_READER } from '@/lib/visitors/kind.mjs';
+import { NOT_A_READER, type Did } from '@/lib/visitors/kind.mjs';
+import { readerIp, stampOf, type HeaderSource, type Stamp } from '@/lib/visitors/stamp';
 
 export type PersonUpdate = { id: string; set: Record<string, string> };
 
@@ -53,9 +56,6 @@ export async function setPersonProperties(updates: PersonUpdate[]): Promise<bool
   return false;
 }
 
-/** Headers as the proxy's request carries them. */
-type HeaderSource = { get(name: string): string | null };
-
 export type ServerPageview = {
   /** The reader's visitor id (lib/visitor-id.ts). */
   id: string;
@@ -64,6 +64,12 @@ export type ServerPageview = {
   /** The page's full URL. */
   url: string;
   headers: HeaderSource;
+  /** The `own` cookie (lib/analytics.ts), unverified. */
+  ownerMark: string | undefined;
+  /** What the reader did, as far as the server knows (proxy.ts). */
+  did: Did;
+  /** True when the page script has reported from this browser (a `vd` cookie). */
+  scripted: boolean;
 };
 
 const PAGEVIEW_TIMEOUT_MS = 2000;
@@ -134,11 +140,11 @@ type CapStore = {
 };
 
 /**
- * False once `ip` has sent more than HOURLY_CAP page views this UTC hour.
- * True without Redis, or when it fails or takes longer than a second: a lost
- * count is better than a lost reader.
+ * False once `ip` has sent more than HOURLY_CAP page views and reports this
+ * UTC hour. True without Redis, or when it fails or takes longer than a
+ * second: a lost count is better than a lost reader.
  */
-async function underCap(ip: string): Promise<boolean> {
+export async function underCap(ip: string): Promise<boolean> {
   const store = redis as CapStore | null;
   if (!store) return true;
   const key = `visitors:spv:${capHolder(ip)}:${new Date().toISOString().slice(0, 13)}`;
@@ -168,18 +174,66 @@ async function underCap(ip: string): Promise<boolean> {
 }
 
 /**
+ * Sends one event to PostHog, waiting at most 2 seconds; `what` names it in
+ * the log. Never throws.
+ */
+async function send(
+  token: string,
+  event: string,
+  properties: Record<string, unknown>,
+  what: string
+): Promise<void> {
+  try {
+    const res = await fetch(BATCH_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ api_key: token, batch: [{ event, properties }] }),
+      cache: 'no-store',
+      signal: AbortSignal.timeout(PAGEVIEW_TIMEOUT_MS),
+    });
+    if (!res.ok) console.error(`analytics: ${what} not sent (HTTP ${res.status})`);
+  } catch (err) {
+    // The error's name only: a message may carry the request.
+    console.error(
+      `analytics: ${what} not sent (${err instanceof Error ? err.name : 'unknown'})`
+    );
+  }
+}
+
+/** The stamp's place in an event: its labels as properties, its `$set` and `$unset`. */
+function stamped(stamp: Stamp, set: Record<string, unknown>): Record<string, unknown> {
+  return {
+    kind: stamp.kind,
+    owner: stamp.owner,
+    $set: { ...set, ...stamp.set },
+    ...(stamp.unset.length ? { $unset: stamp.unset } : {}),
+  };
+}
+
+/**
  * Sends the site's own `server_pageview` for one page load, with what the
  * edge knows about the reader. The address is the platform's
- * `x-vercel-forwarded-for` only; a client can write `x-forwarded-for`. Skips
- * crawlers, scripts and floods. Never throws: it runs after the page is sent.
+ * `x-vercel-forwarded-for` only; a client can write `x-forwarded-for`. A
+ * browser whose page script has never reported is labelled here
+ * (lib/visitors/stamp.ts); one whose script reports is labelled by its report,
+ * which carries the WebRTC addresses this cannot know, so the two never flip
+ * a reader's network back and forth. Skips crawlers, scripts and floods.
+ * Never throws: it runs after the page is sent.
  */
 export async function captureServerPageview(view: ServerPageview): Promise<void> {
   const token = process.env.NEXT_PUBLIC_POSTHOG_KEY;
   const ua = view.headers.get('user-agent') ?? '';
   if (!token || !ua || NOT_A_READER.test(ua)) return;
-  const trusted = getTrustedIP(view).split(',')[0].trim();
-  const ip = trusted === 'unknown' ? null : trusted;
+  const ip = readerIp(view.headers);
   if (!(await underCap(ip ?? 'unknown'))) return;
+  const stamp = view.scripted
+    ? null
+    : await stampOf({
+        headers: view.headers,
+        ownerMark: view.ownerMark,
+        did: view.did,
+        realIps: [],
+      });
 
   const edge: Record<string, string> = {};
   for (const [name, header] of Object.entries(EDGE_HEADERS)) {
@@ -190,6 +244,11 @@ export async function captureServerPageview(view: ServerPageview): Promise<void>
   const [referrer, referringDomain] = referrerOf(view.headers.get('referer'));
   const language = view.headers.get('accept-language');
   const ja4 = view.headers.get('x-vercel-ja4-digest');
+  const set = {
+    ...edge,
+    $raw_user_agent: cut(ua),
+    ...(language ? { accept_language: cut(language) } : {}),
+  };
   const properties = {
     distinct_id: view.id,
     $current_url: cut(view.url),
@@ -204,27 +263,46 @@ export async function captureServerPageview(view: ServerPageview): Promise<void>
     ...(language ? { accept_language: cut(language) } : {}),
     sec_fetch_user: view.headers.get('sec-fetch-user') === '?1',
     first_load: view.firstLoad,
+    did: view.did,
+    scripted: view.scripted,
     ...edge,
     ...(ja4 ? { tls_ja4: cut(ja4) } : {}),
-    $set: edge,
+    ...(stamp ? stamped(stamp, set) : { $set: set }),
   };
-  try {
-    const res = await fetch(BATCH_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        api_key: token,
-        batch: [{ event: 'server_pageview', properties }],
-      }),
-      cache: 'no-store',
-      signal: AbortSignal.timeout(PAGEVIEW_TIMEOUT_MS),
-    });
-    if (!res.ok)
-      console.error(`analytics: server page view not sent (HTTP ${res.status})`);
-  } catch (err) {
-    // The error's name only: a message may carry the request.
-    console.error(
-      `analytics: server page view not sent (${err instanceof Error ? err.name : 'unknown'})`
-    );
-  }
+  await send(token, 'server_pageview', properties, 'server page view');
+}
+
+export type VisitorReport = {
+  /** The reader's visitor id, from their `vid` cookie only. */
+  id: string;
+  /** The site's host the report came to. */
+  host: string;
+  headers: HeaderSource;
+  /** The most the reader has done, the report and the `vd` cookie together. */
+  did: Did;
+  /** The WebRTC addresses the page script found. */
+  ips: readonly string[];
+  stamp: Stamp;
+};
+
+/**
+ * Sends a `visitor_report` for one report of a page script, carrying the
+ * labels stamped from it and marking the person `scripted`. The caller has
+ * checked the reader and the cap (app/api/seen/route.ts). Never throws.
+ */
+export async function captureVisitorReport(report: VisitorReport): Promise<void> {
+  const token = process.env.NEXT_PUBLIC_POSTHOG_KEY;
+  if (!token) return;
+  const ip = readerIp(report.headers);
+  const properties = {
+    distinct_id: report.id,
+    $lib: 'site-edge',
+    $host: report.host,
+    // Without the reader's address PostHog would place them at this server.
+    ...(ip ? { $ip: ip } : { $geoip_disable: true }),
+    did: report.did,
+    ...(report.ips.length ? { webrtc_ips: report.ips.join(',') } : {}),
+    ...stamped(report.stamp, { scripted: true }),
+  };
+  await send(token, 'visitor_report', properties, 'visitor report');
 }

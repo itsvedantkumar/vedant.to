@@ -1,19 +1,26 @@
-// Saving the dashboard's verdicts on visitors back to PostHog as person
-// properties, and the server's own page view of each reader, through the
-// capture API with the public project token. Neither may ever throw (the page
-// is right without them) or log the token.
+// Saving the dashboard's groups on visitors back to PostHog as person
+// properties, the server's own page view of each reader with the labels
+// stamped at the visit, and each page script's report, through the capture API
+// with the public project token. None may ever throw (the page is right
+// without them) or log the token.
 import { afterEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { setImmediate as settle } from 'node:timers/promises';
 import { stub } from '@/tests/alias-hook.mjs';
 import { setRedis } from '@/tests/fakes/redis';
 import type { PersonUpdate } from '@/lib/posthog/capture';
 
 stub('@/lib/redis', '@/tests/fakes/redis');
 
+const SECRET = 'capture-test-secret-at-least-32-chars!!';
+process.env.KEYSTATIC_SESSION_SECRET = SECRET;
+
 // Dynamic, not static: the stub has to be in place before capture.ts loads
 // @/lib/redis, and static imports are hoisted above it.
-const { captureServerPageview, setPersonProperties } =
+const { captureServerPageview, captureVisitorReport, setPersonProperties, underCap } =
   await import('@/lib/posthog/capture');
+const { signOwnerMark } = await import('@/lib/auth/session');
+const { stampOf } = await import('@/lib/visitors/stamp');
 
 const TOKEN = 'phc_capture_test_token';
 
@@ -147,12 +154,19 @@ const VERCEL = {
   'x-vercel-ja4-digest': 't13d1516h2_8daaf6152771_02713d6af862',
 };
 
-function pageview(headers: Record<string, string>, firstLoad = false) {
+function pageview(
+  headers: Record<string, string>,
+  firstLoad = false,
+  more: { ownerMark?: string; did?: '' | 's' | 'c'; scripted?: boolean } = {}
+) {
   return captureServerPageview({
     id: VID,
     firstLoad,
     url: 'https://example.test/quotes?x=1',
     headers: new Headers(headers),
+    ownerMark: more.ownerMark,
+    did: more.did ?? '',
+    scripted: more.scripted ?? false,
   });
 }
 
@@ -207,9 +221,19 @@ test('a page load becomes one server_pageview carrying everything the edge knows
       accept_language: 'pt-BR,pt;q=0.9,en;q=0.8',
       sec_fetch_user: true,
       first_load: true,
+      did: '',
+      scripted: false,
+      kind: 'quick look',
+      owner: false,
       ...edge,
       tls_ja4: 't13d1516h2_8daaf6152771_02713d6af862',
-      $set: edge,
+      $set: {
+        ...edge,
+        $raw_user_agent: CHROME,
+        accept_language: 'pt-BR,pt;q=0.9,en;q=0.8',
+        visitor_kind: 'quick look',
+        your_wifi: false,
+      },
     },
   });
 });
@@ -230,8 +254,246 @@ test('absent edge headers are left out, and a direct visit says so', async (t) =
     $lib: 'site-edge',
     sec_fetch_user: false,
     first_load: false,
-    $set: {},
+    did: '',
+    scripted: false,
+    kind: 'quick look',
+    owner: false,
+    $set: { $raw_user_agent: CHROME, visitor_kind: 'quick look', your_wifi: false },
   });
+});
+
+/** A Redis for the cap, the network cache and the owner's addresses. */
+function visitRedis(networks: Record<string, unknown>, owners: string[] = []) {
+  const store = new Map<string, unknown>(
+    Object.entries(networks).map(([ip, network]) => [`visitors:net:${ip}`, network])
+  );
+  for (const ip of owners) store.set(`visitors:owner-line:${ip}`, 1);
+  return {
+    store,
+    async incr(key: string) {
+      const n = Number(store.get(key) ?? 0) + 1;
+      store.set(key, n);
+      return n;
+    },
+    async expire() {
+      return 1;
+    },
+    async mget(...keys: string[]) {
+      return keys.map((key) => store.get(key) ?? null);
+    },
+    async set(key: string, value: unknown) {
+      store.set(key, value);
+      return 'OK';
+    },
+  };
+}
+
+const LINE = {
+  name: 'airtel',
+  kind: 'line',
+  asn: 'AS9498',
+  org: null,
+  place: { city: 'Delhi', region: 'Delhi', country: 'India', countryCode: 'IN' },
+};
+
+test('a page view of a browser without the page script carries its labels', async (t) => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
+  setRedis(visitRedis({ '1.1.1.9': LINE }));
+  const calls = mockFetch(t, () => Response.json({ status: 'Ok' }));
+  await pageview({ 'user-agent': CHROME, 'x-vercel-forwarded-for': '1.1.1.9' }, false, {
+    did: 's',
+  });
+  const { properties } = sentEvent(calls);
+  assert.equal(properties.kind, 'reader');
+  assert.equal(properties.owner, false);
+  assert.equal(properties.did, 's');
+  assert.equal(properties.scripted, false);
+  assert.deepEqual(properties.$set, {
+    $raw_user_agent: CHROME,
+    visitor_kind: 'reader',
+    your_wifi: false,
+    net_ip: '1.1.1.9',
+    net_name: 'airtel',
+    net_kind: 'line',
+    net_asn: 'AS9498',
+    net_city: 'Delhi',
+    net_region: 'Delhi',
+    net_country: 'India',
+    net_cc: 'IN',
+  });
+  assert.deepEqual(properties.$unset, ['net_org', 'via_name', 'via_kind', 'real_ip']);
+});
+
+test('the owner’s signed mark makes his page view yours', async (t) => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
+  const calls = mockFetch(t, () => Response.json({ status: 'Ok' }));
+  await pageview({ ...VERCEL, 'user-agent': CHROME }, false, {
+    ownerMark: await signOwnerMark(SECRET),
+  });
+  await pageview({ ...VERCEL, 'user-agent': CHROME }, false, { ownerMark: '1' });
+  const kinds = calls.map(({ init }) => {
+    const { properties } = JSON.parse(String(init.body)).batch[0];
+    return [properties.kind, properties.owner, properties.$set.visitor_kind];
+  });
+  assert.deepEqual(kinds, [
+    ['you', true, 'you'],
+    ['quick look', false, 'quick look'],
+  ]);
+});
+
+test('a page view of a browser whose script reports is not stamped: the report labels it', async (t) => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
+  const store = visitRedis({ '1.1.1.9': LINE });
+  setRedis(store);
+  const calls = mockFetch(t, () => Response.json({ status: 'Ok' }));
+  await pageview(
+    {
+      'user-agent': CHROME,
+      'x-vercel-forwarded-for': '1.1.1.9',
+      'accept-language': 'hi',
+    },
+    false,
+    { did: 'c', scripted: true, ownerMark: await signOwnerMark(SECRET) }
+  );
+  const { properties } = sentEvent(calls);
+  assert.equal(properties.did, 'c');
+  assert.equal(properties.scripted, true);
+  for (const key of ['kind', 'owner', '$unset'])
+    assert.equal(key in properties, false, key);
+  assert.deepEqual(properties.$set, { $raw_user_agent: CHROME, accept_language: 'hi' });
+  // No owner address noted, no network read: nothing was stamped.
+  assert.equal(store.store.has('visitors:owner-line:1.1.1.9'), false);
+});
+
+test('a page view waits at most 5 seconds for its labels, then goes without the network', async (t) => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
+  const calls = mockFetch(t, () => Response.json({ status: 'Ok' }));
+  const logged = captureLog(t);
+  const store = visitRedis({});
+  setRedis({ ...store, mget: () => new Promise(() => {}) });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const sent = pageview({ 'user-agent': CHROME, 'x-vercel-forwarded-for': '1.1.1.9' });
+  for (let i = 0; i < 5; i++) await settle();
+  t.mock.timers.tick(5_000);
+  await sent;
+  const { properties } = sentEvent(calls);
+  assert.equal(properties.kind, 'quick look');
+  assert.deepEqual(properties.$set, {
+    $raw_user_agent: CHROME,
+    visitor_kind: 'quick look',
+    your_wifi: false,
+    net_ip: '1.1.1.9',
+  });
+  assert.deepEqual(logged, ['analytics: visitor not labelled in full (timeout)']);
+});
+
+// --- the page script's report ------------------------------------------------------
+
+async function report(
+  headers: Record<string, string>,
+  did: '' | 's' | 'c',
+  ips: string[] = [],
+  ownerMark?: string
+) {
+  const source = new Headers(headers);
+  const stamp = await stampOf({ headers: source, ownerMark, did, realIps: ips });
+  return captureVisitorReport({
+    id: VID,
+    host: 'example.test',
+    headers: source,
+    did,
+    ips,
+    stamp,
+  });
+}
+
+test('a report becomes one visitor_report with the stamp and the addresses it named', async (t) => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
+  setRedis(visitRedis({ '1.1.1.9': LINE }));
+  const calls = mockFetch(t, () => Response.json({ status: 'Ok' }));
+  await report({ 'x-vercel-forwarded-for': '1.1.1.9' }, 'c', ['1.1.1.70', '2001:db8::1']);
+  assert.deepEqual(sentEvent(calls), {
+    event: 'visitor_report',
+    properties: {
+      distinct_id: VID,
+      $lib: 'site-edge',
+      $host: 'example.test',
+      $ip: '1.1.1.9',
+      did: 'c',
+      kind: 'reader',
+      owner: false,
+      webrtc_ips: '1.1.1.70,2001:db8::1',
+      $set: {
+        visitor_kind: 'reader',
+        your_wifi: false,
+        net_ip: '1.1.1.9',
+        net_name: 'airtel',
+        net_kind: 'line',
+        net_asn: 'AS9498',
+        net_city: 'Delhi',
+        net_region: 'Delhi',
+        net_country: 'India',
+        net_cc: 'IN',
+        scripted: true,
+      },
+      $unset: ['net_org', 'via_name', 'via_kind', 'real_ip'],
+    },
+  });
+});
+
+test('a report without a platform address or addresses of its own says only what it knows', async (t) => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
+  const calls = mockFetch(t, () => Response.json({ status: 'Ok' }));
+  await report({ 'x-forwarded-for': '198.51.100.7' }, '');
+  assert.deepEqual(sentEvent(calls).properties, {
+    distinct_id: VID,
+    $lib: 'site-edge',
+    $host: 'example.test',
+    $geoip_disable: true,
+    did: '',
+    kind: 'quick look',
+    owner: false,
+    $set: { visitor_kind: 'quick look', your_wifi: false, scripted: true },
+  });
+});
+
+test('a failed report is logged by status or name, never the token', async (t) => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
+  const logged = captureLog(t);
+  const refused = t.mock.method(
+    globalThis,
+    'fetch',
+    async () => new Response(`bad ${TOKEN}`, { status: 500 })
+  );
+  await report(VERCEL, 's');
+  refused.mock.restore();
+  t.mock.method(globalThis, 'fetch', async () => {
+    throw new TypeError(`fetch failed for ${TOKEN}`);
+  });
+  await report(VERCEL, 's');
+  assert.deepEqual(logged, [
+    'analytics: visitor report not sent (HTTP 500)',
+    'analytics: visitor report not sent (TypeError)',
+  ]);
+});
+
+test('without the project token no report is sent', async (t) => {
+  const calls = mockFetch(t, () => Response.json({ status: 'Ok' }));
+  await report(VERCEL, 'c');
+  assert.deepEqual(calls, []);
+});
+
+test('reports and page views share one address’s hourly cap', async (t) => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
+  const store = countingRedis();
+  setRedis(store);
+  const calls = mockFetch(t, () => Response.json({ status: 'Ok' }));
+  for (let i = 0; i < 100; i++) await pageview({ ...VERCEL, 'user-agent': CHROME });
+  const admitted: boolean[] = [];
+  for (let i = 0; i < 22; i++) admitted.push(await underCap('203.0.113.9'));
+  assert.deepEqual(admitted, [...Array<boolean>(20).fill(true), false, false]);
+  await pageview({ ...VERCEL, 'user-agent': CHROME });
+  assert.equal(calls.length, 100);
 });
 
 test('an address the client sent is never used', async (t) => {

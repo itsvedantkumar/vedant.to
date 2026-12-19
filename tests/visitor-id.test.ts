@@ -7,6 +7,9 @@ import assert from 'node:assert/strict';
 import { SITE_HOST } from '@/lib/constants';
 import {
   adoptedId,
+  DID_COOKIE,
+  didCookie,
+  didOf,
   isVisitorId,
   newVisitorId,
   VISITOR_COOKIE,
@@ -141,5 +144,32 @@ test('the page script hands PostHog the server’s id as an anonymous one', () =
   assert.deepEqual(visitorBootstrap(`vid=nope; vid=${ID}`), bootstrap);
   for (const cookie of ['', 'vid=not-an-id', `xvid=${ID}`, `vid=${ID.toUpperCase()}`]) {
     assert.equal(visitorBootstrap(cookie), null, cookie);
+  }
+});
+
+// --- what the visitor did (`vd`) -------------------------------------------------
+
+test('the did cookie has the id cookie’s scope and lifetime, out of scripts’ reach', () => {
+  assert.equal(DID_COOKIE, 'vd');
+  assert.equal(
+    didCookie('s', SITE_HOST),
+    `vd=s; Domain=${SITE_HOST}; Path=/; Max-Age=34560000; SameSite=Lax; Secure; HttpOnly`
+  );
+  assert.equal(
+    didCookie('0', 'my-branch.vercel.app'),
+    'vd=0; Path=/; Max-Age=34560000; SameSite=Lax; Secure; HttpOnly'
+  );
+  assert.equal(
+    didCookie('c', 'localhost'),
+    'vd=c; Path=/; Max-Age=34560000; SameSite=Lax; HttpOnly'
+  );
+});
+
+test('didOf reads the three levels and nothing else', () => {
+  assert.equal(didOf('0'), '');
+  assert.equal(didOf('s'), 's');
+  assert.equal(didOf('c'), 'c');
+  for (const bad of [undefined, '', 'S', 'cc', '1', ' c', 'x']) {
+    assert.equal(didOf(bad), null, String(bad));
   }
 });
