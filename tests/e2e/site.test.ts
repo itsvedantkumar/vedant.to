@@ -32,7 +32,7 @@ before(async () => {
   const localHosts = [`localhost:${port}`, `diary.localhost:${port}`];
   await context.route('**/*', (route) => {
     const url = new URL(route.request().url());
-    const local = localHosts.includes(url.host) && !url.pathname.startsWith('/ingest/');
+    const local = localHosts.includes(url.host) && !url.pathname.startsWith('/mx/');
     return local || url.origin === assetOrigin
       ? route.continue()
       : route.fulfill({ status: 204 });
@@ -201,16 +201,16 @@ test('the diary host shows a stranger one unlock button, off the record', async 
 
   await page.waitForLoadState('networkidle');
   assert.deepEqual(
-    requests.filter((u) => /\/ingest\/|posthog/.test(u)),
+    requests.filter((u) => /\/mx\/|posthog/.test(u)),
     [],
     'analytics requested on the diary host'
   );
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(consoleErrors, []);
 
-  // page.request skips the context's routes, which answer /ingest/ with a
+  // page.request skips the context's routes, which answer /mx/ with a
   // 204 before the server could; the server's own answer is what counts.
-  for (const path of ['/blog', '/keystatic', '/ingest/e', '/diary', '/api/keystatic/x']) {
+  for (const path of ['/blog', '/keystatic', '/mx/e', '/diary', '/api/keystatic/x']) {
     const other = await page.request.get(`${diaryOrigin}${path}`, { maxRedirects: 0 });
     assert.equal(other.status(), 404, path);
   }

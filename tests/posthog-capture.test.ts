@@ -1,14 +1,25 @@
 // Saving the dashboard's verdicts on visitors back to PostHog as person
-// properties, through the capture API with the public project token. It must
-// never throw (the page is right without it) and never log the token.
+// properties, and the server's own page view of each reader, through the
+// capture API with the public project token. Neither may ever throw (the page
+// is right without them) or log the token.
 import { afterEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { type PersonUpdate, setPersonProperties } from '@/lib/posthog/capture';
+import { stub } from '@/tests/alias-hook.mjs';
+import { setRedis } from '@/tests/fakes/redis';
+import type { PersonUpdate } from '@/lib/posthog/capture';
+
+stub('@/lib/redis', '@/tests/fakes/redis');
+
+// Dynamic, not static: the stub has to be in place before capture.ts loads
+// @/lib/redis, and static imports are hoisted above it.
+const { captureServerPageview, setPersonProperties } =
+  await import('@/lib/posthog/capture');
 
 const TOKEN = 'phc_capture_test_token';
 
 afterEach(() => {
   delete process.env.NEXT_PUBLIC_POSTHOG_KEY;
+  setRedis(null);
 });
 
 type Call = { url: string; init: RequestInit };
@@ -115,4 +126,250 @@ test('a thrown fetch returns false and logs the error name, never the token', as
   assert.equal(await setPersonProperties(UPDATES), false);
   assert.deepEqual(logged, ['analytics: labels not saved (TypeError)']);
   assert.ok(logged.every((line) => !line.includes(TOKEN) && !line.includes('visitor-')));
+});
+
+// --- the server's page view -------------------------------------------------------
+
+const VID = '0193f3a4-5b6c-7d8e-9f01-23456789abcd';
+const CHROME =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36';
+
+/** Every header Vercel adds about the reader, as it sends them. */
+const VERCEL = {
+  'x-vercel-forwarded-for': '203.0.113.9, 10.0.0.1',
+  'x-vercel-ip-city': 'S%C3%A3o%20Paulo',
+  'x-vercel-ip-country-region': 'SP',
+  'x-vercel-ip-country': 'BR',
+  'x-vercel-ip-postal-code': '01000',
+  'x-vercel-ip-latitude': '-23.5475',
+  'x-vercel-ip-longitude': '-46.6361',
+  'x-vercel-ip-timezone': 'America/Sao_Paulo',
+  'x-vercel-ja4-digest': 't13d1516h2_8daaf6152771_02713d6af862',
+};
+
+function pageview(headers: Record<string, string>, firstLoad = false) {
+  return captureServerPageview({
+    id: VID,
+    firstLoad,
+    url: 'https://example.test/quotes?x=1',
+    headers: new Headers(headers),
+  });
+}
+
+/** The one event a single send carried. */
+function sentEvent(calls: Call[]) {
+  assert.equal(calls.length, 1);
+  const body = JSON.parse(String(calls[0].init.body));
+  assert.equal(body.api_key, TOKEN);
+  assert.equal(body.batch.length, 1);
+  return body.batch[0];
+}
+
+test('a page load becomes one server_pageview carrying everything the edge knows', async (t) => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
+  const calls = mockFetch(t, () => Response.json({ status: 'Ok' }));
+  await pageview(
+    {
+      ...VERCEL,
+      'user-agent': CHROME,
+      'accept-language': 'pt-BR,pt;q=0.9,en;q=0.8',
+      referer: 'https://news.example.org/item?id=1',
+      'sec-fetch-user': '?1',
+    },
+    true
+  );
+  const { url, init } = calls[0];
+  assert.equal(url, 'https://us.i.posthog.com/batch/');
+  assert.equal(init.method, 'POST');
+  assert.equal(init.cache, 'no-store');
+  assert.ok(init.signal instanceof AbortSignal);
+  const edge = {
+    edge_city: 'São Paulo',
+    edge_region: 'SP',
+    edge_country: 'BR',
+    edge_postal: '01000',
+    edge_lat: '-23.5475',
+    edge_lon: '-46.6361',
+    edge_tz: 'America/Sao_Paulo',
+  };
+  assert.deepEqual(sentEvent(calls), {
+    event: 'server_pageview',
+    properties: {
+      distinct_id: VID,
+      $current_url: 'https://example.test/quotes?x=1',
+      $pathname: '/quotes',
+      $host: 'example.test',
+      $referrer: 'https://news.example.org/item?id=1',
+      $referring_domain: 'news.example.org',
+      $ip: '203.0.113.9',
+      $raw_user_agent: CHROME,
+      $lib: 'site-edge',
+      accept_language: 'pt-BR,pt;q=0.9,en;q=0.8',
+      sec_fetch_user: true,
+      first_load: true,
+      ...edge,
+      tls_ja4: 't13d1516h2_8daaf6152771_02713d6af862',
+      $set: edge,
+    },
+  });
+});
+
+test('absent edge headers are left out, and a direct visit says so', async (t) => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
+  const calls = mockFetch(t, () => Response.json({ status: 'Ok' }));
+  await pageview({ 'user-agent': CHROME, 'x-vercel-forwarded-for': '203.0.113.9' });
+  assert.deepEqual(sentEvent(calls).properties, {
+    distinct_id: VID,
+    $current_url: 'https://example.test/quotes?x=1',
+    $pathname: '/quotes',
+    $host: 'example.test',
+    $referrer: '$direct',
+    $referring_domain: '$direct',
+    $ip: '203.0.113.9',
+    $raw_user_agent: CHROME,
+    $lib: 'site-edge',
+    sec_fetch_user: false,
+    first_load: false,
+    $set: {},
+  });
+});
+
+test('an address the client sent is never used', async (t) => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
+  const calls = mockFetch(t, () => Response.json({ status: 'Ok' }));
+  await pageview({
+    'user-agent': CHROME,
+    'x-forwarded-for': '198.51.100.77',
+    'x-real-ip': '198.51.100.78',
+  });
+  const body = String(calls[0].init.body);
+  assert.doesNotMatch(body, /198\.51\.100/);
+  const { properties } = sentEvent(calls);
+  assert.equal('$ip' in properties, false);
+  // Without the reader's address PostHog would place them at the server.
+  assert.equal(properties.$geoip_disable, true);
+});
+
+test('bots, scripts and a missing user agent send nothing', async (t) => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
+  const calls = mockFetch(t, () => Response.json({ status: 'Ok' }));
+  for (const ua of [
+    '',
+    'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/143.0.0.0 Safari/537.36',
+    'curl/8.7.1',
+    'python-requests/2.32',
+    'facebookexternalhit/1.1',
+    'WhatsApp/2.23',
+  ]) {
+    await pageview({ ...VERCEL, 'user-agent': ua });
+  }
+  await pageview({ ...VERCEL });
+  assert.deepEqual(calls, []);
+});
+
+test('without the project token nothing is sent', async (t) => {
+  const calls = mockFetch(t, () => Response.json({ status: 'Ok' }));
+  await pageview({ ...VERCEL, 'user-agent': CHROME });
+  assert.deepEqual(calls, []);
+});
+
+test('gives up after 2 seconds, logging the error name and nothing else', async (t) => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
+  const asked: number[] = [];
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    asked.push(ms);
+    return realTimeout(5);
+  });
+  t.mock.method(globalThis, 'fetch', (_url: string, init: RequestInit) => {
+    const { promise, reject } = Promise.withResolvers<Response>();
+    init.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+    return promise;
+  });
+  const logged = captureLog(t);
+  await pageview({ ...VERCEL, 'user-agent': CHROME });
+  assert.deepEqual(asked, [2000]);
+  assert.deepEqual(logged, ['analytics: server page view not sent (TimeoutError)']);
+});
+
+test('a refusal or a thrown fetch is logged by status or name, never the token or address', async (t) => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
+  const logged = captureLog(t);
+  const refused = t.mock.method(
+    globalThis,
+    'fetch',
+    async () => new Response(`bad ${TOKEN}`, { status: 500 })
+  );
+  await pageview({ ...VERCEL, 'user-agent': CHROME });
+  refused.mock.restore();
+  t.mock.method(globalThis, 'fetch', async () => {
+    throw new TypeError(`fetch failed for ${TOKEN} from 203.0.113.9`);
+  });
+  await pageview({ ...VERCEL, 'user-agent': CHROME });
+  assert.deepEqual(logged, [
+    'analytics: server page view not sent (HTTP 500)',
+    'analytics: server page view not sent (TypeError)',
+  ]);
+});
+
+/** A Redis that counts like INCR and records every key and expiry it was asked for. */
+function countingRedis() {
+  const counts = new Map<string, number>();
+  const expiries: [string, number][] = [];
+  return {
+    counts,
+    expiries,
+    async incr(key: string) {
+      const n = (counts.get(key) ?? 0) + 1;
+      counts.set(key, n);
+      return n;
+    },
+    async expire(key: string, seconds: number) {
+      expiries.push([key, seconds]);
+      return 1;
+    },
+  };
+}
+
+test('one address sends at most 120 page views an hour', async (t) => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
+  const store = countingRedis();
+  setRedis(store);
+  const calls = mockFetch(t, () => Response.json({ status: 'Ok' }));
+  for (let i = 0; i < 122; i++) await pageview({ ...VERCEL, 'user-agent': CHROME });
+  assert.equal(calls.length, 120);
+  const hour = new Date().toISOString().slice(0, 13);
+  assert.deepEqual([...store.counts.keys()], [`visitors:spv:203.0.113.9:${hour}`]);
+  // The window is fixed: its expiry is set once, when the hour's count starts.
+  assert.deepEqual(store.expiries, [[`visitors:spv:203.0.113.9:${hour}`, 3600]]);
+  // Another address has its own count.
+  await pageview({
+    ...VERCEL,
+    'x-vercel-forwarded-for': '203.0.113.10',
+    'user-agent': CHROME,
+  });
+  assert.equal(calls.length, 121);
+});
+
+test('a failing or slow Redis does not stop the page view', async (t) => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
+  const calls = mockFetch(t, () => Response.json({ status: 'Ok' }));
+  const logged = captureLog(t);
+  setRedis({
+    incr: async () => {
+      throw new Error('redis down 203.0.113.9');
+    },
+  });
+  await pageview({ ...VERCEL, 'user-agent': CHROME });
+  setRedis({ incr: () => new Promise(() => {}) });
+  const started = Date.now();
+  await pageview({ ...VERCEL, 'user-agent': CHROME });
+  const waited = Date.now() - started;
+  assert.ok(waited >= 900 && waited < 1900, `waited ${waited} ms`);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(logged, [
+    'analytics: server page view cap not checked (Error)',
+    'analytics: server page view cap not checked (timeout)',
+  ]);
 });

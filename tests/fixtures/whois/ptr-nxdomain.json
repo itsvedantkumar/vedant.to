@@ -1,0 +1,22 @@
+{
+  "Status": 3,
+  "TC": false,
+  "RD": true,
+  "RA": true,
+  "AD": false,
+  "CD": false,
+  "Question": [
+    {
+      "name": "8.8.8.8.8.in-addr.arpa",
+      "type": 12
+    }
+  ],
+  "Authority": [
+    {
+      "name": "8.8.8.in-addr.arpa",
+      "type": 6,
+      "TTL": 60,
+      "data": "ns1.google.com. dns-admin.google.com. 1046140839 900 900 1800 60"
+    }
+  ]
+}

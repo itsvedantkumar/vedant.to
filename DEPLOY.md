@@ -354,7 +354,8 @@ Owner-specific or hard to switch off in code today; not handled by `site.config.
   owner's until you run step 2.4. `docs/diary.md`'s recovery runbook uses the original
   owner's local secrets tool; run the same `wrangler` and `scripts/diary-recover.mjs`
   commands with `DIARY_RECOVERY_PRIVATE_KEY` from your password manager.
-- **PostHog region**: the `/ingest` rewrites in `next.config.mjs` point at PostHog's US
-  hosts. An EU project needs them changed.
+- **PostHog region**: the `/mx` rewrites in `next.config.mjs` and
+  `app/mx/array/[token]/config/route.ts` point at PostHog's US hosts. An EU project needs
+  them changed.
 - **Prose**: `README.md`, `docs/` and `content/` are exempt from the identity check and
   still name the original owner and domain.

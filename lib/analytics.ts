@@ -7,9 +7,9 @@ import { DIARY_DEV_HOST } from '@/lib/diary/headers.mjs';
  * Whether the PostHog client starts at all. Never on the diary host: session
  * replay records the DOM, and a diary page is full of private text that
  * input masking does not cover. The diary's CSP
- * (`connect-src 'self'`) and the missing /ingest proxy there are the other
+ * (`connect-src 'self'`) and the missing /mx proxy there are the other
  * two locks on the same door. Never on the admin host either: nothing there
- * is public, and its proxy (proxy.ts) has no /ingest.
+ * is public, and its proxy (proxy.ts) has no /mx.
  */
 export function shouldInitAnalytics(opts: {
   key: string | undefined;

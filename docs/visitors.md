@@ -36,8 +36,8 @@ only with `include mine`, tagged `you` or `probably you`.
 - **Rejected:** our own table of visitors. A second copy of personal data to secure and back
   up.
 - **Left out of PostHog on purpose:** surveys, `identify` with a name or email, group
-  analytics, feature flags, PostHog's built-in dashboards and retention reports, device
-  fingerprinting, a location prompt, cookieless mode and address anonymising.
+  analytics, feature flags, PostHog's built-in dashboards and retention reports, a location
+  prompt or any other permission prompt, cookieless mode and address anonymising.
 
 ## Rules
 
@@ -115,7 +115,7 @@ says: …`), under the summary, with a note that an address points only to an ar
 
 | Part                                                                   | Owns                                             | Others reach it by                                           | When it fails or is slow                                                                                   |
 | ---------------------------------------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
-| Site page script (`instrumentation-client.ts`, `lib/visitor-facts.ts`) | profiles, device facts, the owner mark           | PostHog's `/ingest`                                          | Swallowed; the page is unaffected; facts go out on the next visit.                                         |
+| Site page script (`instrumentation-client.ts`, `lib/visitor-facts.ts`) | profiles, device facts, the owner mark           | PostHog's `/mx`                                              | Swallowed; the page is unaffected; facts go out on the next visit.                                         |
 | Owner cookie (`lib/analytics.ts`)                                      | "this browser is the owner's"                    | set at admin sign-in, read by the page script                | The browser stays unmarked; its visits show as a visitor until the next sign-in.                           |
 | PostHog                                                                | events, persons, labels: the source of truth     | `runHogQL` (`lib/posthog/query.ts`, 10 s limit), capture API | Each card shows `PostHog didn’t answer, try again in a minute.`; nothing is lost.                          |
 | Census (`lib/visitors/census.ts`, `judge.ts`, `labels.ts`)             | who is a person, who is the owner, the groups    | `takeCensus` on page load                                    | The visitor cards show the error line; the other cards still leave out everyone labelled on earlier loads. |
@@ -165,6 +165,42 @@ address not recorded (timeout)` and the sign-in or page goes on.
   writes), the proxycheck key, the Upstash pair. Logs carry an error name, an HTTP status or
   a short reason. A failed query is logged as its error's `name: message` (an HTTP status, a
   timeout or a failed connection), which never holds a key or an address.
+
+### What the page script collects
+
+`instrumentation-client.ts` with `lib/visitor-facts.ts` and `lib/visitor-backup.ts`. No
+permission is ever asked for. A fact the browser does not give is left out, never guessed.
+The person properties go out in one `$set` when any of them changed since this browser last
+sent them; every probe is time-limited (500 ms each, WebRTC 2 s) and a failure only leaves
+its fact out.
+
+| Property                                                                                                                 | What                                                                                                                                                                                          | Where it works                                                         |
+| ------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `device_memory_gb`, `device_cores`, `device_touch_points`, `device_pixel_ratio`, `device_color_depth`                    | hardware                                                                                                                                                                                      | memory: Chromium; the rest everywhere                                  |
+| `device_gpu`                                                                                                             | graphics chip from WebGL                                                                                                                                                                      | Chromium names the chip (`Apple M5`); Safari says `Apple GPU`          |
+| `device_model`, `device_platform_version`, `device_arch`, `device_form`                                                  | client hints: phone model, real OS version                                                                                                                                                    | Chromium                                                               |
+| `languages`, `intl_locale`, `intl_calendar`, `intl_numbering`, `intl_hour_cycle`                                         | languages and the clock and number format                                                                                                                                                     | everywhere                                                             |
+| `connection`, `connection_downlink`, `connection_rtt`, `save_data`                                                       | network speed class, Mbit/s, round trip in ms, data saver                                                                                                                                     | Chromium                                                               |
+| `prefers_dark`, `prefers_reduced_motion`, `prefers_contrast`, `prefers_forced_colors`, `prefers_reduced_data`, `pointer` | display preferences and `fine`/`coarse` pointer; a feature the browser does not know is left out                                                                                              | reduced data: Chromium behind a flag; the rest everywhere              |
+| `kbd_layout`                                                                                                             | `qwerty`, `qwertz`, `azerty`, `dvorak`, `colemak`, else the characters of six keys (`йцняфь`)                                                                                                 | Chromium                                                               |
+| `storage_quota_mb`, `private_hint`                                                                                       | storage quota; a private window guessed when the browser refuses the private file system (Safari 17+, Firefox). Chrome's incognito reports the same quota as a normal window and is not told  | everywhere                                                             |
+| `media_cams`, `media_mics`, `media_speakers`                                                                             | devices of each kind; without permission browsers list at most one of each, so read "has one"                                                                                                 | everywhere; WebKit listed no speakers                                  |
+| `adblock`                                                                                                                | an element with ad class names is hidden or removed within one frame                                                                                                                          | everywhere                                                             |
+| `webdriver`, `pdf_viewer`                                                                                                | the browser is driven by automation; built-in PDF viewer                                                                                                                                      | everywhere                                                             |
+| `in_app`                                                                                                                 | the app whose built-in browser opened the link (Instagram, Facebook, LinkedIn, X, Snapchat, TikTok, Line, WeChat, Telegram, Google app, Android web view); also on every event of the session | everywhere, from the user agent                                        |
+| `webrtc_ips`                                                                                                             | the public addresses two STUN servers (Google, Cloudflare) see; behind a VPN that lets WebRTC out directly, the real one. Also a `visitor_network` event on every load                        | Chrome and WebKit (Safari's engine) both answered in the browser check |
+| `fp_id`, `fp_confidence`, `fp_<component>`                                                                               | FingerprintJS fingerprint and its 40-odd parts (long values as short hashes)                                                                                                                  | everywhere                                                             |
+| `arrival_ref`, `arrival_utm`                                                                                             | first visit's referrer (`$direct` without one) and `utm_*` tags (`none`), set once                                                                                                            | everywhere                                                             |
+
+**The id's copies.** Besides the `vid` cookie, the script keeps the visitor id in
+localStorage (`vid`), IndexedDB (database `v`, store `k`) and Cache Storage (cache `v`, a
+made-up `/__v` entry that is never fetched). On each load, before PostHog starts (at most
+300 ms later), the oldest copy that answered in time wins (by its UUIDv7 time); when it is
+not the cookie's id, the cookie is set back to it and a `vid_restored` event carries the id
+it replaced (`vid_replaced`), the one the server just recorded its page view under. A store
+that did not answer in time is left alone. In WebKit's private sessions the Cache Storage
+copy was gone after each page load (Playwright, 19 Dec 2026); the other two copies remained
+and the restore worked.
 
 ### PostHog setup
 
