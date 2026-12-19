@@ -128,6 +128,7 @@ export default async function VisitorsPage({
       {/* The quick looks' own list leaves out everyone else: no line to say so. */}
       {!quick && (
         <LeftOut
+          readers={view.readers}
           left={view.left}
           mine={mine}
           href={`${PATH}?range=${range}${mine ? '' : '&me=1'}${narrow}`}

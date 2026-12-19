@@ -283,6 +283,7 @@ async function ReadLines({
     // range picker, 24 px to the cards.
     <div className="mt-5">
       <LeftOut
+        readers={view.readers}
         left={view.left}
         mine={mine}
         href={`/dashboard/analytics?range=${range}${mine ? '' : '&me=1'}`}

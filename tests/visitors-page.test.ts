@@ -546,7 +546,9 @@ test('list: readers only, newest first, each row saying who, where, how and what
     assert.ok(!html.includes(`/visitors/${id}?`), id);
   }
   assert.ok(
-    text.includes('left out: 1 visitor that was you · 1 automated · 1 quick look'),
+    text.includes(
+      '2 readers · 1 quick look · left out: 1 visitor that was you · 1 automated'
+    ),
     text
   );
   const toggle = tagWith(html, 'role="switch"');
@@ -571,7 +573,7 @@ test('list: with me=1 the owner’s rows come in, tagged, and the switch leaves 
   assert.ok(text.includes('example broadband · home or office line · direct'));
   assert.ok(
     text.includes(
-      'including 1 visitor that was you · left out: 1 automated · 1 quick look'
+      '2 readers · 1 quick look · including 1 visitor that was you · left out: 1 automated'
     ),
     text
   );
@@ -624,7 +626,7 @@ test('list: ?kind=quick lists the quick looks alone, kept across ranges, and sho
   assert.ok(readers.includes('showing everyone · 1 visitor'), readers);
   assert.ok(
     readers.includes(
-      'left out: 1 visitor that was you · 1 automated · 2 quick looks · 1 not labelled yet'
+      '1 reader · 2 quick looks · left out: 1 visitor that was you · 1 automated · 1 not labelled yet'
     ),
     readers
   );

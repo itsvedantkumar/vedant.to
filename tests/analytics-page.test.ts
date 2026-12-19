@@ -525,23 +525,23 @@ test('the left-out line in each of its shapes, and its switch', async (t) => {
   const shapes: { cast: Cast; me?: string; line: string; link: string | null }[] = [
     {
       cast: {},
-      line: 'left out: 1 visitor that was you · 2 automated · 1 quick look',
+      line: '7 readers · 1 quick look · left out: 1 visitor that was you · 2 automated',
       link: 'include mine',
     },
     {
       cast: {},
       me: '1',
-      line: 'including 1 visitor that was you · left out: 2 automated · 1 quick look',
+      line: '7 readers · 1 quick look · including 1 visitor that was you · left out: 2 automated',
       link: 'leave mine out',
     },
     {
       cast: { owners: [OWNER, OWNER_B], others: [] },
-      line: 'left out: 2 visitors that were you · 2 automated',
+      line: '7 readers · left out: 2 visitors that were you · 2 automated',
       link: 'include mine',
     },
     {
       cast: { bots: [], others: [] },
-      line: 'left out: 1 visitor that was you',
+      line: '7 readers · left out: 1 visitor that was you',
       link: 'include mine',
     },
     {
@@ -549,12 +549,17 @@ test('the left-out line in each of its shapes, and its switch', async (t) => {
         owners: [],
         others: [GLANCE, { ...GLANCE, id: 'glance-2' }, { id: 'new', kind: null }],
       },
-      line: 'left out: 2 automated · 2 quick looks · 1 not labelled yet',
+      line: '7 readers · 2 quick looks · left out: 2 automated · 1 not labelled yet',
       link: null,
     },
     {
       cast: { owners: [], bots: [], others: [] },
-      line: 'nothing left out.',
+      line: '7 readers · nothing left out.',
+      link: null,
+    },
+    {
+      cast: { people: [PEOPLE[0]], owners: [], bots: [], others: [] },
+      line: '1 reader · nothing left out.',
       link: null,
     },
   ];
@@ -911,7 +916,11 @@ test(
     await readUntil(() => false);
     const text = textOf(html);
     for (const title of READ_CARDS) assert.ok(html.includes(`${title}</h2>`), title);
-    assert.ok(text.includes('left out: 1 visitor that was you · 2 automated'));
+    assert.ok(
+      text.includes(
+        '7 readers · 1 quick look · left out: 1 visitor that was you · 2 automated'
+      )
+    );
     assert.ok(text.includes('all 7 visitors →'));
     assert.deepEqual(errors, []);
   }

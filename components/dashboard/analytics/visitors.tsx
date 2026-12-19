@@ -44,18 +44,37 @@ export function tagClass(tag: Tag | 'automated' | 'blocked'): string {
 }
 
 /**
- * Who the numbers leave out, under the range picker: the owner's own
- * visitors, automated ones, quick looks (a link to their list, `quickHref`)
- * and ids not labelled yet. Then the switch that brings the owner's own
- * visitors in (`href` toggles `me`, keeping the range and group); no switch
- * when none of the visitors were his.
+ * A link inside running text: 44 px tall for a thumb without pushing the
+ * lines around it apart.
+ */
+const INLINE_LINK = `inline-block -my-[13px] py-[13px] underline underline-offset-3 hover:text-blue-600 dark:hover:text-blue-400 transition-colors ${FOCUS_RING}`;
+
+/** Joins the parts of a line with ` · `. */
+function dotted(parts: readonly React.ReactNode[]): React.ReactNode {
+  return parts.map((part, i) => (
+    // By position: the parts never move within one render.
+    <Fragment key={i}>
+      {i > 0 && ' · '}
+      {part}
+    </Fragment>
+  ));
+}
+
+/**
+ * The line under the range picker: the readers counted, the quick looks (a
+ * link to their list, `quickHref`), then who the numbers leave out: the
+ * owner's own visitors, automated ones and ids not labelled yet. Then the
+ * switch that brings the owner's own visitors in (`href` toggles `me`,
+ * keeping the range and group); no switch when none of the visitors were his.
  */
 export function LeftOut({
+  readers,
   left,
   mine,
   href,
   quickHref,
 }: {
+  readers: number;
   left: View['left'];
   mine: boolean;
   href: string;
@@ -65,35 +84,22 @@ export function LeftOut({
     left.mine > 0
       ? counted(left.mine, 'visitor that was you', 'visitors that were you')
       : null;
-  const out: React.ReactNode[] = [];
-  if (yours && !mine) out.push(yours);
-  if (left.automated > 0) out.push(`${formatCount(left.automated)} automated`);
+  const parts: React.ReactNode[] = [counted(readers, 'reader')];
   if (left.quick > 0) {
-    out.push(
-      <Link href={quickHref} prefetch={false} className={LINE_LINK}>
+    parts.push(
+      <Link href={quickHref} prefetch={false} className={INLINE_LINK}>
         {counted(left.quick, 'quick look')}
       </Link>
     );
   }
+  if (mine && yours) parts.push(`including ${yours}`);
+  const out: React.ReactNode[] = [];
+  if (yours && !mine) out.push(yours);
+  if (left.automated > 0) out.push(`${formatCount(left.automated)} automated`);
   if (left.unlabelled > 0) out.push(`${formatCount(left.unlabelled)} not labelled yet`);
-  const list = out.map((part, i) => (
-    // By position: the parts never move within one render.
-    <Fragment key={i}>
-      {i > 0 && ' · '}
-      {part}
-    </Fragment>
-  ));
-  let words: React.ReactNode;
-  if (mine && yours) {
-    words = (
-      <>
-        {`including ${yours}`}
-        {out.length > 0 && ' · left out: '}
-        {list}
-      </>
-    );
-  } else if (out.length > 0) words = <>left out: {list}</>;
-  else words = 'nothing left out.';
+  if (out.length > 0) parts.push(<>left out: {dotted(out)}</>);
+  else if (!(mine && yours)) parts.push('nothing left out.');
+  const words = dotted(parts);
   return (
     <p
       className={`mt-1 mb-1 flex flex-wrap items-center justify-between gap-x-4 text-[13px] ${MUTED}`}

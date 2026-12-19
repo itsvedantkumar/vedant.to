@@ -23,6 +23,8 @@ export type View = {
    * the view: the owner's, automated, quick looks, and ids with no label yet.
    */
   left: { mine: number; automated: number; quick: number; unlabelled: number };
+  /** Current readers, counted whatever the view. */
+  readers: number;
 };
 export type Tag = 'you' | 'your wifi' | 'regular' | 'came back';
 
@@ -614,9 +616,11 @@ export function viewOf(
   opts: { mine: boolean; group?: { dim: GroupDim; value: string }; kind?: VisitorKind }
 ): View {
   const left = { mine: 0, automated: 0, quick: 0, unlabelled: 0 };
+  let readers = 0;
   const population: Visitor[] = [];
   for (const v of visitors) {
     if (!v.current) continue;
+    if (v.kind === 'reader') readers++;
     const counted = v.kind === null ? 'unlabelled' : LEFT[v.kind];
     if (counted) left[counted]++;
     if (
@@ -665,5 +669,5 @@ export function viewOf(
       (v) => !group || (inGroup(v, group.dim) && valueOf(v, group.dim) === group.value)
     )
     .sort((a, b) => Date.parse(b.lastSeen) - Date.parse(a.lastSeen));
-  return { rows, total: rows.length, groups, networks, left };
+  return { rows, total: rows.length, groups, networks, left, readers };
 }
