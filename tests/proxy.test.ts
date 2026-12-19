@@ -574,6 +574,22 @@ test('admin host: no new owner mark for a browser that has one, an API call, or 
         onAdmin('/api/dashboard/any', { cookie: `${SESSION_COOKIE}=${current}` }, 'POST'),
     ],
     ['no session', () => onAdmin('/dashboard', NAVIGATE)],
+    [
+      'login page',
+      () =>
+        onAdmin('/auth/keystatic', {
+          ...NAVIGATE,
+          cookie: `${SESSION_COOKIE}=${current}`,
+        }),
+    ],
+    [
+      'auth API opened as a page',
+      () =>
+        onAdmin('/api/auth/status', {
+          ...NAVIGATE,
+          cookie: `${SESSION_COOKIE}=${current}`,
+        }),
+    ],
   ];
   for (const [label, req] of cases) {
     epoch = null;

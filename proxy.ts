@@ -204,7 +204,8 @@ async function adminProxy(req: NextRequest, paths: RoutePaths): Promise<NextResp
   } else {
     res = new NextResponse('not found', { status: 404 });
   }
-  if (res.headers.get('x-middleware-next') === '1' && isNavigation(req)) {
+  const page = req.nextUrl.pathname === '/' || gated !== undefined;
+  if (page && res.headers.get('x-middleware-next') === '1' && isNavigation(req)) {
     await markOwner(req, res);
   }
   if (!res.headers.has('Content-Security-Policy')) {
