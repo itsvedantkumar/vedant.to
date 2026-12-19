@@ -77,7 +77,7 @@ test('signed out, the route answers 401 and asks PostHog nothing', async (t) => 
   assert.deepEqual(asked, []);
 });
 
-test('V’s own visitors are left out unless `me=1` asks for them', async (t) => {
+test('readers only, by the label stored at the visit; V’s own too when `me=1` asks for them', async (t) => {
   connect();
   const values: unknown[] = [];
   const asked = mockPostHog(t, [], values);
@@ -85,12 +85,19 @@ test('V’s own visitors are left out unless `me=1` asks for them', async (t) =>
   assert.equal((await get('?me=1')).status, 200);
   assert.equal((await get('?me=yes')).status, 200);
   assert.equal(asked.length, 3);
-  assert.match(asked[0], /visitor_kind = 'automated'/);
-  assert.match(asked[0], /visitor_mine IN \('you', 'probably you'\)/);
-  assert.match(asked[1], /visitor_kind = 'automated'/);
-  assert.doesNotMatch(asked[1], /visitor_mine/);
+  assert.match(asked[0], /person\.properties\.visitor_kind IN \('reader'\)\)/);
+  assert.match(asked[1], /person\.properties\.visitor_kind IN \('reader', 'you'\)\)/);
   assert.equal(asked[2], asked[0]);
-  assert.deepEqual(values, [{ pending: [] }, { pending: [] }, { pending: [] }]);
+  for (const sql of asked) assert.doesNotMatch(sql, /visitor_mine|automated/);
+  assert.deepEqual(values, [{}, {}, {}]);
+});
+
+test('each refresh asks PostHog again: the last 30 minutes are never cached', async (t) => {
+  connect();
+  const asked = mockPostHog(t, [[0, 'visitor-a', '/']]);
+  await get();
+  await get();
+  assert.equal(asked.length, 2);
 });
 
 test('without a PostHog key the route answers 503 and asks nothing', async (t) => {

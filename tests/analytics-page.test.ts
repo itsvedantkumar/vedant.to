@@ -1,11 +1,12 @@
 // The analytics page at /dashboard/analytics: without a PostHog key it says so
 // and asks nothing; with one, the heading and range picker come at once and
 // each card streams in, either with its numbers or its own "try again" line
-// when its query fails, without taking the page down. The owner's own visitors
-// and automated ones are left out unless `?me=1` brings the owner's back.
-// PostHog and proxycheck are a mocked fetch; the Keystatic reader is
-// tests/fakes/reader.ts. Fixtures use invented public addresses only
-// (documentation ranges are refused as not public).
+// when its query fails, without taking the page down. The cards count readers
+// only, by the `visitor_kind` decided at the visit; the owner's own visitors
+// come back with `?me=1`, quick looks have their own list, and automated
+// visitors are only counted. PostHog is a mocked fetch answering by SQL text;
+// the Keystatic reader is tests/fakes/reader.ts. Fixtures use invented public
+// addresses only.
 import { afterEach, beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { renderToReadableStream } from 'react-dom/server';
@@ -17,24 +18,18 @@ import { request } from '@/tests/fakes/next-headers';
 import { setRedis } from '@/tests/fakes/redis';
 import { VisitorRedis } from '@/tests/helpers/fake-visitor-redis';
 import {
+  clearHogQLCache,
   flowSql,
   liveSql,
-  pagesSql,
   problemsSql,
-  readDepthSql,
-  sourcesSql,
-  totalsSql,
-  trendSql,
-  visitsSql,
   type Audience,
 } from '@/lib/posthog/query';
 import {
-  CHROME_SQL,
+  PEOPLE_KEYS,
+  activitySql,
   arrivalsSql,
-  linksSql,
-  profilesSql,
-  readingSql,
-  seenSql,
+  peopleSql,
+  type PeopleKey,
 } from '@/lib/visitors/query';
 import type { AnalyticsRange } from '@/lib/validation';
 
@@ -70,37 +65,30 @@ type Calls = {
   sql: string[];
   /** The `values` each HogQL text was asked with (the last time). */
   values: Map<string, unknown>;
-  /** Addresses asked of proxycheck. */
-  lookups: string[];
   /** Label batches sent to PostHog's capture API. */
   batches: unknown[];
 };
 
 /**
  * Answers each HogQL query by its SQL (a missing entry is a 500) and each
- * proxycheck lookup from `nets` (an address missing there goes unanswered).
+ * capture batch with `batchStatus`. Starts from an empty one-minute cache, so
+ * each render asks PostHog again.
  */
 function mockPostHog(
   t: TestContext,
   answers: Map<string, unknown[][]>,
-  nets: Record<string, unknown> = {}
+  batchStatus = 200
 ): Calls {
-  const calls: Calls = { sql: [], values: new Map(), lookups: [], batches: [] };
+  clearHogQLCache();
+  const calls: Calls = { sql: [], values: new Map(), batches: [] };
   t.mock.method(globalThis, 'fetch', async (input: string, init: RequestInit) => {
     const url = new URL(String(input));
     if (url.hostname === 'us.i.posthog.com') {
       assert.equal(url.pathname, '/batch/');
       calls.batches.push(JSON.parse(String(init.body)));
-      return new Response(null, { status: 200 });
+      return new Response(null, { status: batchStatus });
     }
-    if (url.hostname === 'proxycheck.io') {
-      const ips = (new URLSearchParams(String(init.body)).get('ips') ?? '').split(',');
-      calls.lookups.push(...ips);
-      return Response.json({
-        status: 'ok',
-        ...Object.fromEntries(ips.filter((ip) => nets[ip]).map((ip) => [ip, nets[ip]])),
-      });
-    }
+    assert.equal(url.hostname, 'us.posthog.com', `asked ${url.hostname}`);
     const { query } = JSON.parse(String(init.body));
     calls.sql.push(query.query);
     calls.values.set(query.query, query.values);
@@ -112,214 +100,208 @@ function mockPostHog(
   return calls;
 }
 
-/**
- * Wraps a mocked fetch so the problems query answers 7 page errors with
- * nobody pending and 4 with ids pending; every other request goes to `inner`.
- */
-function wrapProblems(inner: typeof fetch, problems: string) {
-  return async (input: string, init: RequestInit) => {
-    const res = await inner(input, init);
-    if (new URL(String(input)).hostname !== 'us.posthog.com') return res;
-    const { query } = JSON.parse(String(init.body));
-    if (query.query !== problems) return res;
-    const errors = query.values.pending.length === 0 ? 7 : 4;
-    return Response.json({ results: [[errors, 0, 0]] });
-  };
-}
-
-// --- the census's answers --------------------------------------------------------
+// --- the read's answers ----------------------------------------------------------
 
 const LINE = '1.1.1.10';
 const MOBILE = '1.1.1.11';
 
-function net(provider: string, type: string) {
-  return {
-    network: { asn: 'AS64500', provider, organisation: null, type },
-    detections: { vpn: false, proxy: false, tor: false, hosting: false },
-    operator: null,
-  };
-}
-
-const NETS = {
-  [LINE]: net('Example Broadband Ltd', 'Business'),
-  [MOBILE]: net('Example Mobile', 'Wireless'),
+type Net = { ip: string; name: string; kind: string; asn: string };
+const BROADBAND: Net = {
+  ip: LINE,
+  name: 'example broadband',
+  kind: 'line',
+  asn: 'AS64500',
+};
+const CARRIER: Net = {
+  ip: MOBILE,
+  name: 'example mobile',
+  kind: 'mobile',
+  asn: 'AS64501',
 };
 
-type Seen = {
+type Who = {
   id: string;
+  /** The stored `visitor_kind`; null: PostHog holds no person for the id. */
+  kind?: string | null;
+  yourWifi?: boolean;
   last?: string;
+  /** Seen in the range; false: only in the period before it. */
+  current?: boolean;
   days?: number;
   clicks?: number;
   /** The script's page views; 0 with `server` above 0 is a reader who blocked it. */
   views?: number;
   /** Page views the server counted. */
   server?: number;
-  traffic?: string;
-  ip?: string | null;
+  /** The earliest server page view; by default 1 Nov when the server saw any. */
+  serverFirst?: string;
+  net?: Net;
   city?: string;
   radius?: number | null;
   deviceType?: string;
   os?: string;
   browser?: string;
   paths?: string[];
-  /** The earliest server page view; by default 1 Nov when the server saw any. */
-  serverFirst?: string;
+  /** Seconds read and furthest scroll on one page, as the script reported it. */
+  read?: { path: string; seconds: number; depth: number };
+  fp?: string;
+  /** How they first arrived: PostHog's channel and referring site. */
+  channel?: string;
+  site?: string;
+  /** Person properties beyond the ones above, as PostHog holds them. */
+  extra?: Partial<Record<PeopleKey, unknown>>;
 };
 
-/** One `seen` row in the query's column order (see `seenSql`). */
-function seenRow(s: Seen): unknown[] {
+/** The chart bucket every fixture's page views and visits fall in. */
+const BUCKET = 5;
+const key = (w: Who) => (w.current === false ? 0 : 100000) + BUCKET;
+
+/** One `activitySql` row in the query's column order. */
+function activityRow(w: Who): unknown[] {
+  const views = w.views ?? 3;
+  const clicks = w.clicks ?? 2;
+  const paths = w.paths ?? ['/'];
+  const read = w.read ? [[[w.read.path], [w.read.seconds]]] : [[[], []]];
   return [
-    s.id,
+    w.id,
     '2026-12-01T10:00:00.000000+05:30',
-    s.last ?? '2026-12-18T10:00:00.000000+05:30',
+    w.last ?? '2026-12-18T10:00:00.000000+05:30',
+    w.current === false ? 0 : 1,
+    w.days ?? 1,
     1,
-    1,
-    s.days ?? 1,
-    s.views ?? 3,
-    s.clicks ?? 2,
-    s.ip ?? null,
-    s.city ?? 'New Delhi',
-    'Delhi',
-    'IN',
-    'India',
-    'Asia/Kolkata',
-    'Asia/Kolkata',
-    s.deviceType ?? 'Desktop',
-    null,
-    s.os ?? 'Windows',
-    '10',
-    s.browser ?? 'Chrome',
-    159,
-    'en-IN',
-    1920,
-    1080,
-    null,
-    s.traffic ?? 'Regular',
-    null,
-    s.paths ?? ['/'],
-    [],
-    s.radius === undefined ? 20 : s.radius,
-    s.server ?? 0,
-    (s.views ?? 3) + (s.clicks ?? 2),
-    null,
-    null,
-    null,
-    null,
-    null,
-    null,
-    null,
+    views,
+    clicks,
+    w.server ?? 0,
+    views + clicks,
+    paths,
     // The server saw the same pages the script did.
-    s.server ? (s.paths ?? ['/']) : [],
-    null,
-    null,
+    w.server ? paths : [],
     ['2026-12-18'],
-    null,
-    null,
-    // The script sent nothing but its page views, leaves and clicks.
-    0,
+    w.net ? [w.net.ip] : [],
     // `minIf` over no server page view is the epoch.
-    s.serverFirst ??
-      (s.server ? '2026-11-01T10:00:00.000000+05:30' : '1970-01-01T05:30:00+05:30'),
+    w.serverFirst ??
+      (w.server ? '2026-11-01T10:00:00.000000+05:30' : '1970-01-01T05:30:00+05:30'),
+    ...read,
+    w.read ? [[w.read.path], [w.read.depth]] : [[], []],
+    views > 0 ? [[key(w)], [views]] : [[], []],
+    w.current === false ? [] : paths,
+    w.read && w.current !== false ? [[w.read.path], [w.read.depth]] : [[], []],
+    w.read && w.current !== false ? [[w.read.path], [1]] : [[], []],
+    '2026-12-19',
+    12,
     NOW,
   ];
 }
 
-/** One `profiles` row (see `profilesSql`): the owner flag, the stored kind, the fingerprint. */
-function profileRow(
-  id: string,
-  owner: string | null,
-  kind: string | null = null,
-  fp: string | null = null
-) {
-  return [id, owner, kind, ...Array<null>(20).fill(null), fp, null, null, null];
+/** One `peopleSql` row: `[id, …PEOPLE_KEYS]`. */
+function personRow(w: Who): unknown[] {
+  const props: Partial<Record<PeopleKey, unknown>> = {
+    visitor_kind: w.kind === undefined ? 'reader' : w.kind,
+    your_wifi: w.yourWifi ?? null,
+    net_ip: w.net?.ip ?? null,
+    net_name: w.net?.name ?? null,
+    net_kind: w.net?.kind ?? null,
+    net_asn: w.net?.asn ?? null,
+    $geoip_city_name: w.city ?? 'New Delhi',
+    $geoip_subdivision_1_name: 'Delhi',
+    $geoip_country_code: 'IN',
+    $geoip_country_name: 'India',
+    $geoip_accuracy_radius: w.radius === undefined ? 20 : w.radius,
+    $device_type: w.deviceType ?? 'Desktop',
+    $os: w.os ?? 'Windows',
+    $os_version: '10',
+    $browser: w.browser ?? 'Chrome',
+    $browser_version: 159,
+    $screen_width: 1920,
+    $screen_height: 1080,
+    intl_zone: 'Asia/Kolkata',
+    fp_id: w.fp ?? null,
+    ...w.extra,
+  };
+  return [w.id, ...PEOPLE_KEYS.map((k) => props[k] ?? null)];
+}
+
+/** One `arrivalsSql` row: one visit of a minute in the fixtures' bucket. */
+function arrivalRow(w: Who): unknown[] {
+  const channel = w.channel ?? 'Direct';
+  return [
+    w.id,
+    channel,
+    w.site ?? null,
+    60,
+    [[key(w)], [1]],
+    [[key(w)], [60]],
+    w.current === false ? [[], []] : [[`${channel}\n${w.site ?? '$direct'}`], [1]],
+  ];
 }
 
 /** Hours before NOW, as PostHog writes a timestamp. */
 const ago = (hours: number) =>
   new Date(Date.parse(NOW) - hours * 3_600_000).toISOString().replace('Z', '+00:00');
 
-/** Seven people, two owner's browsers and three automated visitors. */
-const PEOPLE: Seen[] = [
-  { id: 'p1', last: ago(1), days: 4, ip: LINE, paths: ['/', '/blog/hello'] },
-  { id: 'p2', last: ago(2), days: 2, ip: LINE, paths: ['/daily/d1'] },
+/** Seven readers, the owner's browser, two automated visitors, a quick look. */
+const PEOPLE: Who[] = [
+  {
+    id: 'p1',
+    last: ago(1),
+    days: 4,
+    net: BROADBAND,
+    paths: ['/', '/blog/hello'],
+    read: { path: '/blog/hello', seconds: 95, depth: 0.95 },
+    channel: 'Organic Search',
+    site: 'www.example.com',
+  },
+  { id: 'p2', last: ago(2), days: 2, net: BROADBAND, paths: ['/daily/d1'] },
   {
     id: 'p3',
     last: ago(3),
-    ip: LINE,
+    net: BROADBAND,
     deviceType: 'Mobile',
     os: 'iOS',
     browser: 'Mobile Safari',
   },
-  { id: 'p4', last: ago(4), ip: MOBILE, deviceType: 'Mobile', os: 'Android' },
+  { id: 'p4', last: ago(4), net: CARRIER, deviceType: 'Mobile', os: 'Android' },
   { id: 'p5', last: ago(5) },
   { id: 'p6', last: ago(6), city: 'Mumbai' },
   { id: 'p7', last: ago(7) },
 ];
-const OWNER: Seen = { id: 'owner-a', last: ago(0.5), os: 'Mac OS X' };
-const OWNER_B: Seen = { id: 'owner-b', last: ago(0.6), os: 'Mac OS X' };
-const BOTS: Seen[] = [
-  { id: 'bot-new', clicks: 0, traffic: 'Automation' },
-  { id: 'bot-old', clicks: 0, traffic: 'Automation' },
+const OWNER: Who = { id: 'owner-a', kind: 'you', last: ago(0.5), os: 'Mac OS X' };
+const OWNER_B: Who = { id: 'owner-b', kind: 'you', last: ago(0.6), os: 'Mac OS X' };
+const BOTS: Who[] = [
+  { id: 'bot-new', kind: 'automated', clicks: 0 },
+  { id: 'bot-old', kind: 'automated', clicks: 0 },
 ];
+const GLANCE: Who = { id: 'glance', kind: 'quick look', views: 1, clicks: 0 };
 
-type Cast = {
-  people?: Seen[];
-  owners?: Seen[];
-  bots?: Seen[];
-  /** Browser fingerprints (`fp_id`) by visitor id. */
-  fps?: Record<string, string>;
-};
+type Cast = { people?: Who[]; owners?: Who[]; bots?: Who[]; others?: Who[] };
 
-/** The census's four answers for a cast of visitors. */
-function censusAnswers(
+/** The read's three answers for a cast of visitors. */
+function readAnswers(
   range: AnalyticsRange,
-  { people = PEOPLE, owners = [OWNER], bots = BOTS, fps = {} }: Cast = {}
+  { people = PEOPLE, owners = [OWNER], bots = BOTS, others = [GLANCE] }: Cast = {}
 ): [string, unknown[][]][] {
+  const everyone = [...owners, ...people, ...bots, ...others];
   return [
-    [seenSql(range), [...owners, ...people, ...bots].map(seenRow)],
-    [
-      profilesSql(),
-      [
-        ...owners.map((o) => profileRow(o.id, 'true')),
-        // Already stored as automated: no need to leave it out by id.
-        profileRow('bot-old', null, 'automated'),
-        ...Object.entries(fps).map(([id, fp]) => profileRow(id, null, null, fp)),
-      ],
-    ],
-    [readingSql(range), [['p1', '/blog/hello', 95, 0.95]]],
-    [arrivalsSql(), [['p1', 'Organic Search', 'www.example.com', 300]]],
-    [CHROME_SQL, [['2026-12-01', 159]]],
-    [linksSql(range), []],
+    [activitySql(range), everyone.map(activityRow)],
+    [peopleSql(), everyone.filter((w) => w.kind !== null).map(personRow)],
+    [arrivalsSql(range), everyone.map(arrivalRow)],
   ];
 }
 
-const leaveMine: Audience = { mine: false, pending: [] };
-const keepMine: Audience = { mine: true, pending: [] };
+const leaveMine: Audience = { mine: false };
+const keepMine: Audience = { mine: true };
 
-/** The six cards' queries for a range and whether the owner's visitors count. */
+/** The three queries of the cards the read does not feed. */
 function cardSql(range: AnalyticsRange, audience = leaveMine): string[] {
-  return [
-    totalsSql(range, audience),
-    trendSql(range, audience),
-    visitsSql(range, audience),
-    pagesSql(range, audience),
-    readDepthSql(range, audience),
-    sourcesSql(range, audience),
-    flowSql(range, audience),
-    problemsSql(range, audience),
-    liveSql(audience),
-  ];
+  return [flowSql(range, audience), problemsSql(range, audience), liveSql(audience)];
 }
 
 /** Every query the page asks for one range. */
 function everySql(range: AnalyticsRange, audience = leaveMine): string[] {
   return [
-    seenSql(range),
-    profilesSql(),
-    readingSql(range),
-    arrivalsSql(),
-    CHROME_SQL,
-    linksSql(range),
+    activitySql(range),
+    peopleSql(),
+    arrivalsSql(range),
     ...cardSql(range, audience),
   ];
 }
@@ -358,12 +340,11 @@ function connect() {
 
 test('the page checks the session itself and asks nothing without one', async (t) => {
   connect();
-  const calls = mockPostHog(t, new Map(censusAnswers('7d')), NETS);
+  const calls = mockPostHog(t, new Map(readAnswers('7d')));
   session.signedIn = false;
   await assert.rejects(render('7d', '1'), /redirect to sign-in/);
   assert.deepEqual(session.checked, ['/dashboard/analytics']);
   assert.deepEqual(calls.sql, []);
-  assert.deepEqual(calls.lookups, []);
 });
 
 test('a signed-in load records the owner’s address the platform saw, and a signed-out one does not', async (t) => {
@@ -375,7 +356,7 @@ test('a signed-in load records the owner’s address the platform saw, and a sig
     'x-vercel-forwarded-for': '1.1.1.77',
     'x-forwarded-for': '1.0.0.9',
   });
-  mockPostHog(t, new Map(censusAnswers('30d')), NETS);
+  mockPostHog(t, new Map(readAnswers('30d')));
 
   session.signedIn = false;
   await assert.rejects(render('30d'), /redirect to sign-in/);
@@ -384,8 +365,8 @@ test('a signed-in load records the owner’s address the platform saw, and a sig
   session.signedIn = true;
   await render('30d');
   assert.deepEqual(
-    redis.sets.filter((s) => s.key.startsWith('visitors:owner-ip:')),
-    [{ key: 'visitors:owner-ip:1.1.1.77', ex: 400 * 86_400 }]
+    redis.sets.filter((s) => s.key.startsWith('visitors:owner-line:')),
+    [{ key: 'visitors:owner-line:1.1.1.77', ex: 7 * 86_400 }]
   );
 });
 
@@ -397,7 +378,7 @@ test('a Redis failure while recording the owner’s address leaves the page as i
   const errors: string[] = [];
   t.mock.method(console, 'error', (line: string) => errors.push(line));
   request.headers = new Headers({ 'x-vercel-forwarded-for': '1.1.1.77' });
-  mockPostHog(t, new Map(censusAnswers('30d')), NETS);
+  mockPostHog(t, new Map(readAnswers('30d')));
   const text = textOf(await render('30d'));
   assert.ok(text.includes('all 7 visitors →'));
   assert.ok(
@@ -407,10 +388,28 @@ test('a Redis failure while recording the owner’s address leaves the page as i
   assert.ok(errors.every((line) => !line.includes('1.1.1.77')));
 });
 
-test('the census’s labels are saved to PostHog in one batch beside the cards', async (t) => {
+test('the groups the page worked out are saved to PostHog one way, never a label decided at the visit', async (t) => {
   connect();
   process.env.NEXT_PUBLIC_POSTHOG_KEY = 'phc_page_test';
-  const calls = mockPostHog(t, new Map(censusAnswers('30d')), NETS);
+  // Ids no other test saves, so nothing is remembered as sent already.
+  const people: Who[] = [
+    { ...PEOPLE[0], id: 'save-1' },
+    // Its groups are stored as they are: nothing to send.
+    {
+      id: 'save-2',
+      last: ago(2),
+      extra: {
+        visitor_loyalty: 'first-time',
+        visitor_reads: 'home',
+        visitor_depth: 'glance',
+        visitor_source: 'direct or apps',
+      },
+    },
+  ];
+  const calls = mockPostHog(
+    t,
+    new Map(readAnswers('30d', { people, owners: [], bots: [], others: [] }))
+  );
   await render('30d');
   assert.equal(calls.batches.length, 1);
   const { api_key, batch } = calls.batches[0] as {
@@ -418,17 +417,33 @@ test('the census’s labels are saved to PostHog in one batch beside the cards',
     batch: { properties: { distinct_id: string; $set: Record<string, string> } }[];
   };
   assert.equal(api_key, 'phc_page_test');
-  const bot = batch.find((b) => b.properties.distinct_id === 'bot-new');
-  assert.deepEqual(bot?.properties.$set, {
-    visitor_kind: 'automated',
-    visitor_why: 'flagged by posthog',
-    visitor_mine: '',
-    visitor_loyalty: 'first-time',
-    visitor_reads: 'home',
-    visitor_depth: 'glance',
-    visitor_source: 'other',
-    visitor_script: 'ran',
-  });
+  assert.deepEqual(
+    batch.map((b) => [b.properties.distinct_id, b.properties.$set]),
+    [
+      [
+        'save-1',
+        {
+          visitor_loyalty: 'regular',
+          visitor_reads: 'blog',
+          visitor_depth: 'end',
+          visitor_source: 'search',
+        },
+      ],
+    ]
+  );
+});
+
+test('a failed save of the groups leaves the page as it is', async (t) => {
+  connect();
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = 'phc_page_test';
+  const errors: string[] = [];
+  t.mock.method(console, 'error', (line: string) => errors.push(line));
+  const people = PEOPLE.map((w) => ({ ...w, id: `unsaved-${w.id}` }));
+  const calls = mockPostHog(t, new Map(readAnswers('30d', { people })), 503);
+  const html = await render('30d');
+  assert.equal(calls.batches.length, 1);
+  assert.ok(textOf(html).includes('all 7 visitors →'));
+  assert.equal(count(html, SECTION_ERROR), 3, 'only the three unanswered queries');
 });
 
 test('without a PostHog key the page says analytics is not connected and asks nothing', async (t) => {
@@ -438,6 +453,13 @@ test('without a PostHog key the page says analytics is not connected and asks no
   assert.ok(!html.includes(SECTION_ERROR));
   assert.deepEqual(calls.sql, []);
 });
+
+/** The cards the read does not feed. */
+const QUERY_CARDS = [
+  'right now',
+  'how they moved through the site',
+  'problems readers hit',
+];
 
 const CARDS = [
   'people who visited',
@@ -454,6 +476,7 @@ const CARDS = [
   'how they moved through the site',
   'problems readers hit',
 ];
+const READ_CARDS = CARDS.filter((title) => !QUERY_CARDS.includes(title));
 
 test('every card shows its own error line when PostHog fails, and never the key', async (t) => {
   connect();
@@ -466,35 +489,35 @@ test('every card shows its own error line when PostHog fails, and never the key'
   assert.ok(!html.includes('phx_page_test'));
 });
 
-test('a failed census leaves the six query cards working and fails the seven it feeds', async (t) => {
+test('a failed read of the visitors leaves the three query cards working and fails the ten it feeds', async (t) => {
   connect();
-  const calls = mockPostHog(
+  const errors: string[] = [];
+  t.mock.method(console, 'error', (line: string) => errors.push(line));
+  mockPostHog(
     t,
     new Map<string, unknown[][]>([
-      // The census's `seen` query is left out: PostHog answers 500 for it.
-      ...censusAnswers('30d').filter(([sql]) => sql !== seenSql('30d')),
-      [totalsSql('30d', leaveMine), [[15, 40, 10, 22]]],
-      [trendSql('30d', leaveMine), [[0, 5, 4, 8, '2026-12-05', 14]]],
-      [visitsSql('30d', leaveMine), [[1, 5, 7, 700, '2026-12-05', 14]]],
-      [pagesSql('30d', leaveMine), [['/blog/hello', 9]]],
-      [sourcesSql('30d', leaveMine), [['Direct', '$direct', 8]]],
+      // The activity query is left out: PostHog answers 500 for it.
+      ...readAnswers('30d').filter(([sql]) => sql !== activitySql('30d')),
       [flowSql('30d', leaveMine), [['$direct', '/blog/hello', null, null, 6]]],
       [problemsSql('30d', leaveMine), [[1, 0, 0]]],
       [liveSql(leaveMine), [[0, 'visitor-a', '/blog/hello']]],
-    ]),
-    NETS
+    ])
   );
   const html = await render('30d');
   const text = textOf(html);
-  assert.equal(count(html, SECTION_ERROR), 7);
-  assert.ok(text.includes('Hello there'));
-  assert.ok(text.includes('direct or apps'));
+  assert.equal(count(html, SECTION_ERROR), READ_CARDS.length);
+  for (const title of READ_CARDS) {
+    assert.ok(cardText(html, title).includes(SECTION_ERROR), title);
+  }
   assert.ok(text.includes('direct → Hello there → left'));
-  assert.ok(text.includes('times a page broke'));
+  assert.ok(text.includes('times a page broke1'));
   assert.ok(!text.includes('left out'));
-  // Stored labels still leave people out; no ids are pending without a census.
-  assert.deepEqual(calls.values.get(totalsSql('30d', leaveMine)), { pending: [] });
-  assert.deepEqual(calls.lookups, []);
+  assert.ok(
+    errors.includes(
+      'analytics: visitors failed (PostHogQueryError: PostHog query failed with HTTP 500)'
+    ),
+    errors.join('\n')
+  );
 });
 
 test('the left-out line in each of its shapes, and its switch', async (t) => {
@@ -502,31 +525,46 @@ test('the left-out line in each of its shapes, and its switch', async (t) => {
   const shapes: { cast: Cast; me?: string; line: string; link: string | null }[] = [
     {
       cast: {},
-      line: 'left out: 1 visitor that was you · 2 automated',
+      line: '7 readers · 1 quick look · left out: 1 visitor that was you · 2 automated',
       link: 'include mine',
     },
     {
       cast: {},
       me: '1',
-      line: 'including 1 visitor that was you · left out: 2 automated',
+      line: '7 readers · 1 quick look · including 1 visitor that was you · left out: 2 automated',
       link: 'leave mine out',
     },
     {
-      cast: { owners: [OWNER, OWNER_B] },
-      line: 'left out: 2 visitors that were you · 2 automated',
+      cast: { owners: [OWNER, OWNER_B], others: [] },
+      line: '7 readers · left out: 2 visitors that were you · 2 automated',
       link: 'include mine',
     },
     {
-      cast: { bots: [] },
-      line: 'left out: 1 visitor that was you',
+      cast: { bots: [], others: [] },
+      line: '7 readers · left out: 1 visitor that was you',
       link: 'include mine',
     },
-    { cast: { owners: [] }, line: 'left out: 2 automated', link: null },
-    { cast: { owners: [], bots: [] }, line: 'nothing left out.', link: null },
+    {
+      cast: {
+        owners: [],
+        others: [GLANCE, { ...GLANCE, id: 'glance-2' }, { id: 'new', kind: null }],
+      },
+      line: '7 readers · 2 quick looks · left out: 2 automated · 1 not labelled yet',
+      link: null,
+    },
+    {
+      cast: { owners: [], bots: [], others: [] },
+      line: '7 readers · nothing left out.',
+      link: null,
+    },
+    {
+      cast: { people: [PEOPLE[0]], owners: [], bots: [], others: [] },
+      line: '1 reader · nothing left out.',
+      link: null,
+    },
   ];
   for (const { cast, me, line, link } of shapes) {
-    const answers = new Map(censusAnswers('30d', cast));
-    mockPostHog(t, answers, NETS);
+    mockPostHog(t, new Map(readAnswers('30d', cast)));
     const html = await render('30d', me);
     const text = textOf(html);
     assert.ok(text.includes(line), `${line} in ${text.slice(0, 300)}`);
@@ -547,6 +585,31 @@ test('the left-out line in each of its shapes, and its switch', async (t) => {
   }
 });
 
+test('the quick looks are counted apart from the cards and open their own list', async (t) => {
+  connect();
+  const glances = [GLANCE, { ...GLANCE, id: 'glance-2' }, { ...GLANCE, id: 'glance-3' }];
+  mockPostHog(t, new Map(readAnswers('30d', { others: glances })));
+  const html = await render('30d');
+  const quick = html.match(/<a [^>]*>3 quick looks<\/a>/)?.[0];
+  assert.ok(quick, 'the quick looks are a link');
+  assert.ok(
+    quick.includes('href="/dashboard/analytics/visitors?range=30d&amp;kind=quick"'),
+    quick
+  );
+  // Seven readers, the quick looks in no card.
+  assert.ok(textOf(html).includes('all 7 visitors →'));
+  assert.ok(cardText(html, 'people who visited').includes('visitors7'));
+  for (const id of ['glance', 'glance-2']) assert.ok(!html.includes(`/visitors/${id}?`));
+
+  mockPostHog(t, new Map(readAnswers('30d', { others: glances })));
+  const mine = await render('30d', '1');
+  assert.ok(
+    mine.includes(
+      'href="/dashboard/analytics/visitors?range=30d&amp;me=1&amp;kind=quick"'
+    )
+  );
+});
+
 /** One card's words, from its heading to the end of its section. */
 function cardText(html: string, title: string): string {
   const at = html.indexOf(`${title}</h2>`);
@@ -554,16 +617,45 @@ function cardText(html: string, title: string): string {
   return textOf(html.slice(at, html.indexOf('</section>', at)));
 }
 
+test('a reader whose old labels still say it was the owner counts as the reader it is (19 Dec)', async (t) => {
+  connect();
+  // Stored at the visit as a reader; the census of before wrote `visitor_mine`
+  // and the browser the test-user flag. Neither is read to decide who counts.
+  const stale: Who = {
+    id: 'stale-reader',
+    last: ago(0.2),
+    extra: { visitor_kind: 'reader' },
+  };
+  const calls = mockPostHog(
+    t,
+    new Map(readAnswers('30d', { people: [stale], owners: [], bots: [], others: [] }))
+  );
+  const html = await render('30d');
+  const text = textOf(html);
+  assert.ok(cardText(html, 'people who visited').includes('visitors1'));
+  assert.ok(html.includes('/visitors/stale-reader?range=30d"'));
+  assert.ok(text.includes('all 1 visitor →'));
+  assert.ok(text.includes('nothing left out.'));
+  for (const sql of calls.sql) {
+    assert.ok(!sql.includes('visitor_mine'), sql);
+    assert.ok(!sql.includes('$internal_or_test_user'), sql);
+  }
+  for (const sql of cardSql('30d')) {
+    assert.ok(calls.sql.includes(sql), sql);
+    assert.ok(sql.includes("person.properties.visitor_kind IN ('reader')"), sql);
+  }
+});
+
 test('the reconciliation line: what the server saw, what the script reported, who blocked it, each opening its list', async (t) => {
   connect();
-  const people: Seen[] = [
+  const people: Who[] = [
     { id: 'p1', last: ago(1), server: 2 },
     // The server saw two pages; the script sent nothing.
     { id: 'p2', last: ago(2), server: 2, views: 0, clicks: 0 },
     { id: 'p3', last: ago(3) },
   ];
   const cast = { people, owners: [{ ...OWNER, server: 1 }] };
-  mockPostHog(t, new Map(censusAnswers('30d', cast)), NETS);
+  mockPostHog(t, new Map(readAnswers('30d', cast)));
   const html = await render('30d');
   const text = textOf(html);
   assert.ok(
@@ -582,7 +674,7 @@ test('the reconciliation line: what the server saw, what the script reported, wh
   }
 
   // With the owner's visitors counted, the owner's server page view counts too.
-  mockPostHog(t, new Map(censusAnswers('30d', cast)), NETS);
+  mockPostHog(t, new Map(readAnswers('30d', cast)));
   const mine = await render('30d', '1');
   assert.ok(
     textOf(mine).includes('server saw 3 readers · script reported 3 · 1 blocked it')
@@ -597,7 +689,7 @@ test('the reconciliation line: what the server saw, what the script reported, wh
 test('a range that starts before the server counted compares only readers since then, and says so', async (t) => {
   connect();
   // NOW is 19 Dec 12:00 in India; the server's first page view 5 hours before.
-  const people: Seen[] = [
+  const people: Who[] = [
     { id: 'p1', last: ago(1), server: 2, serverFirst: ago(5) },
     { id: 'p2', last: ago(2), server: 2, views: 0, clicks: 0, serverFirst: ago(4) },
     { id: 'p3', last: ago(3) },
@@ -605,7 +697,7 @@ test('a range that starts before the server counted compares only readers since 
     { id: 'p4', last: ago(30) },
     { id: 'p5', last: ago(48) },
   ];
-  mockPostHog(t, new Map(censusAnswers('30d', { people })), NETS);
+  mockPostHog(t, new Map(readAnswers('30d', { people })));
   const text = textOf(await render('30d'));
   assert.ok(
     text.includes(
@@ -619,7 +711,7 @@ test('without a server page view among the readers, the reconciliation line is h
   connect();
   // Only the owner's browser has one, and it is left out.
   const cast = { owners: [{ ...OWNER, server: 1 }] };
-  mockPostHog(t, new Map(censusAnswers('30d', cast)), NETS);
+  mockPostHog(t, new Map(readAnswers('30d', cast)));
   const html = await render('30d');
   assert.ok(!textOf(html).includes('server saw'));
   assert.ok(!html.includes('seen='));
@@ -635,7 +727,8 @@ test('readers one fingerprint links to someone already counted are said under th
     [{ p1: 'fp-a', p4: 'fp-a' }, null],
   ];
   for (const [fps, line] of shapes) {
-    mockPostHog(t, new Map(censusAnswers('30d', { fps })), NETS);
+    const people = PEOPLE.map((w) => ({ ...w, fp: fps[w.id] }));
+    mockPostHog(t, new Map(readAnswers('30d', { people })));
     const html = await render('30d');
     const headline = cardText(html, 'people who visited');
     if (line === null) assert.ok(!headline.includes('already counted'), headline);
@@ -648,13 +741,9 @@ test('the cards that only the script feeds say so', async (t) => {
   mockPostHog(
     t,
     new Map<string, unknown[][]>([
-      ...censusAnswers('30d'),
-      [totalsSql('30d', leaveMine), [[15, 40, 10, 22]]],
-      [trendSql('30d', leaveMine), [[0, 5, 4, 8, '2026-12-05', 14]]],
-      [visitsSql('30d', leaveMine), [[1, 5, 7, 700, '2026-12-05', 14]]],
+      ...readAnswers('30d'),
       [flowSql('30d', leaveMine), [['$direct', '/blog/hello', null, null, 6]]],
-    ]),
-    NETS
+    ])
   );
   const html = await render('30d');
   for (const title of [
@@ -671,7 +760,7 @@ test('the cards that only the script feeds say so', async (t) => {
 
 test('four group cards count people and open their group; the latest five link on', async (t) => {
   connect();
-  mockPostHog(t, new Map(censusAnswers('30d')), NETS);
+  mockPostHog(t, new Map(readAnswers('30d')));
   const html = await render('30d');
   const text = textOf(html);
   const group = (dim: string, value: string) =>
@@ -699,13 +788,13 @@ test('four group cards count people and open their group; the latest five link o
   assert.ok(network.includes('top networks: example broadband 3 · example mobile 1'));
   assert.ok(html.includes(group('network', 'line')));
 
-  // The owner's browser and the bots are in no card.
+  // The owner's browser, the bots and the quick look are in no card.
   const latest = html.slice(html.indexOf('latest visitors</h2>'));
   const rows = latest.slice(0, latest.indexOf('</section>'));
   assert.equal(count(rows, 'href="/dashboard/analytics/visitors/'), 5);
   for (const id of ['p1', 'p5'])
     assert.ok(rows.includes(`/visitors/${id}?range=30d"`), id);
-  for (const id of ['p6', 'p7', 'owner-a', 'bot-new'])
+  for (const id of ['p6', 'p7', 'owner-a', 'bot-new', 'glance'])
     assert.ok(!rows.includes(`/visitors/${id}?`), id);
   assert.ok(rows.includes('href="/dashboard/analytics/visitors?range=30d"'));
   assert.ok(text.includes('all 7 visitors →'));
@@ -715,15 +804,29 @@ test('four group cards count people and open their group; the latest five link o
   assert.ok(html.includes('<title>India: 7</title>'));
 });
 
+test('a reader on an address the owner used is tagged your wifi, in the owner’s accent', async (t) => {
+  connect();
+  const people = [{ ...PEOPLE[4], yourWifi: true }, ...PEOPLE.slice(5)];
+  mockPostHog(t, new Map(readAnswers('30d', { people })));
+  const html = await render('30d');
+  const row = html.split('<li>').find((li) => li.includes('/visitors/p5?'));
+  assert.ok(row);
+  const tag = row.match(/<span class="([^"]*)">your wifi<\/span>/);
+  assert.ok(tag, row);
+  assert.ok(tag[1].includes('text-blue-600'), tag[1]);
+  // A reader still: counted in the cards.
+  assert.ok(cardText(html, 'people who visited').includes('visitors3'));
+});
+
 test('where they are names only cities known within 50 km', async (t) => {
   connect();
-  const people: Seen[] = [
+  const people: Who[] = [
     { id: 'p1', last: ago(1), city: 'Example Near' },
     { id: 'p2', last: ago(2), city: 'Example Near' },
     { id: 'p3', last: ago(3), city: 'Example Wide', radius: 200 },
     { id: 'p4', last: ago(4), city: 'Example Bare', radius: null },
   ];
-  mockPostHog(t, new Map(censusAnswers('30d', { people })), NETS);
+  mockPostHog(t, new Map(readAnswers('30d', { people })));
   const text = textOf(await render('30d'));
   assert.ok(text.includes('top cities: Example Near 2'), text);
   assert.ok(!text.includes('Example Wide'));
@@ -732,57 +835,43 @@ test('where they are names only cities known within 50 km', async (t) => {
 
 test('a population of nobody, or of unknown networks, says so in the group cards', async (t) => {
   connect();
-  mockPostHog(t, new Map(censusAnswers('30d', { people: [] })), NETS);
+  mockPostHog(t, new Map(readAnswers('30d', { people: [] })));
   const html = await render('30d');
-  // Four group cards, latest visitors, what they used, where they are.
-  assert.equal(count(textOf(html), 'nobody yet.'), 7);
+  for (const title of READ_CARDS.filter((card) => card !== 'people who visited')) {
+    assert.ok(cardText(html, title).includes('nobody yet.'), title);
+  }
 
-  mockPostHog(t, new Map(censusAnswers('30d')));
-  const unknown = textOf(await render('30d'));
-  assert.ok(unknown.includes('no network details yet.'));
-  assert.ok(!unknown.includes('top networks'));
+  const unknown = PEOPLE.map((w) => ({ ...w, net: undefined }));
+  mockPostHog(t, new Map(readAnswers('30d', { people: unknown })));
+  const text = textOf(await render('30d'));
+  assert.ok(text.includes('no network details yet.'));
+  assert.ok(!text.includes('top networks'));
 });
 
-const QUERY_CARDS = [
-  'people who visited',
-  'right now',
-  'where they came from',
-  'what they read',
-  'how they moved through the site',
-  'problems readers hit',
-];
-const CENSUS_CARDS = CARDS.filter((title) => !QUERY_CARDS.includes(title));
-
 test(
-  'the heading, range picker and query cards stream in before the census lands; a failed card shows its error line',
+  'the heading, range picker and query cards stream in before the read lands; a failed card shows its error line',
   { timeout: 10_000 },
   async (t) => {
     connect();
     mockPostHog(
       t,
       new Map<string, unknown[][]>([
-        ...censusAnswers('30d'),
-        [totalsSql('30d', leaveMine), [[15, 40, 10, 22]]],
-        [trendSql('30d', leaveMine), [[0, 5, 4, 8, '2026-12-05', 14]]],
-        [visitsSql('30d', leaveMine), [[1, 5, 7, 700, '2026-12-05', 14]]],
-        [pagesSql('30d', leaveMine), [['/blog/hello', 9]]],
-        [sourcesSql('30d', leaveMine), [['Direct', '$direct', 8]]],
+        ...readAnswers('30d'),
         [flowSql('30d', leaveMine), [['$direct', '/blog/hello', null, null, 6]]],
         [liveSql(leaveMine), [[0, 'visitor-a', '/blog/hello']]],
         // problemsSql is left out: PostHog answers 500 for it.
-      ]),
-      NETS
+      ])
     );
-    // The census's first query waits until the test lets it answer.
+    // The read's activity query waits until the test lets it answer.
     const { promise: held, resolve: release } = Promise.withResolvers<void>();
     const answer = globalThis.fetch;
-    let censusHeld = false;
+    let readHeld = false;
     t.mock.method(globalThis, 'fetch', async (input: string, init: RequestInit) => {
       if (
         new URL(String(input)).hostname === 'us.posthog.com' &&
-        JSON.parse(String(init.body)).query.query === seenSql('30d')
+        JSON.parse(String(init.body)).query.query === activitySql('30d')
       ) {
-        censusHeld = true;
+        readHeld = true;
         await held;
       }
       return answer(input, init);
@@ -805,88 +894,81 @@ test(
       }
     };
 
-    await readUntil((sent) =>
-      QUERY_CARDS.every((title) => sent.includes(`${title}</h2>`))
+    // The query cards land whole while the read is held (a hang here times out).
+    await readUntil(
+      (sent) =>
+        QUERY_CARDS.every((title) => sent.includes(`${title}</h2>`)) &&
+        textOf(sent).includes('direct → Hello there → left')
     );
-    assert.ok(censusHeld, 'the census was asked and is still waiting');
+    assert.ok(readHeld, 'the read was asked and is still waiting');
     // The heading and the range picker lead the page.
     assert.ok(html.indexOf('analytics</h1>') >= 0);
     assert.ok(html.indexOf('href="?range=7d"') >= 0);
-    assert.ok(html.indexOf('analytics</h1>') < html.indexOf('people who visited</h2>'));
     for (const title of QUERY_CARDS) assert.ok(html.includes(`${title}</h2>`), title);
-    const early = textOf(html);
-    assert.ok(early.includes('direct or apps'));
-    assert.ok(early.includes('direct → Hello there → left'));
     // The failed query costs its own card only.
     assert.equal(count(html, SECTION_ERROR), 1);
     assert.ok(cardText(html, 'problems readers hit').includes(SECTION_ERROR));
-    // The census-fed parts are still placeholders.
-    for (const title of CENSUS_CARDS) assert.ok(!html.includes(`${title}</h2>`), title);
-    assert.ok(!early.includes('left out'));
+    // The read-fed parts are still placeholders.
+    for (const title of READ_CARDS) assert.ok(!html.includes(`${title}</h2>`), title);
+    assert.ok(!textOf(html).includes('left out'));
 
     release();
     await readUntil(() => false);
     const text = textOf(html);
-    for (const title of CENSUS_CARDS) assert.ok(html.includes(`${title}</h2>`), title);
-    assert.ok(text.includes('left out: 1 visitor that was you · 2 automated'));
+    for (const title of READ_CARDS) assert.ok(html.includes(`${title}</h2>`), title);
+    assert.ok(
+      text.includes(
+        '7 readers · 1 quick look · left out: 1 visitor that was you · 2 automated'
+      )
+    );
     assert.ok(text.includes('all 7 visitors →'));
     assert.deepEqual(errors, []);
   }
 );
 
-test('ids the census labelled on this load reach every card query as values, never as SQL', async (t) => {
+test('six PostHog queries in all, each asked once, with no ids in them', async (t) => {
   connect();
-  const calls = mockPostHog(t, new Map(censusAnswers('30d')), NETS);
+  const calls = mockPostHog(t, new Map(readAnswers('30d')));
   await render('30d');
-  for (const sql of cardSql('30d')) {
-    assert.ok(calls.sql.includes(sql), sql);
-    assert.deepEqual(calls.values.get(sql), { pending: ['bot-new', 'owner-a'] }, sql);
-  }
+  assert.deepEqual([...calls.sql].sort(), [...everySql('30d')].sort());
   for (const sql of calls.sql) {
-    assert.ok(!sql.includes('bot-new') && !sql.includes('owner-a'), sql);
+    assert.deepEqual(calls.values.get(sql), {}, sql);
+    for (const id of ['bot-new', 'owner-a', 'p1'])
+      assert.ok(!sql.includes(`'${id}'`), sql);
   }
 });
 
-test('the cards start beside the census, and run again with the ids it labelled', async (t) => {
-  connect();
-  const calls = mockPostHog(t, new Map(censusAnswers('30d')), NETS);
-  const problems = problemsSql('30d', leaveMine);
-  t.mock.method(globalThis, 'fetch', wrapProblems(globalThis.fetch, problems));
-  const text = textOf(await render('30d'));
-  // Asked twice: at once with nothing pending, then with the census's ids.
-  assert.equal(calls.sql.filter((sql) => sql === problems).length, 2);
-  assert.ok(text.includes('times a page broke4'), text);
-  assert.ok(!text.includes('times a page broke7'), 'the first answer is dropped');
-  // The first ask goes out before the census's last query does.
-  assert.ok(calls.sql.indexOf(problems) < calls.sql.indexOf(CHROME_SQL));
-});
-
-test('with nothing pending, the cards’ first answers stand: each query asked once', async (t) => {
+test('a reload within a minute asks PostHog for the visitors again only for the live card', async (t) => {
   connect();
   const calls = mockPostHog(
     t,
-    new Map(censusAnswers('30d', { owners: [], bots: [BOTS[1]] })),
-    NETS
+    new Map<string, unknown[][]>([
+      ...readAnswers('30d'),
+      [flowSql('30d', leaveMine), []],
+      [problemsSql('30d', leaveMine), [[0, 0, 0]]],
+    ])
   );
   await render('30d');
-  for (const sql of cardSql('30d')) {
+  await render('30d');
+  assert.equal(calls.sql.filter((sql) => sql === liveSql(leaveMine)).length, 2);
+  for (const sql of everySql('30d').filter((s) => s !== liveSql(leaveMine))) {
     assert.equal(calls.sql.filter((s) => s === sql).length, 1, sql);
-    assert.deepEqual(calls.values.get(sql), { pending: [] }, sql);
   }
 });
 
-test('?me=1 counts the owner’s visitors: rows, links and card queries', async (t) => {
+test('?me=1 counts the owner’s visitors: rows, links, cards and card queries', async (t) => {
   connect();
-  const calls = mockPostHog(t, new Map(censusAnswers('30d')), NETS);
+  const calls = mockPostHog(t, new Map(readAnswers('30d')));
   const html = await render('30d', '1');
   const text = textOf(html);
-  for (const sql of calls.sql) assert.ok(!sql.includes('visitor_mine IN'), sql);
   for (const sql of cardSql('30d', keepMine)) {
-    assert.deepEqual(calls.values.get(sql), { pending: ['bot-new'] }, sql);
+    assert.ok(calls.sql.includes(sql), sql);
+    assert.ok(sql.includes("visitor_kind IN ('reader', 'you')"), sql);
   }
   assert.ok(html.includes('/dashboard/analytics/visitors/owner-a?range=30d&amp;me=1"'));
   assert.ok(text.includes('you'));
   assert.ok(text.includes('all 8 visitors →'));
+  assert.ok(cardText(html, 'people who visited').includes('visitors8'));
   assert.ok(
     html.includes(
       'href="/dashboard/analytics/visitors?range=30d&amp;me=1&amp;group=loyalty:first-time"'
@@ -895,62 +977,46 @@ test('?me=1 counts the owner’s visitors: rows, links and card queries', async 
   // A range change keeps the owner's visitors in.
   assert.ok(html.includes('href="?range=7d&amp;me=1"'));
 
-  const leave = mockPostHog(t, new Map(censusAnswers('30d')), NETS);
-  await render('30d');
-  assert.ok(leave.sql.includes(totalsSql('30d', leaveMine)));
-  assert.ok(totalsSql('30d', leaveMine).includes('visitor_mine IN'));
+  const leave = mockPostHog(t, new Map(readAnswers('30d')));
+  const without = await render('30d');
+  assert.ok(leave.sql.includes(flowSql('30d', leaveMine)));
+  assert.ok(flowSql('30d', leaveMine).includes("visitor_kind IN ('reader')"));
+  assert.ok(cardText(without, 'people who visited').includes('visitors7'));
 });
 
-test('cards show their numbers; one failed query costs only its card', async (t) => {
+test('cards show their numbers from the readers alone; one failed query costs only its card', async (t) => {
   connect();
+  const people: Who[] = [
+    ...PEOPLE,
+    // Seen only in the 7 days before: counted in the before numbers only.
+    { id: 'before', current: false, last: '2026-12-10T10:00:00.000000+05:30' },
+  ];
   const asked = mockPostHog(
     t,
     new Map<string, unknown[][]>([
-      ...censusAnswers('7d'),
-      [totalsSql('7d', leaveMine), [[15, 40, 10, 22]]],
-      [
-        trendSql('7d', leaveMine),
-        [
-          [0, 5, 4, 8, '2026-12-05', 14],
-          [1, 5, 6, 12, '2026-12-05', 14],
-        ],
-      ],
-      [visitsSql('7d', leaveMine), [[1, 5, 7, 700, '2026-12-05', 14]]],
-      [
-        pagesSql('7d', leaveMine),
-        [
-          ['/blog/hello', 9],
-          ['/daily/d1', 4],
-          ['/gone', 1],
-        ],
-      ],
-      [readDepthSql('7d', leaveMine), [['/blog/hello', 0.72]]],
-      [
-        sourcesSql('7d', leaveMine),
-        [
-          ['Direct', '$direct', 8],
-          ['Referral', 'news.ycombinator.com', 3],
-        ],
-      ],
+      ...readAnswers('7d', { people }),
       [flowSql('7d', leaveMine), [['$direct', '/blog/hello', null, null, 6]]],
       [liveSql(leaveMine), [[0, 'visitor-a', '/blog/hello']]],
       // problemsSql is left out: PostHog answers 500 for it.
-    ]),
-    NETS
+    ])
   ).sql;
   const html = await render(['bogus']);
   const text = textOf(html);
   assert.ok(asked.includes(problemsSql('7d', leaveMine)));
   assert.equal(count(html, SECTION_ERROR), 1);
-  assert.ok(text.includes('15'));
-  assert.ok(text.includes('50%'));
-  assert.ok(text.includes('50% more than the 7 days before'));
-  assert.ok(text.includes('Hello there'));
-  assert.ok(text.includes('read 72%'));
-  assert.ok(text.includes('daily, Dec 2, 2026'));
-  assert.ok(text.includes('/gone'));
-  assert.ok(text.includes('direct or apps'));
-  assert.ok(text.includes('news.ycombinator.com'));
+  const headline = cardText(html, 'people who visited');
+  // Seven readers now against one before; three page views each.
+  assert.ok(headline.includes('visitors7'), headline);
+  assert.ok(headline.includes('page views21'), headline);
+  assert.ok(headline.includes('600% more than the 7 days before'), headline);
+  const sources = cardText(html, 'where they came from');
+  assert.ok(sources.includes('direct or apps'), sources);
+  assert.ok(sources.includes('search'), sources);
+  assert.ok(sources.includes('example.com'), sources);
+  const pages = cardText(html, 'what they read');
+  assert.ok(pages.includes('Hello there'), pages);
+  assert.ok(pages.includes('read 95%'), pages);
+  assert.ok(pages.includes('daily, Dec 2, 2026'), pages);
   assert.ok(text.includes('direct → Hello there → left'));
   assert.ok(!html.includes('visitor-a'));
   assert.ok(html.includes('href="https://us.posthog.com/project/777/web"'));
@@ -959,15 +1025,13 @@ test('cards show their numbers; one failed query costs only its card', async (t)
 test('a forged path or place from a visitor is only ever shown as text', async (t) => {
   connect();
   const forged = '<img src=x onerror=alert(1)>';
-  const cast = { people: [{ id: 'p1', city: forged, paths: [forged] }] };
+  const cast = { people: [{ id: 'p1', city: forged, paths: [forged], site: forged }] };
   mockPostHog(
     t,
     new Map<string, unknown[][]>([
-      ...censusAnswers('7d', cast),
-      [pagesSql('7d', leaveMine), [[forged, 2]]],
+      ...readAnswers('7d', cast),
       [flowSql('7d', leaveMine), [['$direct', forged, null, null, 2]]],
       [liveSql(leaveMine), [[0, 'visitor-a', forged]]],
-      [sourcesSql('7d', leaveMine), [['Referral', forged, 2]]],
     ])
   );
   const html = await render();

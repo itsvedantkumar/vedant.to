@@ -2,19 +2,18 @@
 // it sends, what it does with a failure, the fixed SQL templates (the range's
 // window and whether V's own visits count are the only variables; ids travel
 // as query values) and the mappers that turn rows into plain values.
-import { test, type TestContext } from 'node:test';
+import { beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { SITE_HOST } from '@/lib/constants';
 import type { AnalyticsRange } from '@/lib/validation';
 import {
   PostHogQueryError,
   type Audience,
+  cachedHogQL,
+  clearHogQLCache,
   fetchFlow,
   fetchLive,
-  fetchOverview,
-  fetchPages,
   fetchProblems,
-  fetchSources,
   flowSql,
   liveSql,
   mapFlow,
@@ -26,18 +25,14 @@ import {
   mapSources,
   mapTech,
   mapTotals,
-  pagesSql,
   problemsSql,
-  readDepthSql,
   runHogQL,
-  sourcesSql,
-  totalsSql,
-  trendSql,
-  visitsSql,
 } from '@/lib/posthog/query';
 import { changeOf, formatCount, formatDuration, niceMax } from '@/lib/posthog/format';
 
 const ENV = { key: 'phx_test_key_123', projectId: '4242' };
+
+beforeEach(() => clearHogQLCache());
 
 type Call = { url: string; init: RequestInit };
 
@@ -128,28 +123,99 @@ test('runHogQL: gives up after 10 seconds', async (t) => {
   assert.deepEqual(asked, [10_000]);
 });
 
+// --- the one-minute cache ---------------------------------------------------------
+
+/** Answers each query with its own text as the one row, counting the asks. */
+function echoPostHog(t: TestContext, failFirst = false): string[] {
+  const asked: string[] = [];
+  mockFetch(t, ({ init }) => {
+    const { query } = JSON.parse(String(init.body));
+    asked.push(query.query);
+    if (failFirst && asked.length === 1) return new Response('', { status: 502 });
+    return Response.json({ results: [[query.query, query.values]] });
+  });
+  return asked;
+}
+
+test('cachedHogQL: one ask inside a minute, a fresh one after it', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-19T10:00:00Z') });
+  const asked = echoPostHog(t);
+  const first = await cachedHogQL(ENV, 'SELECT 1');
+  t.mock.timers.tick(59_000);
+  assert.deepEqual(await cachedHogQL(ENV, 'SELECT 1'), first);
+  assert.equal(asked.length, 1);
+  t.mock.timers.tick(1_000);
+  await cachedHogQL(ENV, 'SELECT 1');
+  assert.equal(asked.length, 2);
+});
+
+test('cachedHogQL: two asks at once share one query', async (t) => {
+  const asked = echoPostHog(t);
+  await Promise.all([cachedHogQL(ENV, 'SELECT 1'), cachedHogQL(ENV, 'SELECT 1')]);
+  assert.equal(asked.length, 1);
+});
+
+test('cachedHogQL: other values, or another project, are another answer', async (t) => {
+  const asked = echoPostHog(t);
+  const one = await cachedHogQL(ENV, 'SELECT {id}', { id: 'a' });
+  const two = await cachedHogQL(ENV, 'SELECT {id}', { id: 'b' });
+  await cachedHogQL({ ...ENV, projectId: '9999' }, 'SELECT {id}', { id: 'a' });
+  assert.equal(asked.length, 3);
+  assert.deepEqual(one, [['SELECT {id}', { id: 'a' }]]);
+  assert.deepEqual(two, [['SELECT {id}', { id: 'b' }]]);
+});
+
+test('cachedHogQL: a failure is not kept, so the next ask tries again', async (t) => {
+  const asked = echoPostHog(t, true);
+  await assert.rejects(cachedHogQL(ENV, 'SELECT 1'), PostHogQueryError);
+  assert.deepEqual(await cachedHogQL(ENV, 'SELECT 1'), [['SELECT 1', {}]]);
+  assert.equal(asked.length, 2);
+});
+
+test('cachedHogQL: keeps the newest 64 answers', async (t) => {
+  const asked = echoPostHog(t);
+  for (let i = 0; i <= 64; i++) await cachedHogQL(ENV, `SELECT ${i}`);
+  assert.equal(asked.length, 65);
+  // The oldest was dropped; the second oldest is still held.
+  await cachedHogQL(ENV, 'SELECT 1');
+  assert.equal(asked.length, 65);
+  await cachedHogQL(ENV, 'SELECT 0');
+  assert.equal(asked.length, 66);
+});
+
+test('flow and problems come through the cache; live is asked every time', async (t) => {
+  const asked = echoPostHog(t);
+  for (let i = 0; i < 2; i++) {
+    await Promise.all([
+      fetchFlow(ENV, '7d', OTHERS),
+      fetchProblems(ENV, '7d', OTHERS),
+      fetchLive(ENV, OTHERS),
+    ]);
+  }
+  assert.deepEqual(
+    asked.sort(),
+    [
+      flowSql('7d', OTHERS),
+      liveSql(OTHERS),
+      liveSql(OTHERS),
+      problemsSql('7d', OTHERS),
+    ].sort()
+  );
+});
+
 // --- SQL templates ---------------------------------------------------------------
 
 /** V's visits left out, as the page asks by default. */
-const OTHERS: Audience = { mine: false, pending: [] };
-const WITH_MINE: Audience = { mine: true, pending: [] };
+const OTHERS: Audience = { mine: false };
+const WITH_MINE: Audience = { mine: true };
 
-/** The audience filter as it ran against the live project on 2026-12-19. */
+/** Readers only, by the label decided at the visit; V's own too when asked for. */
 const KEEP =
-  " AND distinct_id NOT IN (SELECT distinct_id FROM person_distinct_ids WHERE person.properties.visitor_kind = 'automated' OR person.properties.visitor_mine IN ('you', 'probably you')) AND distinct_id NOT IN {pending}";
+  " AND distinct_id IN (SELECT distinct_id FROM person_distinct_ids WHERE person.properties.visitor_kind IN ('reader'))";
 const KEEP_MINE =
-  " AND distinct_id NOT IN (SELECT distinct_id FROM person_distinct_ids WHERE person.properties.visitor_kind = 'automated') AND distinct_id NOT IN {pending}";
+  " AND distinct_id IN (SELECT distinct_id FROM person_distinct_ids WHERE person.properties.visitor_kind IN ('reader', 'you'))";
 
-const RANGED = {
-  totalsSql,
-  trendSql,
-  visitsSql,
-  sourcesSql,
-  pagesSql,
-  readDepthSql,
-  problemsSql,
-  flowSql,
-};
+const RANGED = { problemsSql, flowSql };
 
 const BUILDERS = Object.fromEntries(
   Object.entries(RANGED).map(([name, build]) => [
@@ -189,45 +255,7 @@ test('every range builder refuses anything but the five ranges', () => {
   }
 });
 
-// These are the texts that ran against the live project on 2026-12-18.
-test('totals compare this period with the same length just before it', () => {
-  assert.equal(
-    oneLine(totalsSql('30d', OTHERS)),
-    "SELECT uniqIf(distinct_id, timestamp >= now() - INTERVAL 30 DAY), countIf(timestamp >= now() - INTERVAL 30 DAY), uniqIf(distinct_id, (timestamp >= now() - INTERVAL 30 DAY - INTERVAL 30 DAY AND timestamp < now() - INTERVAL 30 DAY)), countIf((timestamp >= now() - INTERVAL 30 DAY - INTERVAL 30 DAY AND timestamp < now() - INTERVAL 30 DAY)) FROM events WHERE event = '$pageview' AND (timestamp >= now() - INTERVAL 30 DAY OR (timestamp >= now() - INTERVAL 30 DAY - INTERVAL 30 DAY AND timestamp < now() - INTERVAL 30 DAY))" +
-      KEEP
-  );
-  // Today runs against yesterday up to this time of day, not all of yesterday.
-  assert.ok(
-    totalsSql('today', OTHERS).includes(
-      '(timestamp >= toStartOfDay(now()) - INTERVAL 1 DAY AND timestamp < now() - INTERVAL 1 DAY)'
-    )
-  );
-});
-
-test('the trend buckets by hour today, by day, and by week over a year', () => {
-  assert.equal(
-    oneLine(trendSql('7d', OTHERS)),
-    "SELECT if(timestamp >= now() - INTERVAL 7 DAY, 1, 0) AS is_cur, dateDiff('day', toDate(if(timestamp >= now() - INTERVAL 7 DAY, now() - INTERVAL 7 DAY, now() - INTERVAL 7 DAY - INTERVAL 7 DAY)), toDate(timestamp)) AS i, uniq(distinct_id), count(), toDate(now()), toHour(now()) FROM events WHERE event = '$pageview' AND (timestamp >= now() - INTERVAL 7 DAY OR (timestamp >= now() - INTERVAL 7 DAY - INTERVAL 7 DAY AND timestamp < now() - INTERVAL 7 DAY))" +
-      KEEP +
-      ' GROUP BY is_cur, i ORDER BY is_cur, i LIMIT 1000'
-  );
-  assert.ok(trendSql('today', OTHERS).includes('toHour(timestamp) AS i'));
-  assert.ok(trendSql('12m', OTHERS).includes("dateDiff('week', "));
-  assert.ok(visitsSql('today', OTHERS).includes('toHour($start_timestamp) AS i'));
-  assert.ok(
-    oneLine(visitsSql('90d', OTHERS)).includes(
-      'FROM sessions WHERE ($start_timestamp >= now()'
-    )
-  );
-});
-
-test('visits and flow read as the plan’s SQL', () => {
-  assert.equal(
-    pinned(visitsSql('30d', OTHERS)),
-    "SELECT if($start_timestamp >= now() - INTERVAL 30 DAY, 1, 0) AS is_cur, dateDiff('day', toDate(if($start_timestamp >= now() - INTERVAL 30 DAY, now() - INTERVAL 30 DAY, now() - INTERVAL 30 DAY - INTERVAL 30 DAY)), toDate($start_timestamp)) AS i, count(), sum($session_duration), toDate(now()), toHour(now()) FROM sessions WHERE ($start_timestamp >= now() - INTERVAL 30 DAY OR ($start_timestamp >= now() - INTERVAL 30 DAY - INTERVAL 30 DAY AND $start_timestamp < now() - INTERVAL 30 DAY))" +
-      KEEP +
-      ' GROUP BY is_cur, i ORDER BY is_cur, i LIMIT 1000'
-  );
+test('flow reads as the plan’s SQL', () => {
   // The filter belongs to the inner query, where each event still has its id.
   assert.equal(
     pinned(flowSql('30d', OTHERS)),
@@ -252,15 +280,10 @@ test('problems leave out dead clicks the page answered within 100 ms', () => {
 });
 
 // Each template ends its WHERE with the audience filter, before any GROUP BY.
-test('every card query leaves out automated visitors, and V unless asked', () => {
+// It reads only the label decided at the visit: an old `visitor_mine` or
+// `$internal_or_test_user` left on a reader's person never hides them.
+test('every card query counts readers only, and V only when asked', () => {
   const ends: [string, (a: Audience) => string, string][] = [
-    ['sources', (a) => sourcesSql('7d', a), `site != '${SITE_HOST}'`],
-    ['pages', (a) => pagesSql('7d', a), 'properties.$pathname IS NOT NULL'],
-    [
-      'read depth',
-      (a) => readDepthSql('7d', a),
-      'properties.$prev_pageview_max_scroll_percentage IS NOT NULL',
-    ],
     ['problems', (a) => problemsSql('7d', a), 'timestamp >= now() - INTERVAL 7 DAY'],
     ['live', liveSql, 'timestamp >= now() - INTERVAL 30 MINUTE'],
   ];
@@ -276,61 +299,37 @@ test('every card query leaves out automated visitors, and V unless asked', () =>
     const all = pinned(build(WITH_MINE));
     assert.equal(others.split(KEEP).length, 2, others);
     assert.equal(all.split(KEEP_MINE).length, 2, all);
-    assert.ok(!all.includes('visitor_mine'), all);
-  }
-});
-
-test('pending ids never enter the SQL text', () => {
-  const pending = ["evil') OR 1=1 --", 'pending-id-1'];
-  for (const build of [
-    ...Object.values(RANGED).map((b) => (a: Audience) => b('30d', a)),
-    liveSql,
-  ]) {
-    const sql = build({ mine: false, pending });
-    for (const id of pending) assert.ok(!sql.includes(id), sql);
+    for (const sql of [others, all]) {
+      assert.ok(!/visitor_mine|internal_or_test_user|\{pending\}/.test(sql), sql);
+    }
   }
 });
 
 // PostHog answers at most 100 rows unless the query sets its own LIMIT.
 test('queries that can pass 100 rows set their own LIMIT', () => {
   const limits: [string, string][] = [
-    [trendSql('12m', OTHERS), 'LIMIT 1000'],
-    [visitsSql('12m', OTHERS), 'LIMIT 1000'],
     [flowSql('30d', OTHERS), 'LIMIT 2000'],
-    [sourcesSql('30d', OTHERS), 'LIMIT 200'],
-    [readDepthSql('90d', OTHERS), 'LIMIT 1000'],
-    [pagesSql('90d', OTHERS), 'LIMIT 8'],
     [liveSql(OTHERS), 'LIMIT 5000'],
   ];
   for (const [sql, limit] of limits) assert.ok(oneLine(sql).endsWith(limit), sql);
-});
-
-test('sources leave out visits from the site itself', () => {
-  assert.ok(sourcesSql('7d', OTHERS).includes(`site != '${SITE_HOST}'`));
 });
 
 test('live asks for the last 30 minutes only', () => {
   assert.ok(liveSql(OTHERS).includes('timestamp >= now() - INTERVAL 30 MINUTE'));
 });
 
-test('every fetcher sends the pending ids as values', async (t) => {
-  const pending = ['pending-aaa', 'pending-bbb'];
-  const audience: Audience = { mine: true, pending };
+test('the card fetchers send no values: nothing but the range and `mine` varies', async (t) => {
   const calls = mockFetch(t, () => Response.json({ results: [] }));
   await Promise.all([
-    fetchOverview(ENV, '7d', audience),
-    fetchLive(ENV, audience),
-    fetchSources(ENV, '7d', audience),
-    fetchPages(ENV, '7d', audience),
-    fetchFlow(ENV, '7d', audience),
-    fetchProblems(ENV, '7d', audience),
+    fetchLive(ENV, WITH_MINE),
+    fetchFlow(ENV, '7d', WITH_MINE),
+    fetchProblems(ENV, '7d', WITH_MINE),
   ]);
-  assert.equal(calls.length, 9);
+  assert.equal(calls.length, 3);
   for (const { init } of calls) {
     const { query } = JSON.parse(String(init.body));
-    assert.deepEqual(query.values, { pending });
+    assert.deepEqual(query.values, {});
     assert.ok(query.query.includes(KEEP_MINE), query.query);
-    for (const id of pending) assert.ok(!query.query.includes(id));
   }
 });
 
@@ -473,25 +472,6 @@ test('mapOverview: no rows at all gives empty series', () => {
   for (const metric of overview.metrics) {
     assert.deepEqual([metric.now, metric.prev], [[], []], metric.key);
   }
-});
-
-test('fetchOverview asks for totals, trend and visits; one failure fails it', async (t) => {
-  const answers = new Map<string, unknown[][]>([
-    [totalsSql('90d', OTHERS), [[5, 9, 1, 2]]],
-    [trendSql('90d', OTHERS), []],
-  ]);
-  const calls = mockFetch(t, ({ init }) => {
-    const rows = answers.get(JSON.parse(String(init.body)).query.query);
-    return rows ? Response.json({ results: rows }) : new Response('', { status: 500 });
-  });
-  await assert.rejects(fetchOverview(ENV, '90d', OTHERS), PostHogQueryError);
-  assert.deepEqual(
-    calls.map(({ init }) => JSON.parse(String(init.body)).query.query).sort(),
-    [totalsSql('90d', OTHERS), trendSql('90d', OTHERS), visitsSql('90d', OTHERS)].sort()
-  );
-  answers.set(visitsSql('90d', OTHERS), []);
-  const overview = await fetchOverview(ENV, '90d', OTHERS);
-  assert.equal(overview.metrics[0].total, 5);
 });
 
 test('mapLive: people, a bar per minute, and the pages they are on; ids stay inside', () => {

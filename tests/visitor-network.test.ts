@@ -427,3 +427,49 @@ test('a hostile city from proxycheck is capped at 60 characters', async (t) => {
   assert.equal(place?.country, null);
   assert.equal(place?.countryCode, 'IN');
 });
+
+test('an IPv6 /64 is one network: looked up, cached and counted once', async (t) => {
+  const { asked } = mockProxycheck(t);
+  const got = await lookupNetworks(['2606:4700:10:20::1', '2606:4700:0010:0020:0:0:0:2']);
+  assert.deepEqual(asked, [['2606:4700:10:20::1']]);
+  assert.equal(got.get('2606:4700:10:20::1')?.kind, 'line');
+  assert.equal(got.get('2606:4700:0010:0020:0:0:0:2')?.kind, 'line');
+  assert.deepEqual(fake.sets, [
+    { key: 'visitors:net:2606:4700:10:20::/64', ex: 2_592_000 },
+  ]);
+  assert.equal(fake.store.get(`visitors:net:spent:${today()}`), 1);
+
+  // A fresh address in the same /64 is a cache hit; the next /64 is its own.
+  const again = await lookupNetworks(['2606:4700:10:20:ffff::9', '2606:4700:10:21::1']);
+  assert.deepEqual(asked, [['2606:4700:10:20::1'], ['2606:4700:10:21::1']]);
+  assert.equal(again.get('2606:4700:10:20:ffff::9')?.kind, 'line');
+  assert.equal(fake.store.get(`visitors:net:spent:${today()}`), 2);
+});
+
+test('an allowance is asked only for misses, with their number; refused, the cached part stays', async (t) => {
+  const { asked } = mockProxycheck(t);
+  fake.store.set(`visitors:net:${LINE}`, {
+    name: 'excitel',
+    kind: 'line',
+    asn: null,
+    org: null,
+  });
+  const asks: number[] = [];
+  const refuse = async (n: number) => {
+    asks.push(n);
+    return false;
+  };
+  assert.equal(
+    (await lookupNetworks([LINE], { allow: refuse })).get(LINE)?.name,
+    'excitel'
+  );
+  assert.deepEqual(asks, []);
+  const got = await lookupNetworks([LINE, PHONE, PROXY], { allow: refuse });
+  assert.deepEqual(asks, [2]);
+  assert.deepEqual([...got.keys()], [LINE]);
+  assert.equal(asked.length, 0);
+  assert.equal(fake.store.has(`visitors:net:spent:${today()}`), false);
+
+  const granted = await lookupNetworks([PHONE], { allow: async () => true });
+  assert.equal(granted.get(PHONE)?.name, 'jio');
+});

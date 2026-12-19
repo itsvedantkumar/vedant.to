@@ -125,8 +125,9 @@ export function inAppBrowser(ua: string): string | null {
 }
 
 /**
- * Clock and number format, automation flag, built-in PDF viewer and the app
- * a link was opened in; absent ones omitted.
+ * Clock and number format, the device's time zone (an IANA name such as
+ * `Asia/Kolkata`), automation flag, built-in PDF viewer and the app a link was
+ * opened in; absent ones omitted.
  */
 export function moreFacts(win: WindowLike): Facts {
   const nav = win.navigator;
@@ -140,6 +141,7 @@ export function moreFacts(win: WindowLike): Facts {
     if (text(options.calendar)) out.intl_calendar = options.calendar;
     if (text(options.numberingSystem)) out.intl_numbering = options.numberingSystem;
     if (text(options.hourCycle)) out.intl_hour_cycle = options.hourCycle;
+    if (text(options.timeZone)) out.intl_zone = options.timeZone;
   } catch {
     // No Intl, or a locale it refuses: the clock facts are left out.
   }

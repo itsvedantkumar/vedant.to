@@ -6,12 +6,16 @@
 // keyboard layout, storage quota and a private-window guess, media device counts,
 // ad blocker, in-app browser, clock format), its fingerprint, the public
 // addresses WebRTC's STUN servers see (also a `visitor_network` event on every
-// load), first-touch referrer and utm tags (lib/visitor-facts.ts), and the owner
-// mark on browsers that signed into admin (isOwnerBrowser). Do Not Track
-// visitors are collected too. Under the consent switch (lib/consent.ts), a
-// reader asked first gets nothing (no PostHog, facts, fingerprint or id
-// copies) until they agree in the banner, a reader who said no never does,
-// and a load the proxy did not handle (no visitor id, no answer) is not counted.
+// load), and first-touch referrer and utm tags (lib/visitor-facts.ts). It also
+// reports to the server (/api/seen, lib/visitor-report.ts) once a page load
+// with those addresses, and when the reader first stays 30 visible seconds,
+// opens a second page or has their id restored from a stored copy, then first
+// clicks; the server labels the visitor from these. Do Not Track visitors are
+// collected too. Under the consent switch
+// (lib/consent.ts), a reader asked first gets nothing (no PostHog, facts,
+// fingerprint, reports or id copies) until they agree in the banner, a reader
+// who said no never does, and a load the proxy did not handle (no visitor id,
+// no answer) is not counted.
 // The person is the server's visitor id (the `vid` cookie proxy.ts sets,
 // lib/visitor-id.ts), so the script's events and the server's page views share it.
 // Copies of the id live in localStorage, IndexedDB and Cache Storage
@@ -26,7 +30,6 @@
 // stays same-origin, no third-party host.
 import posthog from 'posthog-js';
 import {
-  isOwnerBrowser,
   isTrackedPath,
   pathnameOf,
   shouldInitAnalytics,
@@ -49,6 +52,12 @@ import {
   webrtcFacts,
 } from '@/lib/visitor-facts';
 import { visitorBootstrap, visitorCookie } from '@/lib/visitor-id';
+import {
+  afterVisible,
+  createReporter,
+  type Reporter,
+  watchEvents,
+} from '@/lib/visitor-report';
 
 const key = process.env.NEXT_PUBLIC_POSTHOG_KEY;
 // Vercel builds previews with NODE_ENV=production too; NEXT_PUBLIC_VERCEL_ENV
@@ -73,8 +82,30 @@ if (key && enabled) {
   );
 }
 
+/** localStorage, or null where reading the property throws (storage blocked). */
+function localStore(): Storage | null {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
 /** Settles the reader's id from the cookie and its stored copies, then starts PostHog. */
 async function start(key: string): Promise<void> {
+  const storage = localStore();
+  const reporter = createReporter({
+    // Lost reports are re-sent by a later page; nothing here may break the page.
+    send: (body) =>
+      fetch('/api/seen', {
+        method: 'POST',
+        keepalive: true,
+        headers: { 'Content-Type': 'application/json' },
+        body,
+      }).catch(() => {}),
+    storage,
+  });
+  const seen = watchEvents(reporter);
   const visitor = await resolveVisitorId({
     cookieId: visitorBootstrap(document.cookie)?.distinctID ?? null,
     stores: browserStores(window),
@@ -109,15 +140,20 @@ async function start(key: string): Promise<void> {
       if (!event) return null;
       const pathname =
         pathnameOf(event.properties?.$current_url) ?? window.location.pathname;
-      return isTrackedPath(pathname) ? event : null;
+      if (!isTrackedPath(pathname)) return null;
+      seen(event.event);
+      return event;
     },
     loaded: (client) => {
       syncSessionRecording(client, window.location.pathname);
       if (visitor.replaced) {
         client.capture('vid_restored', { vid_replaced: visitor.replaced });
       }
-      void describeVisitor(client);
+      void describeVisitor(client, storage, reporter);
     },
+  });
+  afterVisible(document, 30_000, () => {
+    if (isTrackedPath(window.location.pathname)) reporter.note('s');
   });
   // Same global the PostHog snippet sets. Lets `posthog.debug()` run from the
   // console on production without a redeploy.
@@ -128,10 +164,11 @@ const nextFrame = () =>
   new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 
 /**
- * Marks the owner's browser as internal and stores the device facts on the
- * visitor's person, with the first visit's referrer and utm tags set once.
- * The facts are sent only when they changed since this browser last sent them
- * (changedSince); the WebRTC addresses also go out on every load as a
+ * Stores the device facts on the visitor's person, with the first visit's
+ * referrer and utm tags set once, then sends the server its hello with the
+ * WebRTC addresses. The facts are sent only when they changed since this
+ * browser last sent them (changedSince; nothing is memoised without
+ * `storage`); the WebRTC addresses also go out on every load as a
  * `visitor_network` event, so each visit's address is kept. The in-app
  * browser rides on every event of the session. Never throws: analytics must
  * not break a page.
@@ -139,20 +176,15 @@ const nextFrame = () =>
 async function describeVisitor(
   client: Pick<
     typeof posthog,
-    'capture' | 'register_for_session' | 'setInternalOrTestUser' | 'setPersonProperties'
-  >
+    'capture' | 'register_for_session' | 'setPersonProperties'
+  >,
+  storage: Storage | null,
+  reporter: Reporter
 ): Promise<void> {
   // before_send would drop the person update on an untracked path anyway.
   if (!isTrackedPath(window.location.pathname)) return;
-  let storage: Storage | null = null;
+  let ips: string[] = [];
   try {
-    // Reading the property throws where storage is blocked; then nothing is memoised.
-    storage = window.localStorage;
-  } catch {}
-  try {
-    if (isOwnerBrowser(document.cookie) && changedSince(storage, 'ph-own', '1')) {
-      client.setInternalOrTestUser();
-    }
     const facts = { ...basicFacts(window), ...moreFacts(window), ...gpuFact(document) };
     if (typeof facts.in_app === 'string') {
       client.register_for_session({ in_app: facts.in_app });
@@ -170,6 +202,7 @@ async function describeVisitor(
     Object.assign(facts, ...found);
     if (typeof facts.webrtc_ips === 'string') {
       client.capture('visitor_network', { webrtc_ips: facts.webrtc_ips });
+      ips = facts.webrtc_ips.split(', ');
     }
     if (
       Object.keys(facts).length &&
@@ -183,6 +216,8 @@ async function describeVisitor(
   } catch {
     // Swallowed on purpose: the facts are sent on a later visit.
   }
+  // Sent even without addresses: the server labels a visit by its hello.
+  reporter.hello(ips);
 }
 
 declare global {

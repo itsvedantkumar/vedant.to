@@ -1,8 +1,9 @@
-// scripts/posthog-setup.mjs makes PostHog itself leave out the owner and bots:
-// the bot filter transformation, two test-account filter entries, fifteen
-// cohorts and an alert for a day without page views. It only adds or patches,
-// never deletes, leaves an existing transformation or alert alone, and without
-// --apply it reads and prints, writing nothing.
+// scripts/posthog-setup.mjs makes PostHog itself count only readers: the bot
+// filter transformation, person properties read as of the query, one
+// test-account filter entry (visitor_kind is reader), fifteen cohorts and an
+// alert for a day without page views. It only adds or patches, removing only
+// its own earlier filter entries, leaves an existing transformation or alert
+// alone, and without --apply it reads and prints, writing nothing.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { desiredState, main, plan } from '../scripts/posthog-setup.mjs';
@@ -22,13 +23,36 @@ type State = {
 };
 
 const ORG_FILTER = { key: 'id', type: 'cohort', value: 403725, operator: 'not_in' };
+const READERS = {
+  key: 'visitor_kind',
+  type: 'person',
+  value: ['reader'],
+  operator: 'exact',
+};
+const OLD_KIND = {
+  key: 'visitor_kind',
+  type: 'person',
+  value: ['automated'],
+  operator: 'is_not',
+};
+const OLD_MINE = {
+  key: 'visitor_mine',
+  type: 'person',
+  value: ['you', 'probably you'],
+  operator: 'is_not',
+};
+const JOINED = 'person_id_override_properties_joined';
 
 function emptyState(): State {
   return {
     hog: [
       { id: 'geo-1', name: 'GeoIP', enabled: true, template: { id: 'template-geoip' } },
     ],
-    project: { id: Number(PROJECT), test_account_filters: [{ ...ORG_FILTER }] },
+    project: {
+      id: Number(PROJECT),
+      test_account_filters: [{ ...ORG_FILTER }],
+      modifiers: null,
+    },
     cohorts: [{ id: 1, name: 'Internal / Test users', filters: { properties: {} } }],
     alerts: [{ id: 'a-1', name: 'Exceptions on site' }],
     insights: [],
@@ -38,7 +62,10 @@ function emptyState(): State {
 /** A stand-in for the PostHog REST endpoints the script calls. */
 function fakePostHog(
   state: State,
-  opts: { fail?: (method: string, path: string) => number | null; pageSize?: number } = {}
+  opts: {
+    fail?: (method: string, path: string, body: Json | undefined) => number | null;
+    pageSize?: number;
+  } = {}
 ) {
   const calls: Call[] = [];
   let next = 100;
@@ -68,7 +95,7 @@ function fakePostHog(
       return json(401, { detail: 'Invalid personal API key.' });
     }
     const path = url.pathname;
-    const failed = opts.fail?.(method, path);
+    const failed = opts.fail?.(method, path, body);
     if (failed) return json(failed, { type: 'server_error', detail: `refused ${KEY}` });
     const env = `/api/environments/${PROJECT}`;
     const proj = `/api/projects/${PROJECT}`;
@@ -143,6 +170,7 @@ const writes = (calls: Call[]) => calls.filter((c) => c.method !== 'GET');
 const currentOf = (s: State) => ({
   transformations: s.hog,
   testAccountFilters: s.project.test_account_filters,
+  modifiers: s.project.modifiers ?? {},
   cohorts: s.cohorts,
   alerts: s.alerts,
   insights: s.insights,
@@ -160,16 +188,12 @@ test('plan creates everything that is missing and keeps what is there', () => {
   assert.equal(by('cohort', 'create').length, 15);
   assert.equal(by('alert', 'create').length, 1);
   const [filters] = by('filters', 'patch');
-  assert.deepEqual(filters.body?.test_account_filters, [
-    ORG_FILTER,
-    { key: 'visitor_kind', type: 'person', value: ['automated'], operator: 'is_not' },
-    {
-      key: 'visitor_mine',
-      type: 'person',
-      value: ['you', 'probably you'],
-      operator: 'is_not',
-    },
-  ]);
+  assert.deepEqual(filters.body?.test_account_filters, [ORG_FILTER, READERS]);
+  const [mode] = by('modifiers', 'patch');
+  assert.deepEqual(mode.body, { modifiers: { personsOnEventsMode: JOINED } });
+  // The mode is set before the filter that needs it.
+  const steps = actions.map((a) => a.step);
+  assert.ok(steps.indexOf('modifiers') < steps.indexOf('filters'));
   assert.ok(actions.every((a) => ['create', 'patch', 'keep'].includes(a.op)));
 });
 
@@ -210,7 +234,8 @@ test('plan leaves identical things untouched, even with fields PostHog adds', ()
     enabled: true,
     template: { id: 'template-bot-detection' },
   });
-  state.project.test_account_filters = [ORG_FILTER, ...desired.testAccountFilters];
+  state.project.test_account_filters = [{ ...READERS }, ORG_FILTER];
+  state.project.modifiers = { personsOnEventsMode: JOINED, inCohortVia: 'subquery' };
   for (const [i, c] of desired.cohorts.entries()) {
     const props = c.filters.properties;
     state.cohorts.push({
@@ -290,7 +315,7 @@ test('an existing transformation or alert is left alone however it is set up', (
   );
 });
 
-test('plan never removes: unknown cohorts and filter entries are ignored, a present entry is not added twice', () => {
+test('plan replaces its own old filter entries and keeps every other entry and cohort', () => {
   const state = emptyState();
   const custom = {
     key: '$host',
@@ -298,10 +323,18 @@ test('plan never removes: unknown cohorts and filter entries are ignored, a pres
     value: ['localhost'],
     operator: 'is_not',
   };
+  const eventKind = {
+    key: 'visitor_kind',
+    type: 'event',
+    value: ['x'],
+    operator: 'exact',
+  };
   state.project.test_account_filters = [
     ORG_FILTER,
+    OLD_KIND,
     custom,
-    { key: 'visitor_kind', type: 'person', value: ['automated'], operator: 'is_not' },
+    OLD_MINE,
+    eventKind,
   ];
   state.cohorts.push({
     id: 9,
@@ -315,14 +348,45 @@ test('plan never removes: unknown cohorts and filter entries are ignored, a pres
   assert.deepEqual(filters.body?.test_account_filters, [
     ORG_FILTER,
     custom,
-    { key: 'visitor_kind', type: 'person', value: ['automated'], operator: 'is_not' },
-    {
-      key: 'visitor_mine',
-      type: 'person',
-      value: ['you', 'probably you'],
-      operator: 'is_not',
-    },
+    eventKind,
+    READERS,
   ]);
+  assert.deepEqual(filters.removes, [OLD_KIND, OLD_MINE]);
+  assert.deepEqual(filters.adds, [READERS]);
+});
+
+test('a present reader entry is not added twice; a stray old entry beside it is still removed', () => {
+  const state = emptyState();
+  state.project.test_account_filters = [ORG_FILTER, { ...READERS }];
+  const keep = plan(currentOf(state), desiredState()).find((a) => a.step === 'filters');
+  assert.equal(keep?.op, 'keep');
+
+  state.project.test_account_filters = [ORG_FILTER, { ...READERS }, OLD_MINE];
+  const patch = plan(currentOf(state), desiredState()).find((a) => a.step === 'filters');
+  assert.equal(patch?.op, 'patch');
+  assert.deepEqual(patch?.body?.test_account_filters, [ORG_FILTER, READERS]);
+  assert.deepEqual(patch?.adds, []);
+});
+
+test('the persons mode is set once, keeping the other modifiers', () => {
+  const state = emptyState();
+  state.project.modifiers = {
+    personsOnEventsMode: 'person_id_override_properties_on_events',
+    bounceRatePageViewMode: 'count_pageviews',
+  };
+  const [mode] = plan(currentOf(state), desiredState()).filter(
+    (a) => a.step === 'modifiers'
+  );
+  assert.equal(mode.op, 'patch');
+  assert.deepEqual(mode.body, {
+    modifiers: { personsOnEventsMode: JOINED, bounceRatePageViewMode: 'count_pageviews' },
+  });
+
+  state.project.modifiers = { personsOnEventsMode: JOINED, bounceRatePageViewMode: 'x' };
+  const [kept] = plan(currentOf(state), desiredState()).filter(
+    (a) => a.step === 'modifiers'
+  );
+  assert.equal(kept.op, 'keep');
 });
 
 test('plan skips a step whose current state could not be read', () => {
@@ -330,6 +394,7 @@ test('plan skips a step whose current state could not be read', () => {
     {
       transformations: null,
       testAccountFilters: null,
+      modifiers: null,
       cohorts: null,
       alerts: [],
       insights: null,
@@ -348,12 +413,19 @@ test('a dry run reads, prints the intended changes and writes nothing', async ()
   assert.ok(ph.calls.length > 0);
   assert.ok(ph.calls.every((c) => c.auth === `Bearer ${KEY}`));
   assert.match(text, /Filter Bot Events/);
-  assert.match(text, /visitor_mine/);
+  assert.match(text, /visitor_kind exact reader/);
+  assert.match(text, /person_id_override_properties_joined/);
   assert.match(text, /Regulars/);
   assert.match(text, /No page views in a day/);
   assert.match(text, /dry run/i);
   assert.ok(!text.includes(KEY));
   assert.deepEqual(state, emptyState());
+  // The settings as they were, on one line, to put back by hand.
+  const line = text.split('\n').find((l) => l.startsWith('before: '));
+  assert.deepEqual(JSON.parse(line!.slice('before: '.length)), {
+    test_account_filters: [ORG_FILTER],
+    modifiers: null,
+  });
 });
 
 test('--apply creates what is missing, wires the alert to the new insight and the caller, and a second run writes nothing', async () => {
@@ -368,8 +440,8 @@ test('--apply creates what is missing, wires the alert to the new insight and th
   assert.equal(bot?.enabled, true);
   assert.equal(bot?.type, 'transformation');
   assert.equal(state.cohorts.length, 16);
-  assert.equal(state.project.test_account_filters.length, 3);
-  assert.deepEqual(state.project.test_account_filters[0], ORG_FILTER);
+  assert.deepEqual(state.project.test_account_filters, [ORG_FILTER, READERS]);
+  assert.deepEqual(state.project.modifiers, { personsOnEventsMode: JOINED });
 
   const insight = state.insights.find(
     (i) => i.name === 'Page views per day (capture check)'
@@ -390,6 +462,33 @@ test('--apply creates what is missing, wires the alert to the new insight and th
   const second = await run(['--project', PROJECT, '--apply'], ph.fetch);
   assert.equal(second.code, 0, second.text);
   assert.deepEqual(writes(ph.calls.slice(before)), []);
+});
+
+test('--apply prints the settings as they were before its first write, for a rollback', async () => {
+  const state = emptyState();
+  const ph = fakePostHog(state);
+  const out: string[] = [];
+  // What was printed when the first write went out.
+  const atFirstWrite: { lines?: string[] } = {};
+  const fetch = (async (input: string | URL | Request, init: RequestInit = {}) => {
+    if ((init.method ?? 'GET') !== 'GET') atFirstWrite.lines ??= [...out];
+    return ph.fetch(input, init);
+  }) as typeof globalThis.fetch;
+  const push = (line: string) => out.push(line);
+  const code = await main(['--project', PROJECT, '--apply'], {
+    fetch,
+    env: { POSTHOG_PERSONAL_API_KEY: KEY },
+    log: push,
+    error: push,
+  });
+  assert.equal(code, 0, out.join('\n'));
+  assert.ok(atFirstWrite.lines, 'nothing was written');
+  const line = atFirstWrite.lines.find((l) => l.startsWith('before: '));
+  assert.ok(line, out.join('\n'));
+  assert.deepEqual(JSON.parse(line.slice('before: '.length)), {
+    test_account_filters: [ORG_FILTER],
+    modifiers: null,
+  });
 });
 
 test('an insight left by an earlier run whose alert failed is reused, not made twice', async () => {
@@ -421,9 +520,22 @@ test('a failing step is reported and the others still run; the key is never prin
   assert.match(text, /No page views in a day.*HTTP 500/);
   assert.ok(!text.includes(KEY), text);
   assert.ok(state.hog.some((h) => h.template?.id === 'template-bot-detection'));
-  assert.equal(state.project.test_account_filters.length, 3);
+  assert.deepEqual(state.project.test_account_filters, [ORG_FILTER, READERS]);
   assert.ok(!ph.calls.some((c) => c.method === 'POST' && c.url.endsWith('/cohorts/')));
   assert.ok(!ph.calls.some((c) => c.method === 'DELETE'));
+});
+
+test('when the persons mode is refused the reader filter is not written, so PostHog never hides history', async () => {
+  const state = emptyState();
+  const ph = fakePostHog(state, {
+    fail: (method, _path, body) => (method === 'PATCH' && body?.modifiers ? 400 : null),
+  });
+  const { code, text } = await run(['--project', PROJECT, '--apply'], ph.fetch);
+  assert.equal(code, 1);
+  assert.match(text, /person_id_override_properties_joined.*HTTP 400/);
+  assert.match(text, /test account filters.*skipped/);
+  assert.deepEqual(state.project.test_account_filters, [ORG_FILTER]);
+  assert.equal(state.cohorts.length, 16);
 });
 
 test('without a project id or a key it asks PostHog nothing', async () => {

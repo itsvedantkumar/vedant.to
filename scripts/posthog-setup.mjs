@@ -1,24 +1,32 @@
 #!/usr/bin/env node
-// Sets up PostHog itself to leave out the owner and bots (docs/visitors.md),
-// so its own screens agree with admin → analytics:
+// Sets up PostHog itself to count only readers (docs/visitors.md), so its own
+// screens agree with admin → analytics:
 //
 //   1. the "Filter Bot Events" transformation, from PostHog's bot-detection
 //      template with its defaults (known bot user agents and bot addresses
 //      dropped, events without a user agent kept);
-//   2. two test-account filter entries: person visitor_kind is not
-//      "automated", person visitor_mine is not "you" / "probably you";
-//   3. fifteen cohorts, one per group the admin page labels people with;
-//   4. an alert that emails when a day passes without a page view, on a new
+//   2. person properties read as they are when a chart runs, not as they were
+//      when each event arrived (the project's `personsOnEventsMode` modifier,
+//      other modifiers kept): a visitor is labelled at the visit, often just
+//      after its first event, and the relabel script labels every older one;
+//   3. one test-account filter entry, person visitor_kind is exactly "reader",
+//      in place of the earlier visitor_kind and visitor_mine entries; every
+//      other entry is kept. It is written only once step 2 holds: without it
+//      the entry would hide every event that arrived before its label;
+//   4. fifteen cohorts, one per group the admin page labels people with;
+//   5. an alert that emails when a day passes without a page view, on a new
 //      daily page-view insight, subscribed to the key's own user.
 //
 //   node scripts/posthog-setup.mjs --project <id> [--apply]
 //
 // Run it through the secrets catalog with POSTHOG_PERSONAL_API_KEY mapped to
-// the personal key. Without --apply it reads and prints what it would change,
-// writing nothing. It only adds or patches: nothing is ever deleted, and an
-// existing bot-filter transformation or alert of that name is left as it is,
-// even when set up differently. A step that fails is printed and the others
-// still run, so it is safe to run again; the exit code is then 1.
+// the personal key. It first prints the current filters and modifiers on one
+// line, to put back if the change is rolled back; without --apply it then
+// prints what it would change, writing nothing. It only adds or patches: nothing is
+// deleted but its own earlier filter entries, and an existing bot-filter
+// transformation or alert of that name is left as it is, even when set up
+// differently. A step that fails is printed and the others still run, so it is
+// safe to run again; the exit code is then 1.
 //
 // PostHog REST API: hog_functions (environments), projects, cohorts,
 // insights, alerts and users/@me.
@@ -36,6 +44,12 @@ const USAGE = 'usage: node scripts/posthog-setup.mjs --project <id> [--apply]';
 const TEMPLATE_ID = 'template-bot-detection';
 const ALERT_NAME = 'No page views in a day';
 const INSIGHT_NAME = 'Page views per day (capture check)';
+
+/** PostHog's "use person properties as of running the query". */
+const PERSONS_MODE = 'person_id_override_properties_joined';
+
+/** Test-account filter entries this script owns: written before, replaced now. */
+const OWN_FILTER_KEYS = ['visitor_kind', 'visitor_mine'];
 
 /** [cohort name, person property, value] */
 const COHORTS = [
@@ -61,6 +75,7 @@ const COHORTS = [
  * @typedef {{ key: string, type: string, value: unknown, operator?: string, negation?: boolean }} Filter
  * @typedef {{
  *   transformation: Json,
+ *   modifiers: Json,
  *   testAccountFilters: Filter[],
  *   cohorts: { name: string, filters: Json }[],
  *   alert: { name: string, insight: Json, body: Json },
@@ -68,17 +83,19 @@ const COHORTS = [
  * @typedef {{
  *   transformations: Json[] | null,
  *   testAccountFilters: Filter[] | null,
+ *   modifiers: Json | null,
  *   cohorts: Json[] | null,
  *   alerts: Json[] | null,
  *   insights: Json[] | null,
  * }} Current  null: that part could not be read, so its step is skipped
  * @typedef {{
- *   step: 'transformation' | 'filters' | 'cohort' | 'alert',
+ *   step: 'transformation' | 'modifiers' | 'filters' | 'cohort' | 'alert',
  *   op: 'create' | 'patch' | 'keep',
  *   name: string,
  *   id?: string | number,
  *   body?: Json,
  *   adds?: Filter[],
+ *   removes?: Filter[],
  *   insight?: Json,
  *   insightId?: string | number | null,
  *   note?: string,
@@ -103,14 +120,9 @@ export function desiredState() {
         keepUndefinedUseragent: { value: 'Yes' },
       },
     },
+    modifiers: { personsOnEventsMode: PERSONS_MODE },
     testAccountFilters: [
-      { key: 'visitor_kind', type: 'person', value: ['automated'], operator: 'is_not' },
-      {
-        key: 'visitor_mine',
-        type: 'person',
-        value: ['you', 'probably you'],
-        operator: 'is_not',
-      },
+      { key: 'visitor_kind', type: 'person', value: ['reader'], operator: 'exact' },
     ],
     cohorts: COHORTS.map(([name, key, value]) => ({
       name,
@@ -180,8 +192,26 @@ function cohortTerms(filters) {
 }
 
 /**
+ * A filter entry in the terms that decide what it leaves out, so a saved copy
+ * with fields PostHog adds compares equal.
+ * @param {Filter} f
+ */
+const filterTerms = (f) =>
+  JSON.stringify({
+    key: f.key,
+    type: f.type,
+    operator: f.operator ?? 'exact',
+    negation: f.negation === true,
+    value: Array.isArray(f.value) ? f.value : [f.value],
+  });
+
+/** @param {Filter} f */
+const ownFilter = (f) => f.type === 'person' && OWN_FILTER_KEYS.includes(f.key);
+
+/**
  * The changes that take PostHog from `current` to `desired`, one per thing,
- * `keep` for what is already right. Never a removal.
+ * `keep` for what is already right. Never a removal, but of the script's own
+ * earlier filter entries.
  * @param {Current} current
  * @param {Desired} desired
  * @returns {Action[]}
@@ -209,20 +239,47 @@ export function plan(current, desired) {
     );
   }
 
+  if (current.modifiers) {
+    const name = 'persons on events mode';
+    const want = desired.modifiers.personsOnEventsMode;
+    const have = current.modifiers.personsOnEventsMode;
+    actions.push(
+      have === want
+        ? { step: 'modifiers', op: 'keep', name }
+        : {
+            step: 'modifiers',
+            op: 'patch',
+            name,
+            note: `to ${want}, was ${have ?? 'unset'}`,
+            body: { modifiers: { ...current.modifiers, ...desired.modifiers } },
+          }
+    );
+  }
+
   if (current.testAccountFilters) {
     const existing = current.testAccountFilters;
-    // An entry on the same property is kept as it is, even when it differs.
+    const wanted = desired.testAccountFilters.map(filterTerms);
+    // Only the script's own entries are replaced; any other is kept as it is.
+    const removes = existing.filter(
+      (have) => ownFilter(have) && !wanted.includes(filterTerms(have))
+    );
     const adds = desired.testAccountFilters.filter(
-      (want) => !existing.some((have) => have.key === want.key && have.type === want.type)
+      (want) => !existing.some((have) => filterTerms(have) === filterTerms(want))
     );
     actions.push(
-      adds.length
+      adds.length || removes.length
         ? {
             step: 'filters',
             op: 'patch',
             name: 'test account filters',
             adds,
-            body: { test_account_filters: [...existing, ...adds] },
+            removes,
+            body: {
+              test_account_filters: [
+                ...existing.filter((have) => !ownFilter(have)),
+                ...desired.testAccountFilters,
+              ],
+            },
           }
         : { step: 'filters', op: 'keep', name: 'test account filters' }
     );
@@ -354,8 +411,14 @@ const filterWords = (f) =>
 function describe(a) {
   const what = a.step === 'cohort' ? `cohort "${a.name}"` : `${a.step} "${a.name}"`;
   if (a.op === 'keep') return `${what}: ${a.note ?? 'already right'}`;
-  if (a.step === 'filters')
-    return `${what}: add ${(a.adds ?? []).map(filterWords).join('; ')}`;
+  if (a.step === 'modifiers') return `${what}: set ${a.note}`;
+  if (a.step === 'filters') {
+    const parts = [
+      ...(a.adds ?? []).map((f) => `add ${filterWords(f)}`),
+      ...(a.removes ?? []).map((f) => `remove ${filterWords(f)}`),
+    ];
+    return `${what}: ${parts.join('; ')}`;
+  }
   if (a.step === 'alert') {
     return `${what}: create, on ${a.insightId ? `existing insight ${a.insightId}` : `a new insight "${a.insight?.name}"`}`;
   }
@@ -435,20 +498,41 @@ export async function main(args, io = {}) {
     ),
   ]);
   let testAccountFilters = null;
+  /** @type {Json | null} */
+  let modifiers = null;
   if (settings) {
-    if (Array.isArray(settings.test_account_filters)) {
+    const raw = settings.modifiers;
+    if (
+      Array.isArray(settings.test_account_filters) &&
+      (raw == null || (typeof raw === 'object' && !Array.isArray(raw)))
+    ) {
       testAccountFilters = settings.test_account_filters;
+      // A project that never changed a modifier holds null.
+      modifiers = raw ?? {};
     } else {
-      fail('reading the project', new PostHogError('no test_account_filters'));
+      fail(
+        'reading the project',
+        new PostHogError('no test_account_filters or modifiers')
+      );
     }
   }
 
   const actions = plan(
-    { transformations, testAccountFilters, cohorts, alerts, insights },
+    { transformations, testAccountFilters, modifiers, cohorts, alerts, insights },
     desiredState()
   );
   const changes = actions.filter((a) => a.op !== 'keep');
 
+  // The settings as they were, on one line, to put back by hand on a rollback;
+  // printed before any write.
+  if (testAccountFilters) {
+    log(
+      `before: ${JSON.stringify({
+        test_account_filters: testAccountFilters,
+        modifiers: settings?.modifiers ?? null,
+      })}`
+    );
+  }
   if (!apply) {
     for (const a of actions) log(describe(a));
     log(
@@ -461,15 +545,29 @@ export async function main(args, io = {}) {
 
   /** @type {number | null} */
   let me = null;
+  // The reader filter hides what lacks a label unless labels are read as of
+  // the query, so it waits for the mode.
+  let modeHolds = true;
   for (const a of actions) {
     if (a.op === 'keep') {
       log(describe(a));
       continue;
     }
     const what = describe(a);
+    if (a.step === 'filters' && !modeHolds) {
+      failed = true;
+      error(`${what}: skipped, the persons on events mode is not set`);
+      continue;
+    }
     try {
       if (a.step === 'transformation') {
         await api.post(`${envPath}/hog_functions/`, /** @type {Json} */ (a.body));
+      } else if (a.step === 'modifiers') {
+        modeHolds = false;
+        const saved = await api.patch(`${proj}/`, /** @type {Json} */ (a.body));
+        if (saved.modifiers?.personsOnEventsMode !== PERSONS_MODE)
+          throw new PostHogError('the mode was not saved');
+        modeHolds = true;
       } else if (a.step === 'filters') {
         await api.patch(`${proj}/`, /** @type {Json} */ (a.body));
       } else if (a.step === 'cohort' && a.op === 'create') {

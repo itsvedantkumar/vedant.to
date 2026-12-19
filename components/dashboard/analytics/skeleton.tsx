@@ -42,8 +42,8 @@ export function CardSkeleton({ size }: { size: CardSize }) {
 }
 
 /**
- * The left-out line's place under the range picker, held while the census is
- * on its way (see `CensusLines` in ./report).
+ * The left-out line's place under the range picker, held while the visitors
+ * read is on its way (see `ReadLines` in ./report).
  */
 export function LinesSkeleton() {
   return (

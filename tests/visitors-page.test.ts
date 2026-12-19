@@ -1,10 +1,11 @@
 // The visitors list at /dashboard/analytics/visitors and one visitor's page at
-// /dashboard/analytics/visitors/<id>: who came (the owner's own and automated
-// visitors left out unless asked for), a group at a time, and what is known
-// about one visitor with each of their visits. PostHog and proxycheck are a
-// mocked fetch answering by SQL text and address; the Keystatic reader is
-// tests/fakes/reader.ts. Fixtures use example.com and invented public addresses
-// (documentation ranges are refused as not public).
+// /dashboard/analytics/visitors/<id>: who came (readers, by the `visitor_kind`
+// decided at the visit; the owner's own only when asked for; quick looks on
+// their own list; automated visitors only counted), a group at a time, and
+// what is known about one visitor with each of their visits. PostHog, RDAP and
+// reverse DNS are a mocked fetch answering by SQL text and address; the
+// Keystatic reader is tests/fakes/reader.ts. Fixtures use example.com and
+// invented public addresses (documentation ranges are refused as not public).
 import { afterEach, beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -25,22 +26,18 @@ const { default: VisitorPage } =
   await import('@/app/dashboard/analytics/visitors/[id]/page');
 const {
   ADDRESSES_SQL,
-  CHROME_SQL,
   JA4_SQL,
+  PEOPLE_KEYS,
   PERSON_SQL,
   RECORDINGS_SQL,
   SESSIONS_SQL,
   TIMELINE_SQL,
+  activitySql,
   arrivalsSql,
-  linksSql,
-  profilesSql,
-  readingSql,
-  seenSql,
+  peopleSql,
 } = await import('@/lib/visitors/query');
 const { visitorName } = await import('@/lib/visitors/labels');
-
-/** The newest believable Chrome among clicks, per month (see `CHROME_SQL`). */
-const CHROME: unknown[][] = [['2026-12-01', 159]];
+const { clearHogQLCache } = await import('@/lib/posthog/query');
 
 const NOT_CONNECTED = 'analytics isn’t connected yet';
 const SECTION_ERROR = 'PostHog didn’t answer, try again in a minute.';
@@ -53,73 +50,70 @@ const RELAY = '1.1.1.3';
 const FAR = '1.1.1.5';
 const TOWN = '1.1.1.6';
 
-const entry = (
-  asn: string,
-  provider: string,
-  type: string,
-  vpn = false,
-  op?: string
-) => ({
-  network: { asn, provider, organisation: null, type },
-  detections: { vpn, proxy: false, tor: false, hosting: type === 'Hosting' },
-  operator: op ? { name: op } : null,
-});
+/** A network as the visit stored it (`net_*`), with proxycheck's place when it gave one. */
+type Net = {
+  ip: string;
+  name: string;
+  kind: string;
+  asn: string;
+  place?: { city: string; region: string; country: string; cc: string };
+};
 
-/** proxycheck v3 entries by address, in its real shape. */
-const NETS: Record<string, unknown> = {
-  [HOME]: entry('AS64500', 'Example Broadband Ltd', 'Business'),
+const NETS: Record<string, Net> = {
+  [HOME]: { ip: HOME, name: 'example broadband', kind: 'line', asn: 'AS64500' },
   [PHONE]: {
-    ...entry('AS64501', 'Example Mobile', 'Wireless'),
-    location: {
-      continent_name: 'Asia',
-      country_name: 'India',
-      country_code: 'IN',
-      region_name: 'Example Region',
-      city_name: 'Example Hub',
-      latitude: 0,
-      longitude: 0,
-    },
+    ip: PHONE,
+    name: 'example mobile',
+    kind: 'mobile',
+    asn: 'AS64501',
+    place: { city: 'Example Hub', region: 'Example Region', country: 'India', cc: 'IN' },
   },
-  [RELAY]: entry('AS64502', 'Example CDN', 'Hosting', true, 'iCloud'),
-  [FAR]: entry('AS64503', 'Example Line', 'Residential'),
+  [RELAY]: { ip: RELAY, name: 'icloud private relay', kind: 'vpn', asn: 'AS64502' },
+  [FAR]: { ip: FAR, name: 'example line', kind: 'line', asn: 'AS64503' },
   [TOWN]: {
-    ...entry('AS64504', 'Example Fibre', 'Residential'),
-    location: {
-      country_name: 'India',
-      country_code: 'IN',
-      region_name: 'Example Near Region',
-      city_name: 'Example Near (Industrial Layout)',
+    ip: TOWN,
+    name: 'example fibre',
+    kind: 'line',
+    asn: 'AS64504',
+    place: {
+      city: 'Example Near (Industrial Layout)',
+      region: 'Example Near Region',
+      country: 'India',
+      cc: 'IN',
     },
   },
 };
 
-type Seen = {
+type Who = {
   id: string;
+  /** The stored `visitor_kind`; null: PostHog holds no person for the id. */
+  kind?: string | null;
+  yourWifi?: boolean;
   first?: string;
   last?: string;
-  current?: number;
+  current?: boolean;
   sessions?: number;
   days?: number;
   views?: number;
   clicks?: number;
+  /** The address the visit stored, and so its network; null for none. */
   ip?: string | null;
+  /** The real address WebRTC saw behind a VPN, whose network `ip` then holds. */
+  realIp?: string;
   city?: string | null;
   region?: string | null;
   cc?: string | null;
   country?: string | null;
-  geoZone?: string | null;
   zone?: string | null;
   type?: string | null;
-  device?: string | null;
   os?: string | null;
   osVersion?: string | null;
   browser?: string | null;
   version?: number | null;
-  language?: string | null;
+  languages?: string | null;
   width?: number | null;
   height?: number | null;
   paths?: string[];
-  shared?: string[];
   radius?: number | null;
   /** Page views the server counted; with `views: 0` a reader who blocked the script. */
   server?: number;
@@ -132,128 +126,176 @@ type Seen = {
   ua?: string | null;
   /** The earliest server page view; by default 1 Nov when the server saw any. */
   serverFirst?: string;
-};
-
-/** One `seen` row, 47 columns, in the query's order (lib/visitors/query.ts). */
-function seenRow(s: Seen): unknown[] {
-  const or = <T>(v: T | undefined, d: T) => (v === undefined ? d : v);
-  return [
-    s.id,
-    or(s.first, '2026-12-03T10:00:00.000000+05:30'),
-    or(s.last, '2026-12-18T10:05:00.000000+05:30'),
-    or(s.current, 1),
-    or(s.sessions, 1),
-    or(s.days, 1),
-    or(s.views, 2),
-    or(s.clicks, 1),
-    or(s.ip, FAR),
-    or(s.city, 'Example City'),
-    or(s.region, 'Example Region'),
-    or(s.cc, 'IN'),
-    or(s.country, 'India'),
-    or(s.geoZone, 'Asia/Kolkata'),
-    or(s.zone, 'Asia/Kolkata'),
-    or(s.type, 'Desktop'),
-    or(s.device, null),
-    or(s.os, 'Windows'),
-    or(s.osVersion, '10'),
-    or(s.browser, 'Chrome'),
-    or(s.version, 159),
-    or(s.language, 'en-IN'),
-    or(s.width, 1920),
-    or(s.height, 1080),
-    null,
-    'Regular',
-    '',
-    or(s.paths, ['/']),
-    or(s.shared, []),
-    or(s.radius, 20),
-    or(s.server, 0),
-    or(s.views, 2) + or(s.clicks, 1),
-    s.edge?.city ?? null,
-    s.edge?.region ?? null,
-    s.edge?.postal ?? null,
-    s.edge?.lat ?? null,
-    s.edge?.lon ?? null,
-    or(s.lat, null),
-    or(s.lon, null),
-    // The server saw the same pages the script did.
-    or(s.server, 0) > 0 ? or(s.paths, ['/']) : [],
-    or(s.ua, null),
-    null,
-    ['2026-12-18'],
-    or(s.postal, null),
-    null,
-    // The script sent nothing but its page views, leaves and clicks.
-    0,
-    // `minIf` over no server page view is the epoch.
-    or(
-      s.serverFirst,
-      or(s.server, 0) > 0
-        ? '2026-11-01T10:00:00.000000+05:30'
-        : '1970-01-01T05:30:00+05:30'
-    ),
-    NOW,
-  ];
-}
-
-type Profile = {
-  owner?: string;
-  kind?: string;
+  read?: { path: string; seconds: number; depth: number };
   model?: string;
   platformVersion?: string;
   gpu?: string;
   memory?: number;
-  cores?: number;
-  languages?: string;
   fp?: string;
   fpConfidence?: number;
   webrtc?: string;
+  /** How they first arrived: PostHog's channel and referring site. */
+  channel?: string;
+  site?: string;
+  /** Person properties beyond these, as PostHog holds them. */
+  extra?: Record<string, unknown>;
 };
 
-/** One `profiles` row: id, owner flag, eleven stored labels, ten device facts, fingerprint, WebRTC addresses, script. */
-function profileRow(id: string, p: Profile = {}): unknown[] {
+const or = <T>(v: T | undefined, d: T) => (v === undefined ? d : v);
+
+/** One `activitySql` row in the query's column order (lib/visitors/query.ts). */
+function activityRow(w: Who): unknown[] {
+  const views = or(w.views, 2);
+  const clicks = or(w.clicks, 1);
+  const server = or(w.server, 0);
+  const paths = or(w.paths, ['/']);
+  const cur = w.current === false ? 0 : 1;
+  const ip = or(w.ip, FAR);
   return [
-    id,
-    p.owner ?? null,
-    p.kind ?? null,
-    ...Array(10).fill(null),
-    p.model ?? null,
-    p.platformVersion ?? null,
-    null,
-    p.gpu ?? null,
-    p.memory ?? null,
-    p.cores ?? null,
-    p.languages ?? null,
-    null,
-    null,
-    null,
-    p.fp ?? null,
-    p.fpConfidence ?? null,
-    p.webrtc ?? null,
-    null,
+    w.id,
+    or(w.first, '2026-12-03T10:00:00.000000+05:30'),
+    or(w.last, '2026-12-18T10:05:00.000000+05:30'),
+    cur,
+    or(w.days, 1),
+    or(w.sessions, 1),
+    views,
+    clicks,
+    server,
+    views + clicks,
+    paths,
+    // The server saw the same pages the script did.
+    server > 0 ? paths : [],
+    ['2026-12-18'],
+    ip ? [ip] : [],
+    // `minIf` over no server page view is the epoch.
+    or(
+      w.serverFirst,
+      server > 0 ? '2026-11-01T10:00:00.000000+05:30' : '1970-01-01T05:30:00+05:30'
+    ),
+    w.read ? [[w.read.path], [w.read.seconds]] : [[], []],
+    w.read ? [[w.read.path], [w.read.depth]] : [[], []],
+    views > 0 ? [[cur * 100000 + 5], [views]] : [[], []],
+    cur ? paths : [],
+    [[], []],
+    [[], []],
+    '2026-12-19',
+    2,
+    NOW,
   ];
 }
 
-/** A one-view visit of a few seconds from a browser whose clock is far from its address. */
-const FLEET: Seen = {
+/** Every person property PostHog holds for a visitor, nulls left out. */
+function propsOf(w: Who): Record<string, unknown> {
+  const ip = or(w.ip, FAR);
+  const net = ip ? NETS[w.realIp ?? ip] : undefined;
+  const via = w.realIp && ip ? NETS[ip] : undefined;
+  const props: Record<string, unknown> = {
+    visitor_kind: or(w.kind, 'reader'),
+    your_wifi: w.yourWifi,
+    net_ip: ip,
+    net_name: net?.name,
+    net_kind: net?.kind,
+    net_asn: net?.asn,
+    net_city: net?.place?.city,
+    net_region: net?.place?.region,
+    net_country: net?.place?.country,
+    net_cc: net?.place?.cc,
+    via_name: via?.name,
+    via_kind: via?.kind,
+    real_ip: w.realIp,
+    $raw_user_agent: w.ua,
+    $device_type: or(w.type, 'Desktop'),
+    $os: or(w.os, 'Windows'),
+    $os_version: or(w.osVersion, '10'),
+    $browser: or(w.browser, 'Chrome'),
+    $browser_version: or(w.version, 159),
+    $screen_width: or(w.width, 1920),
+    $screen_height: or(w.height, 1080),
+    $geoip_city_name: or(w.city, 'Example City'),
+    $geoip_subdivision_1_name: or(w.region, 'Example Region'),
+    $geoip_country_code: or(w.cc, 'IN'),
+    $geoip_country_name: or(w.country, 'India'),
+    $geoip_accuracy_radius: or(w.radius, 20),
+    $geoip_postal_code: w.postal,
+    $geoip_latitude: w.lat,
+    $geoip_longitude: w.lon,
+    edge_city: w.edge?.city,
+    edge_region: w.edge?.region,
+    edge_postal: w.edge?.postal,
+    edge_lat: w.edge?.lat,
+    edge_lon: w.edge?.lon,
+    intl_zone: or(w.zone, 'Asia/Kolkata'),
+    languages: or(w.languages, 'en-IN'),
+    device_model: w.model,
+    device_platform_version: w.platformVersion,
+    device_gpu: w.gpu,
+    device_memory_gb: w.memory,
+    fp_id: w.fp,
+    fp_confidence: w.fpConfidence,
+    webrtc_ips: w.webrtc,
+    ...w.extra,
+  };
+  return Object.fromEntries(
+    Object.entries(props).filter(([, v]) => v !== null && v !== undefined)
+  );
+}
+
+/** One `peopleSql` row: `[id, …PEOPLE_KEYS]`. */
+function personRow(w: Who): unknown[] {
+  const props = propsOf(w);
+  return [w.id, ...PEOPLE_KEYS.map((k) => props[k] ?? null)];
+}
+
+/** One `arrivalsSql` row: one visit in the fixtures' bucket. */
+function arrivalRow(w: Who): unknown[] {
+  const channel = w.channel ?? 'Direct';
+  const key = (w.current === false ? 0 : 100000) + 5;
+  return [
+    w.id,
+    channel,
+    w.site ?? null,
+    60,
+    [[key], [1]],
+    [[key], [60]],
+    [[`${channel}\n${w.site ?? '$direct'}`], [1]],
+  ];
+}
+
+/** The read's three answers over the 30-day range for these visitors. */
+function readAnswers(visitors: Who[] | number): [string, unknown[][] | number][] {
+  if (typeof visitors === 'number') {
+    return [
+      [activitySql('30d'), visitors],
+      [peopleSql(), visitors],
+      [arrivalsSql('30d'), visitors],
+    ];
+  }
+  return [
+    [activitySql('30d'), visitors.map(activityRow)],
+    [peopleSql(), visitors.filter((w) => w.kind !== null).map(personRow)],
+    [arrivalsSql('30d'), visitors.map(arrivalRow)],
+  ];
+}
+
+/** A one-view visit of a few seconds that the visit labelled automated. */
+const FLEET: Who = {
   id: 'fleet',
+  kind: 'automated',
   first: '2026-12-18T10:00:00.000000+05:30',
   last: '2026-12-18T10:00:08.000000+05:30',
   views: 1,
   clicks: 0,
-  zone: 'America/New_York',
-  geoZone: 'Europe/London',
   version: 146,
 };
 
-const OWNER: Seen = {
+const OWNER: Who = {
   id: 'owner',
+  kind: 'you',
   ip: HOME,
   os: 'Mac OS X',
   last: '2026-12-19T01:00:00.000000+05:30',
 };
-const READER: Seen = {
+const READER: Who = {
   id: 'reader',
   ip: PHONE,
   type: 'Mobile',
@@ -263,43 +305,36 @@ const READER: Seen = {
   views: 36,
   last: '2026-12-19T00:00:00.000000+05:30',
   paths: ['/', '/blog/hello'],
+  read: { path: '/blog/hello', seconds: 95, depth: 0.95 },
+  channel: 'Organic Search',
+  site: 'www.example.com',
 };
-const ABROAD: Seen = {
+const ABROAD: Who = {
   id: 'abroad',
   ip: RELAY,
   type: 'Mobile',
   os: 'iOS',
-  device: 'iPhone',
   city: 'Example Town',
   cc: 'US',
   country: 'United States',
   last: '2026-12-16T09:00:00.000000+05:30',
   paths: ['/daily/d1'],
+  channel: 'Organic Social',
+  site: 'social.example.com',
+};
+const GLANCE: Who = {
+  id: 'glance',
+  kind: 'quick look',
+  views: 1,
+  clicks: 0,
+  last: '2026-12-18T23:30:00.000000+05:30',
 };
 
-/** Everyone the list's census sees on the 30-day range. */
+/** Everyone the list's read sees on the 30-day range. */
 function listAnswers(
-  seen: unknown[][] | number = [
-    seenRow(OWNER),
-    seenRow(READER),
-    seenRow(ABROAD),
-    seenRow(FLEET),
-  ]
+  visitors: Who[] | number = [OWNER, READER, ABROAD, FLEET, GLANCE]
 ): Map<string, unknown[][] | number> {
-  return new Map<string, unknown[][] | number>([
-    [seenSql('30d'), seen],
-    [profilesSql(), [profileRow('owner', { owner: 'true' })]],
-    [readingSql('30d'), [['reader', '/blog/hello', 95, 0.95]]],
-    [
-      arrivalsSql(),
-      [
-        ['reader', 'Organic Search', 'www.example.com', 300],
-        ['abroad', 'Organic Social', 'social.example.com', 20],
-      ],
-    ],
-    [CHROME_SQL, CHROME],
-    [linksSql('30d'), []],
-  ]);
+  return new Map(readAnswers(visitors));
 }
 
 type Calls = { sql: string[]; values: unknown[]; batches: unknown[] };
@@ -311,16 +346,23 @@ const PTR: Record<string, string> = {};
 
 /**
  * PostHog by SQL text (a missing entry or a number is that error status),
- * proxycheck by address, RDAP from `RDAP` and reverse DNS from `PTR`.
+ * capture batches with `batchStatus`, RDAP from `RDAP` and reverse DNS from
+ * `PTR`. Starts from an empty one-minute cache. Nothing else is asked: the
+ * network was stored at the visit.
  */
-function mockServices(t: TestContext, answers: Map<string, unknown[][] | number>): Calls {
+function mockServices(
+  t: TestContext,
+  answers: Map<string, unknown[][] | number>,
+  batchStatus = 200
+): Calls {
+  clearHogQLCache();
   const calls: Calls = { sql: [], values: [], batches: [] };
   t.mock.method(globalThis, 'fetch', async (input: string, init: RequestInit = {}) => {
     const url = new URL(String(input));
     if (url.hostname === 'us.i.posthog.com') {
       assert.equal(url.pathname, '/batch/');
       calls.batches.push(JSON.parse(String(init.body)));
-      return new Response(null, { status: 200 });
+      return new Response(null, { status: batchStatus });
     }
     if (url.hostname === 'rdap.org') {
       const record = RDAP[url.pathname.replace('/ip/', '')];
@@ -334,13 +376,7 @@ function mockServices(t: TestContext, answers: Map<string, unknown[][] | number>
         host ? { Status: 0, Answer: [{ type: 12, data: `${host}.` }] } : { Status: 3 }
       );
     }
-    if (url.hostname === 'proxycheck.io') {
-      const ips = (new URLSearchParams(String(init.body)).get('ips') ?? '').split(',');
-      return Response.json({
-        status: 'ok',
-        ...Object.fromEntries(ips.map((ip) => [ip, NETS[ip]])),
-      });
-    }
+    assert.equal(url.hostname, 'us.posthog.com', `asked ${url.hostname}`);
     const { query } = JSON.parse(String(init.body));
     calls.sql.push(query.query);
     calls.values.push(query.values);
@@ -353,7 +389,13 @@ function mockServices(t: TestContext, answers: Map<string, unknown[][] | number>
   return calls;
 }
 
-type Params = { range?: string; me?: string; group?: string; seen?: string };
+type Params = {
+  range?: string;
+  me?: string;
+  group?: string;
+  seen?: string;
+  kind?: string;
+};
 
 async function renderList(params: Params = {}): Promise<string> {
   const page = await VisitorsPage({ searchParams: Promise.resolve(params) });
@@ -404,6 +446,13 @@ function rowOf(html: string, id: string): string {
 function cardText(html: string, title: string): string {
   const at = html.indexOf(`>${title}</h2>`);
   return at < 0 ? '' : textOf(html.slice(at, html.indexOf('</section>', at)));
+}
+
+/** The class of the tag pill saying `words`; null when there is none. */
+function tagClassOf(html: string, words: string): string | null {
+  const end = html.indexOf(`">${words}</span>`);
+  if (end < 0) return null;
+  return html.slice(html.lastIndexOf('<span class="', end) + '<span class="'.length, end);
 }
 
 beforeEach(() => {
@@ -460,7 +509,7 @@ test('list: without a PostHog key it says analytics is not connected and asks no
   assert.deepEqual(calls.sql, []);
 });
 
-test('list: people only, newest first, each row saying who, where, how and what they read', async (t) => {
+test('list: readers only, newest first, each row saying who, where, how and what they read', async (t) => {
   connect();
   mockServices(t, listAnswers());
   const html = await renderList({ range: '30d' });
@@ -491,14 +540,22 @@ test('list: people only, newest first, each row saying who, where, how and what 
   );
   assert.ok(text.includes('read daily, Dec 2, 2026'));
   assert.ok(text.includes('16 dec'));
-  // The owner's and the automated visitor are only counted.
+  // The owner's, the automated visitor and the quick look are only counted.
   assert.ok(!text.includes('mac · '));
-  assert.ok(!html.includes('/visitors/fleet'));
-  assert.ok(text.includes('left out: 1 visitor that was you · 1 automated'));
+  for (const id of ['fleet', 'glance', 'owner']) {
+    assert.ok(!html.includes(`/visitors/${id}?`), id);
+  }
+  assert.ok(
+    text.includes(
+      '2 readers · 1 quick look · left out: 1 visitor that was you · 1 automated'
+    ),
+    text
+  );
   const toggle = tagWith(html, 'role="switch"');
   assert.ok(toggle.includes('aria-checked="false"'), toggle);
   assert.ok(text.includes('include mine'));
   assert.ok(hrefs(html).includes('/dashboard/analytics/visitors?range=30d&me=1'));
+  assert.ok(hrefs(html).includes('/dashboard/analytics/visitors?range=30d&kind=quick'));
 });
 
 test('list: with me=1 the owner’s rows come in, tagged, and the switch leaves them out again', async (t) => {
@@ -512,12 +569,70 @@ test('list: with me=1 the owner’s rows come in, tagged, and the switch leaves 
     '/dashboard/analytics/visitors/abroad?range=30d&me=1',
   ]);
   assert.ok(text.includes('mac · example city'));
-  assert.ok(text.includes('you'));
+  assert.ok(tagClassOf(rowOf(html, 'owner'), 'you')?.includes('text-blue-600'));
   assert.ok(text.includes('example broadband · home or office line · direct'));
-  assert.ok(text.includes('including 1 visitor that was you · left out: 1 automated'));
+  assert.ok(
+    text.includes(
+      '2 readers · 1 quick look · including 1 visitor that was you · left out: 1 automated'
+    ),
+    text
+  );
   assert.ok(text.includes('leave mine out'));
   assert.ok(tagWith(html, 'role="switch"').includes('aria-checked="true"'));
   assert.ok(hrefs(html).includes('/dashboard/analytics/visitors?range=30d'));
+});
+
+test('list: a reader on an address the owner used is tagged your wifi in the owner’s accent, and counted', async (t) => {
+  connect();
+  mockServices(
+    t,
+    listAnswers([OWNER, { ...READER, yourWifi: true, ip: HOME }, ABROAD, FLEET])
+  );
+  const html = await renderList({ range: '30d' });
+  const row = rowOf(html, 'reader');
+  const tone = tagClassOf(row, 'your wifi');
+  assert.ok(tone?.includes('text-blue-600'), row);
+  // One tag only: your wifi wins over regular.
+  assert.equal(tagClassOf(row, 'regular'), null);
+  assert.ok(textOf(html).includes('showing everyone · 2 visitors'));
+  assert.ok(!textOf(html).includes('probably you'));
+});
+
+test('list: ?kind=quick lists the quick looks alone, kept across ranges, and show everyone goes back', async (t) => {
+  connect();
+  const second: Who = {
+    ...GLANCE,
+    id: 'glance-2',
+    last: '2026-12-18T22:00:00.000000+05:30',
+  };
+  const unlabelled: Who = {
+    id: 'new',
+    kind: null,
+    last: '2026-12-19T01:30:00.000000+05:30',
+  };
+  mockServices(t, listAnswers([OWNER, READER, GLANCE, second, unlabelled, FLEET]));
+  const html = await renderList({ range: '30d', kind: 'quick' });
+  const text = textOf(html);
+  assert.deepEqual(rowLinks(html), [
+    '/dashboard/analytics/visitors/glance?range=30d',
+    '/dashboard/analytics/visitors/glance-2?range=30d',
+  ]);
+  assert.ok(text.includes('showing quick looks · 2 visitors · show everyone'), text);
+  const links = hrefs(html);
+  assert.ok(links.includes('/dashboard/analytics/visitors?range=30d'), 'show everyone');
+  assert.ok(links.includes('?range=7d&kind=quick'), 'a range change keeps the list');
+  // Readers, with the quick looks and the unlabelled id said in the line.
+  const readers = textOf(await renderList({ range: '30d' }));
+  assert.ok(readers.includes('showing everyone · 1 visitor'), readers);
+  assert.ok(
+    readers.includes(
+      '1 reader · 2 quick looks · left out: 1 visitor that was you · 1 automated · 1 not labelled yet'
+    ),
+    readers
+  );
+
+  const forged = textOf(await renderList({ range: '30d', kind: "quick' OR 1" }));
+  assert.ok(forged.includes('showing everyone · 1 visitor'), forged);
 });
 
 test('list: a group shows only its people, keeps it across the switch, and show everyone clears it', async (t) => {
@@ -558,8 +673,8 @@ test('list: a signed-in load records the owner’s address the platform saw; sig
   session.signedIn = true;
   await renderList({ range: '30d' });
   assert.deepEqual(
-    redis.sets.filter((s) => s.key.startsWith('visitors:owner-ip:')),
-    [{ key: 'visitors:owner-ip:2606:4700::7', ex: 400 * 86_400 }]
+    redis.sets.filter((s) => s.key.startsWith('visitors:owner-line:')),
+    [{ key: 'visitors:owner-line:2606:4700::7', ex: 7 * 86_400 }]
   );
 });
 
@@ -573,15 +688,22 @@ test('list: a forged platform address is never written into a key', async (t) =>
     await renderList({ range: '30d' });
   }
   assert.deepEqual(
-    redis.sets.filter((s) => s.key.startsWith('visitors:owner-ip:')),
+    redis.sets.filter((s) => s.key.startsWith('visitors:owner-line:')),
     []
   );
 });
 
-test('list: the labels are saved to PostHog in one batch before the page answers', async (t) => {
+test('list: the groups are saved to PostHog in one batch before the page answers, never a label decided at the visit', async (t) => {
   connect();
   process.env.NEXT_PUBLIC_POSTHOG_KEY = 'phc_list_test';
-  const calls = mockServices(t, listAnswers());
+  // Ids no other test saves, so nothing is remembered as sent already.
+  const calls = mockServices(
+    t,
+    listAnswers([
+      { ...READER, id: 'list-save-1' },
+      { ...FLEET, id: 'list-save-2', extra: { visitor_loyalty: 'first-time' } },
+    ])
+  );
   await renderList({ range: '30d' });
   assert.equal(calls.batches.length, 1);
   const { api_key, batch } = calls.batches[0] as {
@@ -589,24 +711,41 @@ test('list: the labels are saved to PostHog in one batch before the page answers
     batch: { properties: { distinct_id: string; $set: Record<string, string> } }[];
   };
   assert.equal(api_key, 'phc_list_test');
-  const fleet = batch.find((b) => b.properties.distinct_id === 'fleet');
-  assert.deepEqual(fleet?.properties.$set, {
-    visitor_kind: 'automated',
-    visitor_why: 'clock does not match address',
-    visitor_mine: '',
-    visitor_loyalty: 'first-time',
+  const sets = new Map(batch.map((b) => [b.properties.distinct_id, b.properties.$set]));
+  assert.deepEqual(sets.get('list-save-1'), {
+    visitor_loyalty: 'regular',
+    visitor_reads: 'blog',
+    visitor_depth: 'end',
+    visitor_source: 'search',
+  });
+  // Its loyalty is stored already: only what changed is sent.
+  assert.deepEqual(sets.get('list-save-2'), {
     visitor_reads: 'home',
     visitor_depth: 'glance',
-    visitor_source: 'other',
-    visitor_script: 'ran',
-    net_name: 'example line',
-    net_kind: 'line',
-    net_asn: 'AS64503',
+    visitor_source: 'direct or apps',
   });
 });
 
+test('list: a failed save of the groups leaves the list as it is', async (t) => {
+  connect();
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = 'phc_list_test';
+  t.mock.method(console, 'error', () => {});
+  const calls = mockServices(
+    t,
+    listAnswers([
+      { ...READER, id: 'unsaved-reader' },
+      { ...ABROAD, id: 'unsaved-abroad' },
+    ]),
+    503
+  );
+  const html = await renderList({ range: '30d' });
+  assert.equal(calls.batches.length, 1);
+  assert.ok(textOf(html).includes('showing everyone · 2 visitors'));
+  assert.ok(!html.includes(SECTION_ERROR));
+});
+
 /** A reader the server saw twice while the script sent nothing. */
-const BLOCKER: Seen = {
+const BLOCKER: Who = {
   id: 'blocker',
   views: 0,
   clicks: 0,
@@ -617,16 +756,7 @@ const BLOCKER: Seen = {
 
 test('list: a reader who blocked the script is tagged blocked; ?seen= narrows to what the server or the script saw', async (t) => {
   connect();
-  mockServices(
-    t,
-    listAnswers([
-      seenRow(OWNER),
-      seenRow({ ...READER, server: 3 }),
-      seenRow(BLOCKER),
-      seenRow(ABROAD),
-      seenRow(FLEET),
-    ])
-  );
+  mockServices(t, listAnswers([OWNER, { ...READER, server: 3 }, BLOCKER, ABROAD, FLEET]));
   const html = await renderList({ range: '30d' });
   assert.ok(textOf(rowOf(html, 'blocker')).includes('blocked'));
   assert.ok(!textOf(rowOf(html, 'reader')).includes('blocked'));
@@ -669,18 +799,27 @@ test('list: a reader who blocked the script is tagged blocked; ?seen= narrows to
   assert.ok(textOf(forged).includes('showing everyone · 3 visitors'));
 });
 
+test('list: a browser whose page script reported is never called blocked, even without its events', async (t) => {
+  connect();
+  // The server saw it; its report came, its events did not reach PostHog.
+  const reported: Who = { ...BLOCKER, extra: { scripted: true } };
+  mockServices(t, listAnswers([reported]));
+  const html = await renderList({ range: '30d' });
+  assert.ok(!textOf(rowOf(html, 'blocker')).includes('blocked'));
+});
+
 test('list: ?seen= lists only readers seen since the server began counting, and says since when', async (t) => {
   connect();
   mockServices(
     t,
     listAnswers([
-      seenRow(OWNER),
+      OWNER,
       // The server's first page view was the reader's, on 18 Dec.
-      seenRow({ ...READER, server: 3, serverFirst: '2026-12-18T20:00:00.000000+05:30' }),
-      seenRow({ ...BLOCKER, serverFirst: '2026-12-18T22:00:00.000000+05:30' }),
+      { ...READER, server: 3, serverFirst: '2026-12-18T20:00:00.000000+05:30' },
+      { ...BLOCKER, serverFirst: '2026-12-18T22:00:00.000000+05:30' },
       // Last seen 16 Dec, before the server counted anyone.
-      seenRow(ABROAD),
-      seenRow(FLEET),
+      ABROAD,
+      FLEET,
     ])
   );
   const lists: [string, string[], string][] = [
@@ -712,12 +851,10 @@ test('list: a forged group reads as everyone', async (t) => {
 
 test('list: at most 200 rows, with a line saying so', async (t) => {
   connect();
-  const many = Array.from({ length: 201 }, (_, i) =>
-    seenRow({
-      id: `v${i}`,
-      last: `2026-12-18T10:${String(i % 60).padStart(2, '0')}:00.000000+05:30`,
-    })
-  );
+  const many = Array.from({ length: 201 }, (_, i) => ({
+    id: `v${i}`,
+    last: `2026-12-18T10:${String(i % 60).padStart(2, '0')}:00.000000+05:30`,
+  }));
   mockServices(t, listAnswers(many));
   const html = await renderList({ range: '30d' });
   assert.equal(rowLinks(html).length, 200);
@@ -736,8 +873,9 @@ test('list: nobody in the range says so, and there is nothing to switch', async 
   assert.deepEqual(rowLinks(html), []);
 });
 
-test('list: a failed census shows the error line, never the key', async (t) => {
+test('list: a failed read shows the error line, never the key', async (t) => {
   connect();
+  t.mock.method(console, 'error', () => {});
   mockServices(t, listAnswers(500));
   const html = await renderList({ range: '30d' });
   assert.ok(html.includes(SECTION_ERROR));
@@ -832,77 +970,19 @@ const TIMELINE = [
   ],
 ];
 
-/** Every person property PostHog holds for the reader, in its JSON. */
-const PERSON = {
-  device_gpu: 'ANGLE (Qualcomm, Adreno (TM) 740, OpenGL ES 3.2)',
-  device_memory_gb: 8,
+/** Person properties the browser sent that no column of the read holds. */
+const MORE_PROPS = {
   device_pixel_ratio: 2.625,
-  fp_id: 'fp-reader',
   fp_canvas: '1a2b3c4d',
   prefers_dark: true,
   intl_locale: 'en-IN',
   arrival_ref: '$direct',
-  visitor_kind: 'person',
 };
 
 const JA4 = 't13d1516h2_8daaf6152771_02713d6af862';
 
-type More = {
-  /** null: PostHog holds no person properties. */
-  person?: Record<string, unknown> | null;
-  addresses?: unknown[][];
-  ja4?: unknown[][];
-  /** The census over the range, for the links: `seen` and `profiles` rows. */
-  census?: { seen: unknown[][]; profiles: unknown[][] };
-};
-
-const READER_PROFILE = profileRow(ID, {
-  model: 'Pixel 9',
-  gpu: 'ANGLE (Qualcomm, Adreno (TM) 740, OpenGL ES 3.2)',
-  memory: 8,
-  languages: 'en-IN, hi',
-  fp: 'fp-reader',
-  fpConfidence: 0.4,
-});
-
-function visitorAnswers(
-  seen: unknown[][] | number,
-  profiles: unknown[][] = [READER_PROFILE],
-  {
-    person = PERSON,
-    addresses = [
-      [PHONE, '2026-12-16T22:15:00.000000+05:30', '2026-12-19T01:35:00.000000+05:30', 9],
-      [HOME, '2026-12-03T10:00:00.000000+05:30', '2026-12-05T10:00:00.000000+05:30', 4],
-    ],
-    ja4 = [
-      [JA4, '2026-12-03T10:00:00.000000+05:30', '2026-12-19T01:30:00.000000+05:30', 6],
-    ],
-    census = { seen: typeof seen === 'number' ? [] : seen, profiles },
-  }: More = {}
-): Map<string, unknown[][] | number> {
-  return new Map<string, unknown[][] | number>([
-    [seenSql('one'), seen],
-    [readingSql('one'), [[ID, '/blog/hello', 255, 0.95]]],
-    [profilesSql('one'), profiles],
-    [CHROME_SQL, CHROME],
-    [TIMELINE_SQL, TIMELINE],
-    [
-      SESSIONS_SQL,
-      [['s1', '2026-12-19T01:30:00.000000+05:30', 185, 'Direct', '$direct']],
-    ],
-    [RECORDINGS_SQL, [['s1']]],
-    [PERSON_SQL, person === null ? [] : [[JSON.stringify(person)]]],
-    [ADDRESSES_SQL, addresses],
-    [JA4_SQL, ja4],
-    [seenSql('30d'), census.seen],
-    [profilesSql(), census.profiles],
-    [readingSql('30d'), []],
-    [arrivalsSql(), []],
-    [linksSql('30d'), []],
-  ]);
-}
-
-const READER_ONE = seenRow({
+/** The reader as their own page knows them. */
+const READER_ONE: Who = {
   ...READER,
   sessions: 2,
   days: 2,
@@ -911,11 +991,63 @@ const READER_ONE = seenRow({
   version: 158,
   width: 412,
   height: 915,
-});
+  model: 'Pixel 9',
+  gpu: 'ANGLE (Qualcomm, Adreno (TM) 740, OpenGL ES 3.2)',
+  memory: 8,
+  languages: 'en-IN, hi',
+  fp: 'fp-reader',
+  fpConfidence: 0.4,
+  extra: MORE_PROPS,
+};
+
+type More = {
+  /** The visitor's person properties; null: PostHog holds none. */
+  person?: Record<string, unknown> | null;
+  addresses?: unknown[][];
+  ja4?: unknown[][];
+  /** The range's visitors, for the links; a number fails the read with that status. */
+  range?: Who[] | number;
+};
+
+/**
+ * One visitor's queries (`who` null: PostHog has no activity for the id, a
+ * number: its activity query fails), and the range's read beside them.
+ */
+function visitorAnswers(
+  who: Who | null | number,
+  {
+    person = who !== null && typeof who === 'object' ? propsOf(who) : null,
+    addresses = [
+      [PHONE, '2026-12-16T22:15:00.000000+05:30', '2026-12-19T01:35:00.000000+05:30', 9],
+      [HOME, '2026-12-03T10:00:00.000000+05:30', '2026-12-05T10:00:00.000000+05:30', 4],
+    ],
+    ja4 = [
+      [JA4, '2026-12-03T10:00:00.000000+05:30', '2026-12-19T01:30:00.000000+05:30', 6],
+    ],
+    range = who !== null && typeof who === 'object' ? [who] : [],
+  }: More = {}
+): Map<string, unknown[][] | number> {
+  return new Map<string, unknown[][] | number>([
+    [
+      activitySql('30d', 'one'),
+      typeof who === 'number' ? who : who === null ? [] : [activityRow(who)],
+    ],
+    [PERSON_SQL, person === null ? [] : [[JSON.stringify(person)]]],
+    [TIMELINE_SQL, TIMELINE],
+    [
+      SESSIONS_SQL,
+      [['s1', '2026-12-19T01:30:00.000000+05:30', 185, 'Direct', '$direct']],
+    ],
+    [RECORDINGS_SQL, [['s1']]],
+    [ADDRESSES_SQL, addresses],
+    [JA4_SQL, ja4],
+    ...readAnswers(range),
+  ]);
+}
 
 test('visitor: signed out, the page checks the session and asks PostHog nothing', async (t) => {
   connect();
-  const calls = mockServices(t, visitorAnswers([READER_ONE]));
+  const calls = mockServices(t, visitorAnswers(READER_ONE));
   session.signedIn = false;
   await assert.rejects(renderVisitor(ID), /redirect to sign-in/);
   assert.deepEqual(session.checked, [`/dashboard/analytics/visitors/${ID}`]);
@@ -924,7 +1056,7 @@ test('visitor: signed out, the page checks the session and asks PostHog nothing'
 
 test('visitor: a malformed id is not found and asks PostHog nothing', async (t) => {
   connect();
-  const calls = mockServices(t, visitorAnswers([READER_ONE]));
+  const calls = mockServices(t, visitorAnswers(READER_ONE));
   for (const id of ["a'b", 'a b', 'x'.repeat(65), '']) {
     await assert.rejects(renderVisitor(id), (err: { digest?: string }) => {
       assert.equal(err.digest, NOT_FOUND, id);
@@ -936,7 +1068,7 @@ test('visitor: a malformed id is not found and asks PostHog nothing', async (t) 
 
 test('visitor: an id PostHog has never seen is not found', async (t) => {
   connect();
-  const calls = mockServices(t, visitorAnswers([], []));
+  const calls = mockServices(t, visitorAnswers(null));
   await assert.rejects(
     renderVisitor('nobody-here'),
     (err: { digest?: string }) => err.digest === NOT_FOUND
@@ -972,19 +1104,12 @@ const PHONE_RDAP = {
 
 const TWIN = 'reader-twin';
 
-test('visitor: who they are, then where, who owns the address, what else, and each visit, in that order', async (t) => {
+test('visitor: place, device, network and arrival first, then where, who owns the address, what else, and each visit', async (t) => {
   connect();
   RDAP[PHONE] = PHONE_RDAP;
   PTR[PHONE] = 'host-2.mobile.example.net';
-  const reader = seenRow({
-    ...READER,
-    sessions: 2,
-    days: 2,
-    views: 3,
-    osVersion: '16',
-    version: 158,
-    width: 412,
-    height: 915,
+  const reader: Who = {
+    ...READER_ONE,
     postal: '560001',
     lat: 12.9716,
     lon: 77.5946,
@@ -995,18 +1120,15 @@ test('visitor: who they are, then where, who owns the address, what else, and ea
       lat: '12.97',
       lon: '77.59',
     },
-  });
+  };
   // Another id with the same fingerprint on the same address.
-  const twin = seenRow({ ...READER, id: TWIN, last: '2026-12-10T10:00:00.000000+05:30' });
-  mockServices(
-    t,
-    visitorAnswers([reader], [READER_PROFILE], {
-      census: {
-        seen: [reader, twin],
-        profiles: [READER_PROFILE, profileRow(TWIN, { fp: 'fp-reader' })],
-      },
-    })
-  );
+  const twin: Who = {
+    ...READER,
+    id: TWIN,
+    last: '2026-12-10T10:00:00.000000+05:30',
+    fp: 'fp-reader',
+  };
+  mockServices(t, visitorAnswers(reader, { range: [reader, twin] }));
   const html = await renderVisitor(ID);
   const text = textOf(html);
 
@@ -1017,21 +1139,29 @@ test('visitor: who they are, then where, who owns the address, what else, and ea
 
   const known = cardText(html, 'what we know');
   const facts: [string, string][] = [
+    ['place', '≈ example hub, example region, india'],
     ['device', 'android phone (pixel 9) · android 16 · chrome 158'],
+    ['network', 'example mobile · mobile data · AS64501'],
+    ['first seen', '3 dec, came in direct'],
     ['hardware', 'adreno 740 · 8 gb · 412 × 915'],
     ['address', PHONE],
-    ['network', 'example mobile · mobile data · AS64501'],
-    ['place', '≈ example hub, example region, india'],
     ['language and clock', 'en-in, hi · asia/kolkata'],
-    ['first seen', '3 dec, came in direct'],
     ['visits', '2 visits on 2 days · 3 pages'],
   ];
+  // In that order: the four a person is recognised by first.
+  let from = 0;
   for (const [term, value] of facts) {
-    assert.ok(known.includes(`${term}${value}`), `${term}: ${value} in ${known}`);
+    const at = known.indexOf(`${term}${value}`, from);
+    assert.ok(at >= 0, `${term}: ${value} after ${from} in ${known}`);
+    from = at;
   }
 
-  // Each source's place, with a map link where it gave a point.
-  const places = cardText(html, 'where the address points');
+  // Each source's place, behind one closed tap, with a map link where it gave a point.
+  const where = html.slice(html.indexOf('>where the address points</h2>'));
+  const sources = where.slice(0, where.indexOf('</section>'));
+  assert.ok(sources.includes('<details'), sources);
+  assert.ok(!sources.includes('<details open'), sources);
+  const places = textOf(sources);
   for (const words of [
     `posthog${PHONE}example city, example region, india, 560001`,
     '12.9716, 77.5946 · within 20 km',
@@ -1088,11 +1218,13 @@ test('visitor: who they are, then where, who owns the address, what else, and ea
     'prefers_darktrue',
     'intl_localeen-IN',
     'arrival_ref$direct',
-    'visitor_kindperson',
+    'visitor_kindreader',
+    'net_kindmobile',
   ]) {
     assert.ok(rest.includes(words), `${words} in ${rest}`);
   }
-  assert.equal(count(html, '<details'), 7);
+  // Eight property groups and the place sources.
+  assert.equal(count(html, '<details'), 9);
   assert.equal(count(html, '<details open'), 1);
   const open = html.slice(html.indexOf('<details open'));
   assert.ok(
@@ -1131,6 +1263,36 @@ test('visitor: who they are, then where, who owns the address, what else, and ea
   assert.ok(text.includes('daily, Dec 2, 2026left at once'));
 });
 
+test('visitor: a reader whose old labels still say it was the owner is shown as the reader it is (19 Dec)', async (t) => {
+  connect();
+  // Stored at the visit as a reader; the census of before wrote `visitor_mine`
+  // and the browser the test-user flag. Neither decides anything any more.
+  const stale: Who = {
+    ...READER_ONE,
+    days: 1,
+    extra: { visitor_mine: 'you', $internal_or_test_user: 'true' },
+  };
+  mockServices(t, visitorAnswers(stale));
+  const html = await renderVisitor(ID);
+  assert.equal(tagClassOf(html, 'you'), null);
+  assert.equal(tagClassOf(html, 'your wifi'), null);
+  assert.equal(tagClassOf(html, 'automated'), null);
+
+  mockServices(t, listAnswers([stale]));
+  const list = await renderList({ range: '30d' });
+  assert.deepEqual(rowLinks(list), ['/dashboard/analytics/visitors/reader?range=30d']);
+  assert.ok(textOf(list).includes('nothing left out.'));
+});
+
+test('visitor: the owner’s own browser is tagged you, another on his line your wifi', async (t) => {
+  connect();
+  mockServices(t, visitorAnswers({ ...READER_ONE, kind: 'you' }));
+  assert.ok(tagClassOf(await renderVisitor(ID), 'you')?.includes('text-blue-600'));
+
+  mockServices(t, visitorAnswers({ ...READER_ONE, yourWifi: true }));
+  assert.ok(tagClassOf(await renderVisitor(ID), 'your wifi')?.includes('text-blue-600'));
+});
+
 test('visitor: behind a VPN the real address shows, and its owner is marked real', async (t) => {
   connect();
   RDAP[HOME] = {
@@ -1145,9 +1307,13 @@ test('visitor: behind a VPN the real address shows, and its owner is marked real
       },
     ],
   };
-  const relayed = seenRow({ ...READER, id: ID, ip: RELAY });
-  const profile = profileRow(ID, { webrtc: `${RELAY}, ${HOME}` });
-  mockServices(t, visitorAnswers([relayed], [profile]));
+  const relayed: Who = {
+    ...READER,
+    ip: RELAY,
+    realIp: HOME,
+    webrtc: `${RELAY}, ${HOME}`,
+  };
+  mockServices(t, visitorAnswers(relayed));
   const html = await renderVisitor(ID);
   const known = cardText(html, 'what we know');
   assert.ok(known.includes(`real address${HOME}`), known);
@@ -1169,9 +1335,7 @@ test('visitor: proxycheck’s place wins over a conflicting PostHog city; each s
   connect();
   mockServices(
     t,
-    visitorAnswers([
-      seenRow({ ...READER, id: ID, ip: TOWN, type: 'Desktop', os: 'Windows' }),
-    ])
+    visitorAnswers({ ...READER, ip: TOWN, type: 'Desktop', os: 'Windows' })
   );
   const html = await renderVisitor(ID);
   assert.ok(html.includes('>windows pc · example near</h1>'), 'title');
@@ -1190,14 +1354,14 @@ test('visitor: proxycheck’s place wins over a conflicting PostHog city; each s
 });
 
 test('visitor: without proxycheck’s place, PostHog’s city counts only within 50 km', async (t) => {
-  const line = { ...READER, id: ID, ip: HOME, type: 'Desktop', os: 'Windows' };
+  const line: Who = { ...READER, ip: HOME, type: 'Desktop', os: 'Windows' };
   for (const [radius, place] of [
     [20, 'example city, example region, india'],
     [200, '≈ example city, example region, india'],
     [null, '≈ example city, example region, india'],
   ] as const) {
     connect();
-    mockServices(t, visitorAnswers([seenRow({ ...line, radius })]));
+    mockServices(t, visitorAnswers({ ...line, radius }));
     const html = await renderVisitor(ID);
     assert.ok(
       cardText(html, 'what we know').includes(`place${place}`),
@@ -1211,44 +1375,10 @@ test('visitor: without proxycheck’s place, PostHog’s city counts only within
   }
 });
 
-test('visitor: a network cached before places were kept lists only PostHog’s place', async (t) => {
-  connect();
-  const store = new VisitorRedis();
-  store.store.set(`visitors:net:${PHONE}`, {
-    name: 'example mobile',
-    kind: 'mobile',
-    asn: 'AS64501',
-    org: null,
-  });
-  setRedis(store);
-  mockServices(t, visitorAnswers([READER_ONE]));
-  const places = cardText(await renderVisitor(ID), 'where the address points');
-  assert.ok(places.includes('posthog'), places);
-  assert.ok(!places.includes('proxycheck'), places);
-});
-
 test('visitor: sparse facts leave their rows and sections out instead of showing them empty', async (t) => {
   connect();
-  const sparse = seenRow({
-    id: ID,
-    ip: null,
-    city: null,
-    region: null,
-    cc: null,
-    country: null,
-    zone: null,
-    geoZone: null,
-    type: null,
-    os: null,
-    osVersion: null,
-    browser: null,
-    version: null,
-    language: null,
-    width: null,
-    height: null,
-    radius: null,
-  });
-  mockServices(t, visitorAnswers([sparse], [], { person: null, addresses: [], ja4: [] }));
+  const sparse: Who = { id: ID, kind: null, ip: null };
+  mockServices(t, visitorAnswers(sparse, { person: null, addresses: [], ja4: [] }));
   const html = await renderVisitor(ID);
   const text = textOf(html);
   assert.ok(html.includes('>unknown device · somewhere</h1>'));
@@ -1279,20 +1409,39 @@ test('visitor: sparse facts leave their rows and sections out instead of showing
 test('visitor: a failed owner lookup leaves the owner section out and the page whole', async (t) => {
   connect();
   // RDAP answers 503 and reverse DNS has no name for any address.
-  mockServices(t, visitorAnswers([READER_ONE]));
+  mockServices(t, visitorAnswers(READER_ONE));
   const html = await renderVisitor(ID);
   assert.ok(!html.includes('>who owns the address</h2>'));
   assert.ok(html.includes('>where the address points</h2>'));
   assert.ok(html.includes('>their visits</h2>'));
 });
 
+test('visitor: a failed read of the range costs only the links', async (t) => {
+  connect();
+  t.mock.method(console, 'error', () => {});
+  mockServices(t, visitorAnswers(READER_ONE, { range: 500 }));
+  const html = await renderVisitor(ID);
+  assert.ok(!html.includes(SECTION_ERROR));
+  assert.ok(html.includes('>what we know</h2>'));
+  assert.ok(!textOf(html).includes('probably also'));
+});
+
 test('visitor: a reader who blocked the script is tagged blocked, its device said once', async (t) => {
   connect();
   const ua =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36';
-  // The server's page views carry no versions: only the user agent's words.
-  const blocked = seenRow({ ...BLOCKER, id: ID, ua, osVersion: null, version: null });
-  mockServices(t, visitorAnswers([blocked], []));
+  // PostHog's own device words never came: only the user agent's.
+  const blocked: Who = {
+    ...BLOCKER,
+    id: ID,
+    ua,
+    type: null,
+    os: null,
+    osVersion: null,
+    browser: null,
+    version: null,
+  };
+  mockServices(t, visitorAnswers(blocked));
   const html = await renderVisitor(ID);
   assert.ok(html.includes('>blocked</span>'));
   const device = html.match(/>device<\/dt><dd[^>]*>([^<]*)<\/dd>/)?.[1] ?? '';
@@ -1301,26 +1450,40 @@ test('visitor: a reader who blocked the script is tagged blocked, its device sai
 
 test('visitor: a Mac’s system is named macOS with the version its browser hints give', async (t) => {
   connect();
-  const mac = seenRow({ ...READER, id: ID, ip: HOME, type: 'Desktop', os: 'Mac OS X' });
-  mockServices(t, visitorAnswers([mac], [profileRow(ID, { platformVersion: '26.4.1' })]));
+  mockServices(
+    t,
+    visitorAnswers({
+      ...READER,
+      ip: HOME,
+      type: 'Desktop',
+      os: 'Mac OS X',
+      platformVersion: '26.4.1',
+    })
+  );
   const known = cardText(await renderVisitor(ID), 'what we know');
   assert.ok(known.includes('macos 26.4.1 · chrome 159'), known);
 });
 
-test('visitor: an automated visitor says so and why', async (t) => {
+test('visitor: an automated visitor says so, with no reason line', async (t) => {
   connect();
-  mockServices(t, visitorAnswers([seenRow({ ...FLEET, id: ID })], []));
-  const text = textOf(await renderVisitor(ID));
-  assert.ok(text.includes('automated'));
-  assert.ok(text.includes('clock does not match address'));
+  mockServices(t, visitorAnswers({ ...FLEET, id: ID }));
+  const html = await renderVisitor(ID);
+  assert.ok(tagClassOf(html, 'automated'), 'the automated tag');
+  // Title, tag, then name and id: no line on why.
+  const head = textOf(html.slice(0, html.indexOf('>what we know</h2>')));
+  assert.equal(
+    head.slice(0, head.lastIndexOf(ID) + ID.length),
+    `windows pc · example cityautomated${visitorName(ID)} · ${ID}`
+  );
 });
 
 test('visitor: without a PostHog key it says so; a failed query shows the error line', async (t) => {
-  const quiet = mockServices(t, visitorAnswers([READER_ONE]));
+  const quiet = mockServices(t, visitorAnswers(READER_ONE));
   assert.ok((await renderVisitor(ID)).includes(NOT_CONNECTED));
   assert.deepEqual(quiet.sql, []);
 
   connect();
+  t.mock.method(console, 'error', () => {});
   mockServices(t, visitorAnswers(500));
   const html = await renderVisitor(ID);
   assert.ok(html.includes(SECTION_ERROR));

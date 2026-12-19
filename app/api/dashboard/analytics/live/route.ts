@@ -14,7 +14,8 @@ export const dynamic = 'force-dynamic';
  * which asks once a minute while its tab is visible. The proxy gates
  * /api/dashboard/*; the session is checked again here, before PostHog is asked
  * anything. Answers counts and page titles only: visitor ids stay in mapLive.
- * `?me=1` counts V's own visitors too; automated ones never count.
+ * Readers only, by the label decided at the visit; `?me=1` counts V's own
+ * visitors too.
  */
 export async function GET(req: Request): Promise<NextResponse> {
   if (!(await hasDashboardSession())) return jsonError(401, 'unauthorized');
@@ -24,10 +25,7 @@ export async function GET(req: Request): Promise<NextResponse> {
     new URL(req.url).searchParams.get('me') ?? undefined
   );
   try {
-    const [live, titles] = await Promise.all([
-      fetchLive(env, { mine, pending: [] }),
-      pageTitles(),
-    ]);
+    const [live, titles] = await Promise.all([fetchLive(env, { mine }), pageTitles()]);
     return NextResponse.json(liveView(live, titles), {
       headers: { 'Cache-Control': 'no-store' },
     });

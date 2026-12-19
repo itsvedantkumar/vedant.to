@@ -1,23 +1,26 @@
-// /dashboard/analytics/visitors: everyone who came in the range, newest first,
-// a group at a time when one is picked on the analytics page, and only the
-// readers the server saw, the script reported or who blocked it with `seen`
-// (from the analytics page's reconciliation line). The owner's own
-// visitors are left out unless `me=1`; automated ones always are. Worked out
-// from PostHog on every load (lib/visitors/census.ts), with the labels written
-// back before the page answers.
+// /dashboard/analytics/visitors: the readers who came in the range, newest
+// first, a group at a time when one is picked on the analytics page, and only
+// the readers the server saw, the script reported or who blocked it with
+// `seen` (from the analytics page's reconciliation line). `kind=quick` lists
+// the quick looks instead. Who is which was decided at the visit
+// (`visitor_kind`); the owner's own visitors are left out unless `me=1`, and
+// automated ones always are. Read from PostHog on every load
+// (lib/visitors/read.ts), with the groups saved back before the page answers.
 import Link from 'next/link';
 import { headers } from 'next/headers';
 import { requireDashboardSession } from '@/lib/dashboard/session';
-import { pageTitles, sitePages } from '@/lib/dashboard/page-titles';
+import { pageTitles } from '@/lib/dashboard/page-titles';
 import { posthogQueryEnv } from '@/lib/env';
 import { formatCount } from '@/lib/posthog/format';
-import { saveLabels, takeCensus, type Census } from '@/lib/visitors/census';
+import { saveGroups } from '@/lib/visitors/groups';
 import { groupLabel, viewOf } from '@/lib/visitors/labels';
 import { recordOwnerAddress } from '@/lib/visitors/owner';
+import { readVisitors, type Visitors } from '@/lib/visitors/read';
 import {
   analyticsRangeSchema,
   includeMineSchema,
   visitorGroupSchema,
+  visitorKindSchema,
   visitorSeenSchema,
 } from '@/lib/validation';
 import { Card, NotConnected } from '@/components/dashboard/analytics/report';
@@ -35,7 +38,7 @@ import {
 
 // Read fresh on every visit, and the nonce CSP needs a per-request render.
 export const dynamic = 'force-dynamic';
-// The census (up to 10 s), network lookups (up to 8 s) and the label save.
+// The read (up to 20 s), then the groups' save (up to 5 s).
 export const maxDuration = 60;
 
 export const metadata = { title: 'visitors' };
@@ -51,19 +54,21 @@ export default async function VisitorsPage({
     me?: string | string[];
     group?: string | string[];
     seen?: string | string[];
+    kind?: string | string[];
   }>;
 }) {
   await requireDashboardSession(PATH);
-  // Before the census, so a line the owner is on for the first time counts
-  // on this very load.
+  // Another browser on this address, on a home or office line, is tagged
+  // `your wifi` at its visits.
   await recordOwnerAddress({ headers: await headers() });
   const params = await searchParams;
   const range = analyticsRangeSchema.parse(params.range);
   const mine = includeMineSchema.parse(params.me);
   const group = visitorGroupSchema.parse(params.group);
   const seen = visitorSeenSchema.parse(params.seen);
-  // The group and the list, kept across the range picker and the switch.
-  const narrow = `${group ? `&group=${group.dim}:${group.value}` : ''}${seen ? `&seen=${seen}` : ''}`;
+  const quick = visitorKindSchema.parse(params.kind) === 'quick';
+  // The group, the list and the kind, kept across the range picker and the switch.
+  const narrow = `${group ? `&group=${group.dim}:${group.value}` : ''}${seen ? `&seen=${seen}` : ''}${quick ? '&kind=quick' : ''}`;
   const me = mine ? '&me=1' : '';
 
   const header = (
@@ -82,9 +87,9 @@ export default async function VisitorsPage({
     );
   }
 
-  let census: Census;
+  let read: Visitors;
   try {
-    census = await takeCensus(env, range, await sitePages());
+    read = await readVisitors(env, range);
   } catch (err) {
     const detail = err instanceof Error ? `${err.name}: ${err.message}` : 'unknown';
     console.error(`analytics: visitors failed (${detail})`);
@@ -97,16 +102,22 @@ export default async function VisitorsPage({
       </div>
     );
   }
-  const [titles] = await Promise.all([pageTitles(), saveLabels(census)]);
-  const view = viewOf(census.visitors, { mine, group });
+  // saveGroups never throws: a failed save leaves the page as it is.
+  const [titles] = await Promise.all([pageTitles(), saveGroups(read)]);
+  const view = viewOf(read.visitors, {
+    mine,
+    group,
+    kind: quick ? 'quick look' : undefined,
+  });
   // A list compares only readers seen since the server began counting, as the
   // analytics page's reconciliation line does.
   const rows = seen
-    ? seenSince(view.rows, census.serverSince).filter(SEEN_LISTS[seen].has)
+    ? seenSince(view.rows, read.serverSince).filter(SEEN_LISTS[seen].has)
     : view.rows;
   const shown = rows.slice(0, SHOWN_MAX);
-  const since = sinceWords(census.serverSince);
+  const since = sinceWords(read.serverSince);
   const showing = [
+    quick && 'quick looks',
     group && groupLabel(group.dim, group.value),
     seen && (since ? `${SEEN_LISTS[seen].label} ${since}` : SEEN_LISTS[seen].label),
   ].filter(Boolean);
@@ -114,11 +125,16 @@ export default async function VisitorsPage({
   return (
     <div data-wide>
       {header}
-      <LeftOut
-        left={view.left}
-        mine={mine}
-        href={`${PATH}?range=${range}${mine ? '' : '&me=1'}${narrow}`}
-      />
+      {/* The quick looks' own list leaves out everyone else: no line to say so. */}
+      {!quick && (
+        <LeftOut
+          readers={view.readers}
+          left={view.left}
+          mine={mine}
+          href={`${PATH}?range=${range}${mine ? '' : '&me=1'}${narrow}`}
+          quickHref={`${PATH}?range=${range}${me}&kind=quick`}
+        />
+      )}
       <p
         className={`mb-3 flex flex-wrap items-center gap-x-1 text-sm ${narrow ? 'min-h-11' : 'pt-1'} ${MUTED}`}
       >
@@ -150,7 +166,7 @@ export default async function VisitorsPage({
           <VisitorRows
             rows={shown}
             titles={titles}
-            now={census.now}
+            now={read.now}
             query={`?range=${range}${me}`}
           />
         )}

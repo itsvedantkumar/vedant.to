@@ -17,12 +17,17 @@
  * bumps that epoch, which revokes every outstanding session. This module only
  * carries the claim; it never reads Redis. Rotating KEYSTATIC_SESSION_SECRET
  * still invalidates every session too, including for proxy.ts's page gate.
+ *
+ * The owner mark (signOwnerMark) uses the same format and key with its own
+ * `sub`, so neither verifier accepts the other's token.
  */
 
 export const SESSION_COOKIE = 'ks_session';
 export const CHALLENGE_COOKIE = 'ks_chal';
 export const SESSION_TTL_SEC = 12 * 60 * 60; // 12h
 export const CHALLENGE_TTL_SEC = 300; // 5m
+/** 400 days, the most browsers keep a cookie. */
+export const OWNER_TTL_SEC = 34_560_000;
 
 // Guard against pathological input before doing any crypto work.
 const MAX_COOKIE_LEN = 512;
@@ -86,6 +91,11 @@ export async function signSession(
     exp: now + ttlSec,
     jti: bytesToB64Url(jtiBytes),
   };
+  return signed(payload, secret);
+}
+
+/** `<b64url(payload JSON)>.<b64url(HMAC-SHA256 of part 0)>`. */
+async function signed(payload: object, secret: string): Promise<string> {
   const body = bytesToB64Url(new TextEncoder().encode(JSON.stringify(payload)));
   const key = await hmacKey(secret, ['sign']);
   const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(body));
@@ -94,6 +104,37 @@ export async function signSession(
 
 function isEpoch(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * The payload of a correctly signed token, unchecked beyond its signature, or
+ * null. Throws on malformed input; its callers catch.
+ */
+async function signedPayload(
+  cookie: string | undefined,
+  secret: string | undefined
+): Promise<Record<string, unknown> | null> {
+  if (!cookie || !secret) return null;
+  if (cookie.length > MAX_COOKIE_LEN) return null;
+  const parts = cookie.split('.');
+  if (parts.length !== 2) return null;
+  const [body, sig] = parts;
+  if (!body || !sig) return null;
+
+  const key = await hmacKey(secret, ['verify']);
+  // crypto.subtle.verify is constant-time.
+  const ok = await crypto.subtle.verify(
+    'HMAC',
+    key,
+    b64UrlToBytes(sig),
+    new TextEncoder().encode(body)
+  );
+  if (!ok) return null;
+
+  const payload: unknown = JSON.parse(new TextDecoder().decode(b64UrlToBytes(body)));
+  return typeof payload === 'object' && payload !== null
+    ? (payload as Record<string, unknown>)
+    : null;
 }
 
 /**
@@ -106,27 +147,9 @@ export async function verifySession(
   cookie: string | undefined,
   secret: string | undefined
 ): Promise<SessionPayload | null> {
-  if (!cookie || !secret) return null;
-  if (cookie.length > MAX_COOKIE_LEN) return null;
   try {
-    const parts = cookie.split('.');
-    if (parts.length !== 2) return null;
-    const [body, sig] = parts;
-    if (!body || !sig) return null;
-
-    const key = await hmacKey(secret, ['verify']);
-    // crypto.subtle.verify is constant-time.
-    const ok = await crypto.subtle.verify(
-      'HMAC',
-      key,
-      b64UrlToBytes(sig),
-      new TextEncoder().encode(body)
-    );
-    if (!ok) return null;
-
-    const payload = JSON.parse(
-      new TextDecoder().decode(b64UrlToBytes(body))
-    ) as SessionPayload;
+    const payload = (await signedPayload(cookie, secret)) as SessionPayload | null;
+    if (!payload) return null;
 
     if (payload.v !== 1) return null;
     if (payload.sub !== 'admin') return null;
@@ -139,6 +162,38 @@ export async function verifySession(
     return payload;
   } catch {
     return null;
+  }
+}
+
+/**
+ * The owner mark: a signed token saying "this browser signed in to admin",
+ * kept for 400 days in the HttpOnly `own` cookie (lib/analytics.ts) until it
+ * signs out there. Its `sub` is not a session's, so it opens nothing.
+ */
+export function signOwnerMark(secret: string): Promise<string> {
+  const exp = Math.floor(Date.now() / 1000) + OWNER_TTL_SEC;
+  return signed({ v: 1, sub: 'owner-mark', exp }, secret);
+}
+
+/**
+ * True for a correctly signed, unexpired owner mark. False on anything else
+ * (a made-up value, a session token, no secret); never throws.
+ */
+export async function verifyOwnerMark(
+  cookie: string | undefined,
+  secret: string | undefined
+): Promise<boolean> {
+  try {
+    const payload = await signedPayload(cookie, secret);
+    return (
+      payload !== null &&
+      payload.v === 1 &&
+      payload.sub === 'owner-mark' &&
+      typeof payload.exp === 'number' &&
+      payload.exp > Math.floor(Date.now() / 1000)
+    );
+  } catch {
+    return false;
   }
 }
 

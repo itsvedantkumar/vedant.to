@@ -12,6 +12,7 @@ import {
   SESSION_TTL_SEC,
   clearChallengeCookie,
   sessionCookie,
+  signOwnerMark,
   signSession,
 } from '@/lib/auth/session';
 import { ASSERTION_FAILED, verifyPasskeyAssertion } from '@/lib/webauthn/assertion';
@@ -77,14 +78,13 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       ['Set-Cookie', clearChallengeCookie()],
       ['Cache-Control', 'no-store'],
     ];
-    // Marks this browser as the owner's so the site leaves its visits out of
-    // analytics (lib/analytics.ts). Only the real admin host: the cookie's
-    // Domain is the site's, which no preview or local host may set. Sign-out
-    // does not clear it: the device is still the owner's. The address the
-    // platform saw is noted too: "probably you" starts only from those
-    // (lib/visitors/owner.ts), since anyone can set the cookie.
+    // Marks this browser as the owner's with a signed mark, so its visits are
+    // labelled `you` (lib/visitors/stamp.ts) until it signs out. Only the real
+    // admin host: the cookie's Domain is the site's, which no preview or local
+    // host may set. The address the platform saw is noted too: other browsers
+    // on it are tagged `your wifi` (lib/visitors/owner.ts).
     if (isAdminHost(req.headers.get('host'))) {
-      headers.push(['Set-Cookie', ownerCookie()]);
+      headers.push(['Set-Cookie', ownerCookie(await signOwnerMark(secret))]);
       await recordOwnerAddress(req);
     }
     return NextResponse.json({ ok: true }, { headers });

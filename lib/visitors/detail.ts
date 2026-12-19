@@ -1,21 +1,35 @@
 // Everything known about one visitor, for its page: who they are and which
 // other ids are the same person, every person property grouped by what it
 // describes, where each source puts their address (PostHog's GeoIP,
-// proxycheck, Vercel's edge) with a map link, who owns each address, every
-// address they used, their TLS fingerprints, and each visit. The census over
-// the range runs beside it for the links; its failure costs only those.
+// proxycheck's answer stored at the visit, Vercel's edge) with a map link, who
+// owns each address, every address they used, their TLS fingerprints, and
+// each visit. The read over the range runs beside it for the links; its
+// failure costs only those.
 import { runHogQL, type PostHogQueryEnv } from '@/lib/posthog/query';
 import type { AnalyticsRange } from '@/lib/validation';
-import {
-  fetchVisitor,
-  takeCensus,
-  type Visit,
-  type Visitor,
-} from '@/lib/visitors/census';
-import { visitorName } from '@/lib/visitors/labels';
+import { sourceOf, visitorName } from '@/lib/visitors/labels';
 import type { LinkWhy } from '@/lib/visitors/links';
 import type { Network } from '@/lib/visitors/network';
-import { ADDRESSES_SQL, JA4_SQL, PERSON_SQL } from '@/lib/visitors/query';
+import {
+  ADDRESSES_SQL,
+  JA4_SQL,
+  PERSON_SQL,
+  RECORDINGS_SQL,
+  SESSIONS_SQL,
+  TIMELINE_SQL,
+  activitySql,
+} from '@/lib/visitors/query';
+import {
+  count,
+  numberOrNull,
+  readVisitors,
+  realIpsOf,
+  text,
+  visitorOf,
+  type Step,
+  type Visit,
+  type Visitor,
+} from '@/lib/visitors/read';
 import { lookupOwner, type Owner } from '@/lib/visitors/whois';
 
 export type PlaceSourceName = 'posthog' | 'proxycheck' | 'vercel';
@@ -64,7 +78,7 @@ export type VisitorDetail = {
   now: string;
   /** Newest first; each with the addresses WebRTC saw during it. */
   visits: Visit[];
-  /** Other ids of the same person in the range's census. */
+  /** Other ids of the same person among the range's visitors. */
   sameAs: { id: string; name: string; why: LinkWhy }[];
   /** Every person property, by group, keys in order; values as text. */
   properties: Record<PropertyGroup, Property[]>;
@@ -76,6 +90,9 @@ export type VisitorDetail = {
   ja4: Ja4Seen[];
 };
 
+const COPY_MAX = 80;
+/** Server page views this far apart start another visit, for a reader without the script. */
+const VISIT_GAP_MS = 30 * 60_000;
 const OWNERS_AT_ONCE = 3;
 /** Each owner is two requests (RDAP and reverse DNS): a forged address list stays cheap. */
 const OWNERS_MAX = 4;
@@ -119,12 +136,29 @@ function groupOf(key: string): PropertyGroup {
   return 'other';
 }
 
+/** `PERSON_SQL`'s cell, JSON text or an object, as an object; anything else as none. */
+function personOf(cell: unknown): Record<string, unknown> {
+  let parsed: unknown = cell;
+  if (typeof cell === 'string') {
+    try {
+      parsed = JSON.parse(cell);
+    } catch {
+      parsed = null;
+    }
+  }
+  return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>)
+    : {};
+}
+
 /**
- * PostHog's person properties JSON as grouped text: strings as they are,
- * anything else as JSON, each cut at 500 characters (they come from the
- * visitor's browser and reach the page as text only).
+ * Person properties as grouped text: strings as they are, anything else as
+ * JSON, each cut at 500 characters (they come from the visitor's browser and
+ * reach the page as text only).
  */
-function propertiesOf(cell: unknown): Record<PropertyGroup, Property[]> {
+function propertiesOf(
+  person: Record<string, unknown>
+): Record<PropertyGroup, Property[]> {
   const groups: Record<PropertyGroup, Property[]> = {
     device: [],
     display: [],
@@ -135,19 +169,8 @@ function propertiesOf(cell: unknown): Record<PropertyGroup, Property[]> {
     arrival: [],
     other: [],
   };
-  let parsed: unknown = cell;
-  if (typeof cell === 'string') {
-    try {
-      parsed = JSON.parse(cell);
-    } catch {
-      parsed = null;
-    }
-  }
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return groups;
-  }
-  for (const key of Object.keys(parsed).sort()) {
-    const value: unknown = (parsed as Record<string, unknown>)[key];
+  for (const key of Object.keys(person).sort()) {
+    const value: unknown = person[key];
     if (value === null || value === undefined) continue;
     const words = typeof value === 'string' ? value : JSON.stringify(value);
     groups[groupOf(key)].push({ key, value: words.slice(0, VALUE_MAX) });
@@ -183,9 +206,12 @@ function proxycheckPlace(address: string | null, network: Network | null) {
   });
 }
 
-/** Each source's place for the visitor's addresses, sources without any left out. */
+/**
+ * Each source's place for the visitor's addresses, sources without any left
+ * out. proxycheck's is the stored network's: the real address's when the
+ * visit found one behind a VPN.
+ */
 function placesOf(v: Visitor): PlaceReport[] {
-  const seenNetwork = v.via ?? v.network;
   return [
     report('posthog', v.ip, {
       city: v.city,
@@ -196,8 +222,7 @@ function placesOf(v: Visitor): PlaceReport[] {
       lon: v.lon,
       radiusKm: v.placeRadiusKm,
     }),
-    proxycheckPlace(v.ip, seenNetwork),
-    v.realIp ? proxycheckPlace(v.realIp, v.network) : null,
+    proxycheckPlace(v.realIp ?? v.ip, v.network),
     report('vercel', v.ip, { ...v.edge, radiusKm: null }),
   ].filter((p): p is PlaceReport => p !== null);
 }
@@ -225,54 +250,195 @@ async function ownersOf(v: Visitor): Promise<OwnerReport[]> {
 }
 
 const cell = (v: unknown): string => (v === null || v === undefined ? '' : String(v));
-const countOf = (v: unknown): number => (Number.isFinite(Number(v)) ? Number(v) : 0);
+
+/**
+ * A reader without the script has only the server's page views, which carry no
+ * session: views under `VISIT_GAP_MS` apart are one visit, oldest first.
+ */
+function serverVisitsOf(timeline: unknown[][]): Visit[] {
+  const visits: Visit[] = [];
+  let last = Number.NEGATIVE_INFINITY;
+  for (const [ts, event, , path] of [...timeline].reverse()) {
+    if (event !== 'server_pageview') continue;
+    const at = Date.parse(String(ts));
+    let visit = visits.at(-1);
+    if (!visit || at - last >= VISIT_GAP_MS) {
+      visit = {
+        sessionId: `server-${String(ts)}`,
+        start: String(ts),
+        seconds: 0,
+        source: '',
+        recording: false,
+        webrtcIps: [],
+        steps: [],
+      };
+      visits.push(visit);
+    }
+    visit.seconds = Math.max(0, Math.round((at - Date.parse(visit.start)) / 1000));
+    visit.steps.push({
+      kind: 'page',
+      path: text(path) ?? '/',
+      seconds: null,
+      depth: null,
+    });
+    last = at;
+  }
+  return visits.reverse();
+}
+
+/**
+ * One visitor's visits, newest first. Per session, events oldest first: a page
+ * view opens a page step; a later event naming that page as the one just left
+ * fills its time and scroll; outbound clicks and copied text add their steps;
+ * `visitor_network` adds the addresses WebRTC saw. A reader the script sent
+ * no page view for (blocked, or a background tab never seen) gets its visits
+ * from the server's page views instead.
+ */
+function visitsOf(
+  timeline: unknown[][],
+  sessions: unknown[][],
+  recordings: unknown[][]
+): Visit[] {
+  if (!timeline.some((row) => row[1] === '$pageview')) return serverVisitsOf(timeline);
+  const recorded = new Set(recordings.map((r) => String(r[0])));
+  const sessionById = new Map(sessions.map((r) => [String(r[0]), r]));
+  const visits = new Map<string, { visit: Visit; open: Step | null; last: string }>();
+  for (const [
+    ts,
+    event,
+    sid,
+    path,
+    prevPath,
+    prevSeconds,
+    prevDepth,
+    url,
+    copied,
+    webrtc,
+  ] of [...timeline].reverse()) {
+    const id = text(sid);
+    if (id === null) continue;
+    let entry = visits.get(id);
+    if (!entry) {
+      const s = sessionById.get(id);
+      entry = {
+        visit: {
+          sessionId: id,
+          start: s ? String(s[1]) : String(ts),
+          seconds: s ? count(s[2]) : 0,
+          source: s ? sourceOf(text(s[3])) : '',
+          recording: recorded.has(id),
+          webrtcIps: [],
+          steps: [],
+        },
+        open: null,
+        last: String(ts),
+      };
+      visits.set(id, entry);
+    }
+    entry.last = String(ts);
+    const { open, visit } = entry;
+    if (open?.kind === 'page' && open.seconds === null && text(prevPath) === open.path) {
+      open.seconds = numberOrNull(prevSeconds);
+      open.depth = numberOrNull(prevDepth);
+    }
+    if (event === '$pageview') {
+      const step: Step = {
+        kind: 'page',
+        path: text(path) ?? '/',
+        seconds: null,
+        depth: null,
+      };
+      visit.steps.push(step);
+      entry.open = step;
+    } else if (event === '$autocapture' && text(url)) {
+      try {
+        const host = new URL(String(url)).hostname;
+        if (host) visit.steps.push({ kind: 'out', host });
+      } catch {
+        // Not a URL: nothing to show.
+      }
+    } else if (event === 'visitor_network') {
+      for (const ip of realIpsOf(text(webrtc), null)) {
+        if (!visit.webrtcIps.includes(ip)) visit.webrtcIps.push(ip);
+      }
+    } else if (event === '$copy_autocapture') {
+      const words = (text(copied) ?? '').replace(/\s+/g, ' ').trim().slice(0, COPY_MAX);
+      if (words) visit.steps.push({ kind: 'copy', text: words });
+    }
+  }
+  for (const { visit, last } of visits.values()) {
+    if (!sessionById.has(visit.sessionId)) {
+      visit.seconds = Math.max(
+        0,
+        Math.round((Date.parse(last) - Date.parse(visit.start)) / 1000)
+      );
+    }
+  }
+  return [...visits.values()]
+    .map((e) => e.visit)
+    .sort((a, b) => Date.parse(b.start) - Date.parse(a.start));
+}
 
 /**
  * Everything known about the visitor `id`, all-time, with its links from the
- * census over `range`; null when PostHog has no events for the id. A failed
- * query of the visitor's own rejects; a failed census logs one line and
- * leaves the links out; a failed owner lookup leaves its row out. The id
- * reaches PostHog as a query value only. `pages` are the site's own
- * (lib/dashboard/page-titles.ts `sitePages`), null when unread.
+ * read over `range`; null when PostHog has no activity for the id. A failed
+ * query of the visitor's own rejects; a failed read logs one line and leaves
+ * the links out; a failed owner lookup leaves its row out. No network is
+ * looked up: the one stored at the visit is shown. The id reaches PostHog as
+ * a query value only.
  */
 export async function visitorDetail(
   env: PostHogQueryEnv,
   id: string,
-  range: AnalyticsRange,
-  pages: ReadonlySet<string> | null
+  range: AnalyticsRange
 ): Promise<VisitorDetail | null> {
   const values = { id };
-  const [found, person, addresses, ja4, census] = await Promise.all([
-    fetchVisitor(env, id, pages),
-    runHogQL(env, PERSON_SQL, values),
-    runHogQL(env, ADDRESSES_SQL, values),
-    runHogQL(env, JA4_SQL, values),
-    takeCensus(env, range, pages).then(
-      (value) => ({ ok: true as const, value }),
-      (err: unknown) => {
-        console.error(
-          `analytics: visitor links failed (${err instanceof Error ? err.name : 'error'})`
-        );
-        return { ok: false as const };
-      }
-    ),
-  ]);
-  if (!found) return null;
-  const linked = census.ok ? census.value.visitors.find((v) => v.id === id) : undefined;
+  const [person, activity, sessions, timeline, recordings, addresses, ja4, read] =
+    await Promise.all([
+      runHogQL(env, PERSON_SQL, values),
+      runHogQL(env, activitySql(range, 'one'), values),
+      runHogQL(env, SESSIONS_SQL, values),
+      runHogQL(env, TIMELINE_SQL, values),
+      runHogQL(env, RECORDINGS_SQL, values),
+      runHogQL(env, ADDRESSES_SQL, values),
+      runHogQL(env, JA4_SQL, values),
+      readVisitors(env, range).then(
+        (value) => ({ ok: true as const, value }),
+        (err: unknown) => {
+          console.error(
+            `analytics: visitor links failed (${err instanceof Error ? err.name : 'error'})`
+          );
+          return { ok: false as const };
+        }
+      ),
+    ]);
+  const row = activity[0];
+  if (!row) return null;
+  const props = personOf(person[0]?.[0]);
+  // Sessions come newest first: the last is how they first arrived.
+  const earliest = sessions.at(-1);
+  const arrival = earliest && [
+    id,
+    earliest[3],
+    earliest[4],
+    sessions.reduce((sum, s) => sum + count(s[2]), 0),
+  ];
+  const own = visitorOf(props, row, arrival);
+  const linked = read.ok ? read.value.visitors.find((v) => v.id === id) : undefined;
   const visitor: Visitor = linked
-    ? { ...found.visitor, sameAs: linked.sameAs, loyalty: linked.loyalty }
-    : found.visitor;
+    ? { ...own, sameAs: linked.sameAs, loyalty: linked.loyalty }
+    : own;
   return {
     visitor,
     name: visitorName(id),
-    now: found.now,
-    visits: found.visits,
+    now: text(row[23]) ?? new Date().toISOString(),
+    visits: visitsOf(timeline, sessions, recordings),
     sameAs: visitor.sameAs.map((s) => ({
       id: s.id,
       name: visitorName(s.id),
       why: s.why,
     })),
-    properties: propertiesOf(person[0]?.[0]),
+    properties: propertiesOf(props),
     places: placesOf(visitor),
     owners: await ownersOf(visitor),
     addresses: addresses.flatMap(([ip, first, last, events]) =>
@@ -282,7 +448,7 @@ export async function visitorDetail(
               ip: cell(ip),
               first: cell(first),
               last: cell(last),
-              events: countOf(events),
+              events: count(events),
             },
           ]
         : []
@@ -294,7 +460,7 @@ export async function visitorDetail(
               value: cell(value),
               first: cell(first),
               last: cell(last),
-              count: countOf(n),
+              count: count(n),
             },
           ]
         : []

@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  isOwnerBrowser,
+  clearOwnerCookie,
   isTrackedPath,
   OWNER_COOKIE,
   ownerCookie,
@@ -72,24 +72,19 @@ test('syncSessionRecording starts on public pages and stops on admin pages', () 
   assert.deepEqual(calls, ['start', 'stop', 'start', 'stop']);
 });
 
-test('the owner cookie covers the site and its subdomains and stays readable by the page', () => {
+test('the owner cookie carries the signed mark to the site and its subdomains, out of scripts’ reach', () => {
   assert.equal(OWNER_COOKIE, 'own');
   assert.equal(
-    ownerCookie(),
-    `own=1; Domain=${SITE_HOST}; Path=/; Max-Age=34560000; SameSite=Lax; Secure`
+    ownerCookie('body.sig'),
+    `own=body.sig; Domain=${SITE_HOST}; Path=/; Max-Age=34560000; SameSite=Lax; Secure; HttpOnly`
   );
-  assert.doesNotMatch(ownerCookie(), /HttpOnly/i);
 });
 
-test('isOwnerBrowser needs the exact own=1 entry', () => {
-  assert.equal(isOwnerBrowser('own=1'), true);
-  assert.equal(isOwnerBrowser('a=1; own=1'), true);
-  assert.equal(isOwnerBrowser('own=1; b=2'), true);
-  assert.equal(isOwnerBrowser('own=10'), false);
-  assert.equal(isOwnerBrowser('xown=1'), false);
-  assert.equal(isOwnerBrowser('own=0'), false);
-  assert.equal(isOwnerBrowser('a=own=1'), false);
-  assert.equal(isOwnerBrowser(''), false);
+test('clearing the owner cookie ends it with the same scope it was set with', () => {
+  assert.equal(
+    clearOwnerCookie(),
+    `own=; Domain=${SITE_HOST}; Path=/; Max-Age=0; SameSite=Lax; Secure; HttpOnly`
+  );
 });
 
 test('PostHog starts on production builds of the site and never on the diary', () => {

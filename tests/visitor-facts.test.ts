@@ -228,7 +228,7 @@ test('changedSince is true once per value and stores it', () => {
 });
 
 test('changedSince is true without storing when storage is missing or throws', () => {
-  assert.equal(changedSince(null, 'ph-own', '1'), true);
+  assert.equal(changedSince(null, 'ph-facts', '1'), true);
   const throwing = {
     getItem: (): string | null => {
       throw new Error('denied');
@@ -237,15 +237,15 @@ test('changedSince is true without storing when storage is missing or throws', (
       throw new Error('denied');
     },
   };
-  assert.equal(changedSince(throwing, 'ph-own', '1'), true);
-  assert.equal(changedSince(throwing, 'ph-own', '1'), true);
+  assert.equal(changedSince(throwing, 'ph-facts', '1'), true);
+  assert.equal(changedSince(throwing, 'ph-facts', '1'), true);
   const full = {
     getItem: () => null,
     setItem: () => {
       throw new Error('quota');
     },
   };
-  assert.equal(changedSince(full, 'ph-own', '1'), true);
+  assert.equal(changedSince(full, 'ph-facts', '1'), true);
 });
 
 // The shape FingerprintJS's agent.get() resolves to, with the kinds of
@@ -375,7 +375,7 @@ const fakeIntl = (options: Record<string, string>) => ({
   } as unknown as typeof Intl.DateTimeFormat,
 });
 
-test('moreFacts reads the clock format, automation flag, PDF viewer and app', () => {
+test('moreFacts reads the clock format, time zone, automation flag, PDF viewer and app', () => {
   const facts = moreFacts({
     navigator: {
       userAgent: IN_APP[2][1],
@@ -387,6 +387,7 @@ test('moreFacts reads the clock format, automation flag, PDF viewer and app', ()
       calendar: 'gregory',
       numberingSystem: 'latn',
       hourCycle: 'h12',
+      timeZone: 'Asia/Kolkata',
     }),
   });
   assert.deepEqual(facts, {
@@ -394,6 +395,7 @@ test('moreFacts reads the clock format, automation flag, PDF viewer and app', ()
     intl_calendar: 'gregory',
     intl_numbering: 'latn',
     intl_hour_cycle: 'h12',
+    intl_zone: 'Asia/Kolkata',
     webdriver: false,
     pdf_viewer: true,
     in_app: 'instagram',

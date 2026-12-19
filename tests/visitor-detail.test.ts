@@ -1,7 +1,8 @@
 // lib/visitors/detail.ts: everything known about one visitor for its page.
-// PostHog, proxycheck, RDAP and DNS-over-HTTPS are a stubbed fetch; ids,
-// addresses and names are invented (public addresses: documentation ranges are
-// refused as not public).
+// PostHog, RDAP and DNS-over-HTTPS are a stubbed fetch; ids, addresses and
+// names are invented (public addresses: documentation ranges are refused as
+// not public). The network shown is the one stored at the visit: proxycheck
+// is never asked.
 import { afterEach, beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { stub } from '@/tests/alias-hook.mjs';
@@ -10,149 +11,91 @@ import { VisitorRedis } from '@/tests/helpers/fake-visitor-redis';
 
 stub('@/lib/redis', '@/tests/fakes/redis');
 
-// Dynamic: the stub has to be in place before lib/visitors/network loads.
+// Dynamic: the stub has to be in place before lib/visitors/whois loads.
 const { visitorDetail } = await import('@/lib/visitors/detail');
 const { visitorName } = await import('@/lib/visitors/labels');
+const { clearHogQLCache } = await import('@/lib/posthog/query');
 const {
   ADDRESSES_SQL,
-  CHROME_SQL,
   JA4_SQL,
+  PEOPLE_KEYS,
   PERSON_SQL,
   RECORDINGS_SQL,
   SESSIONS_SQL,
   TIMELINE_SQL,
+  activitySql,
   arrivalsSql,
-  linksSql,
-  profilesSql,
-  readingSql,
-  seenSql,
+  peopleSql,
 } = await import('@/lib/visitors/query');
 
 const ENV = { key: 'phx_detail_test', projectId: '4242' };
 const NOW = '2026-12-19T02:00:00.000000+05:30';
-/** The site's pages (lib/dashboard/page-titles.ts `sitePages`). */
-const PAGES: ReadonlySet<string> = new Set(['/', '/quotes']);
 const ID = '01a28d09-0000-7000-8000-00000000d001';
 const TWIN = '01a28d09-0000-7000-8000-00000000d002';
 
 const RELAY = '1.1.1.3';
 const HOME = '1.1.1.1';
 
-/** proxycheck v3 entries, in its real shape. */
-const NETS: Record<string, unknown> = {
-  [RELAY]: {
-    network: {
-      asn: 'AS64502',
-      provider: 'Example CDN',
-      organisation: null,
-      type: 'Hosting',
-    },
-    detections: { vpn: true, proxy: false, tor: false, hosting: true },
-    operator: { name: 'Example VPN' },
-    location: {
-      city_name: 'Example Exit',
-      region_name: 'Example Exit Region',
-      country_name: 'Netherlands',
-      country_code: 'NL',
-    },
-  },
-  [HOME]: {
-    network: {
-      asn: 'AS64500',
-      provider: 'Example Broadband Ltd',
-      organisation: null,
-      type: 'Residential',
-    },
-    detections: { vpn: false, proxy: false, tor: false, hosting: false },
-    operator: null,
-    location: {
-      city_name: 'Example Home',
-      region_name: 'Example Home Region',
-      country_name: 'India',
-      country_code: 'IN',
-    },
-  },
-};
-
-/** One `seen` row in the query's order (lib/visitors/query.ts). */
-function seenRow(id: string, ip: string, dayList: string[]): unknown[] {
+/** One `activitySql` row in the query's order (lib/visitors/query.ts). */
+function activityRow(id: string, dayList: string[]): unknown[] {
   return [
     id,
     '2026-12-03T10:00:00.000000+05:30',
     '2026-12-18T10:05:00.000000+05:30',
     1,
-    2,
     dayList.length,
+    2,
     3,
     1,
-    ip,
-    'Example Exit',
-    'Example Exit Region',
-    'NL',
-    'Netherlands',
-    'Europe/Amsterdam',
-    'Asia/Kolkata',
-    'Desktop',
-    null,
-    'Mac OS X',
-    '10.15.7',
-    'Chrome',
-    143,
-    'en-IN',
-    1470,
-    956,
-    null,
-    'Regular',
-    '',
-    ['/', '/quotes'],
-    [],
-    20,
     2,
     5,
-    'Example Edge City',
-    'Example Edge Region',
-    '1011',
-    '52.37',
-    '4.89',
-    52.3676,
-    4.9041,
     ['/', '/quotes'],
-    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
-    'true',
+    ['/', '/quotes'],
     dayList,
-    '1012',
-    'NL',
-    // It also sent its facts.
-    1,
+    [RELAY],
     '2026-12-03T10:00:00.000000+05:30',
+    [[], []],
+    [[], []],
+    [[], []],
+    [],
+    [[], []],
+    [[], []],
+    '2026-12-19',
+    2,
     NOW,
   ];
 }
 
-/** One `profiles` row in the query's order. */
-function profileRow(id: string, webrtc = `${RELAY}, ${HOME}`): unknown[] {
-  return [
-    id,
-    null,
-    ...Array<null>(11).fill(null),
-    null,
-    '26.4.1',
-    'arm',
-    'Apple M5',
-    16,
-    10,
-    'en-IN, hi',
-    '4g',
-    0,
-    2,
-    'fp-shared',
-    0.4,
-    webrtc,
-    null,
-  ];
-}
-
-const PERSON = {
+/** The person as the visit stamped it: a VPN, with the home line behind it. */
+const PERSON: Record<string, unknown> = {
+  visitor_kind: 'reader',
+  net_ip: RELAY,
+  net_name: 'example broadband',
+  net_kind: 'line',
+  net_asn: 'AS64500',
+  net_city: 'Example Home',
+  net_region: 'Example Home Region',
+  net_country: 'India',
+  net_cc: 'IN',
+  via_name: 'example vpn',
+  via_kind: 'vpn',
+  real_ip: HOME,
+  $os: 'Mac OS X',
+  $geoip_city_name: 'Example Exit',
+  $geoip_subdivision_1_name: 'Example Exit Region',
+  $geoip_country_code: 'NL',
+  $geoip_country_name: 'Netherlands',
+  $geoip_postal_code: '1012',
+  $geoip_latitude: 52.3676,
+  $geoip_longitude: 4.9041,
+  $geoip_accuracy_radius: 20,
+  edge_city: 'Example Edge City',
+  edge_region: 'Example Edge Region',
+  edge_country: 'NL',
+  edge_postal: '1011',
+  edge_lat: '52.37',
+  edge_lon: '4.89',
+  device_platform_version: '26.4.1',
   device_gpu: 'Apple M5',
   device_memory_gb: 16,
   device_pixel_ratio: 2,
@@ -163,10 +106,13 @@ const PERSON = {
   prefers_dark: true,
   intl_locale: 'en-IN',
   arrival_ref: '$direct',
-  edge_city: 'Example Edge City',
-  visitor_kind: 'person',
   $creator_event_uuid: 'x',
 };
+
+const personRow = (id: string, props: Record<string, unknown>) => [
+  id,
+  ...PEOPLE_KEYS.map((key) => props[key] ?? null),
+];
 
 const TIMELINE = [
   [
@@ -195,16 +141,15 @@ const TIMELINE = [
   ],
 ];
 
-function answers(): Map<string, unknown[][] | number> {
+function answers(
+  person: Record<string, unknown> = PERSON
+): Map<string, unknown[][] | number> {
   return new Map<string, unknown[][] | number>([
-    [seenSql('one'), [seenRow(ID, RELAY, ['2026-12-03', '2026-12-18'])]],
-    [readingSql('one'), []],
-    [profilesSql('one'), [profileRow(ID)]],
+    [activitySql('30d', 'one'), [activityRow(ID, ['2026-12-03', '2026-12-18'])]],
     [TIMELINE_SQL, TIMELINE],
     [SESSIONS_SQL, [['s1', '2026-12-18T09:59:58.000000+05:30', 60, 'Direct', '$direct']]],
     [RECORDINGS_SQL, []],
-    [CHROME_SQL, [['2026-12-01', 143]]],
-    [PERSON_SQL, [[JSON.stringify(PERSON)]]],
+    [PERSON_SQL, [[JSON.stringify(person)]]],
     [
       ADDRESSES_SQL,
       [
@@ -228,24 +173,13 @@ function answers(): Map<string, unknown[][] | number> {
         ],
       ],
     ],
-    // The census over the range, for the links.
+    // The read over the range, for the links.
     [
-      seenSql('30d'),
-      [
-        seenRow(ID, RELAY, ['2026-12-03', '2026-12-18']),
-        seenRow(TWIN, RELAY, ['2026-12-11']),
-      ],
+      activitySql('30d'),
+      [activityRow(ID, ['2026-12-03', '2026-12-18']), activityRow(TWIN, ['2026-12-11'])],
     ],
-    [profilesSql(), [profileRow(ID), profileRow(TWIN)]],
-    [readingSql('30d'), []],
-    [arrivalsSql(), []],
-    [
-      linksSql('30d'),
-      [
-        [ID, RELAY, `${RELAY}, ${HOME}`, null],
-        [TWIN, RELAY, null, null],
-      ],
-    ],
+    [peopleSql(), [personRow(ID, person), personRow(TWIN, PERSON)]],
+    [arrivalsSql('30d'), []],
   ]);
 }
 
@@ -262,7 +196,13 @@ const RDAP_HOME = {
   ],
 };
 
-type Calls = { sql: string[]; values: unknown[]; rdap: string[]; ptr: string[] };
+type Calls = {
+  sql: string[];
+  values: unknown[];
+  rdap: string[];
+  ptr: string[];
+  proxycheck: number;
+};
 
 function mockServices(
   t: TestContext,
@@ -270,15 +210,12 @@ function mockServices(
   rdap: (ip: string) => Response = (ip) =>
     ip === HOME ? Response.json(RDAP_HOME) : new Response('busy', { status: 503 })
 ): Calls {
-  const calls: Calls = { sql: [], values: [], rdap: [], ptr: [] };
+  const calls: Calls = { sql: [], values: [], rdap: [], ptr: [], proxycheck: 0 };
   t.mock.method(globalThis, 'fetch', async (input: string, init: RequestInit = {}) => {
     const url = new URL(String(input));
     if (url.hostname === 'proxycheck.io') {
-      const ips = (new URLSearchParams(String(init.body)).get('ips') ?? '').split(',');
-      return Response.json({
-        status: 'ok',
-        ...Object.fromEntries(ips.filter((ip) => NETS[ip]).map((ip) => [ip, NETS[ip]])),
-      });
+      calls.proxycheck++;
+      return Response.json({ status: 'ok' });
     }
     if (url.hostname === 'rdap.org') {
       const ip = url.pathname.replace('/ip/', '');
@@ -306,16 +243,21 @@ function mockServices(
   return calls;
 }
 
-beforeEach(() => setRedis(new VisitorRedis()));
+beforeEach(() => {
+  clearHogQLCache();
+  setRedis(new VisitorRedis());
+});
 afterEach(() => setRedis(null));
 
 test('visitorDetail: who they are, every property, each source’s place and each address’s owner', async (t) => {
   const calls = mockServices(t, answers());
-  const got = await visitorDetail(ENV, ID, '30d', PAGES);
+  const got = await visitorDetail(ENV, ID, '30d');
   assert.ok(got);
 
-  // The id reaches PostHog as a value only.
+  // The id reaches PostHog as a value only; no network is looked up.
   assert.ok(calls.sql.every((sql) => !sql.includes(ID)));
+  assert.equal(calls.proxycheck, 0);
+  assert.equal(got.visitor.kind, 'reader');
   assert.equal(got.now, NOW);
   assert.equal(got.name, visitorName(ID));
   assert.equal(got.visitor.id, ID);
@@ -326,7 +268,7 @@ test('visitorDetail: who they are, every property, each source’s place and eac
   // Two days of its own and one of its twin's.
   assert.equal(got.visitor.loyalty, 'regular');
 
-  // Behind the VPN, the address WebRTC saw is the real one.
+  // Behind the VPN, the visit took the network of the address WebRTC saw.
   assert.deepEqual(got.visitor.realIps, [HOME]);
   assert.equal(got.visitor.realIp, HOME);
   assert.equal(got.visitor.network?.name, 'example broadband');
@@ -344,18 +286,6 @@ test('visitorDetail: who they are, every property, each source’s place and eac
       lon: 4.9041,
       radiusKm: 20,
       osm: 'https://www.openstreetmap.org/?mlat=52.3676&mlon=4.9041#map=11/52.3676/4.9041',
-    },
-    {
-      source: 'proxycheck',
-      address: RELAY,
-      city: 'Example Exit',
-      region: 'Example Exit Region',
-      country: 'Netherlands',
-      postal: null,
-      lat: null,
-      lon: null,
-      radiusKm: null,
-      osm: null,
     },
     {
       source: 'proxycheck',
@@ -422,29 +352,41 @@ test('visitorDetail: who they are, every property, each source’s place and eac
     },
   ]);
 
-  assert.deepEqual(got.properties, {
-    device: [
-      { key: 'device_gpu', value: 'Apple M5' },
-      { key: 'device_memory_gb', value: '16' },
-    ],
-    display: [{ key: 'device_pixel_ratio', value: '2' }],
-    network: [
-      { key: 'connection', value: '4g' },
-      { key: 'edge_city', value: 'Example Edge City' },
-      { key: 'webrtc_ips', value: `${RELAY}, ${HOME}` },
-    ],
-    fingerprint: [
-      { key: 'fp_canvas', value: '1a2b3c4d' },
-      { key: 'fp_id', value: 'fp-shared' },
-    ],
-    prefs: [{ key: 'prefers_dark', value: 'true' }],
-    intl: [{ key: 'intl_locale', value: 'en-IN' }],
-    arrival: [{ key: 'arrival_ref', value: '$direct' }],
-    other: [
-      { key: '$creator_event_uuid', value: 'x' },
-      { key: 'visitor_kind', value: 'person' },
-    ],
-  });
+  const keys = (group: keyof typeof got.properties) =>
+    got.properties[group].map((p) => p.key);
+  assert.deepEqual(got.properties.device, [
+    { key: 'device_gpu', value: 'Apple M5' },
+    { key: 'device_memory_gb', value: '16' },
+    { key: 'device_platform_version', value: '26.4.1' },
+  ]);
+  assert.deepEqual(got.properties.display, [{ key: 'device_pixel_ratio', value: '2' }]);
+  assert.deepEqual(keys('network'), [
+    'connection',
+    'edge_city',
+    'edge_country',
+    'edge_lat',
+    'edge_lon',
+    'edge_postal',
+    'edge_region',
+    'net_asn',
+    'net_cc',
+    'net_city',
+    'net_country',
+    'net_ip',
+    'net_kind',
+    'net_name',
+    'net_region',
+    'webrtc_ips',
+  ]);
+  assert.deepEqual(got.properties.fingerprint, [
+    { key: 'fp_canvas', value: '1a2b3c4d' },
+    { key: 'fp_id', value: 'fp-shared' },
+  ]);
+  assert.deepEqual(got.properties.prefs, [{ key: 'prefers_dark', value: 'true' }]);
+  assert.deepEqual(got.properties.intl, [{ key: 'intl_locale', value: 'en-IN' }]);
+  assert.deepEqual(got.properties.arrival, [{ key: 'arrival_ref', value: '$direct' }]);
+  assert.ok(keys('other').includes('visitor_kind'));
+  assert.ok(keys('other').includes('$geoip_latitude'));
 
   assert.deepEqual(
     got.visits.map((v) => [v.sessionId, v.webrtcIps]),
@@ -454,18 +396,18 @@ test('visitorDetail: who they are, every property, each source’s place and eac
 
 test('visitorDetail: an unknown id is null', async (t) => {
   const map = answers();
-  map.set(seenSql('one'), []);
+  map.set(activitySql('30d', 'one'), []);
   mockServices(t, map);
-  assert.equal(await visitorDetail(ENV, 'nobody', '30d', PAGES), null);
+  assert.equal(await visitorDetail(ENV, 'nobody', '30d'), null);
 });
 
-test('visitorDetail: a failed census costs only the links; a failed owner lookup only its row', async (t) => {
+test('visitorDetail: a failed read costs only the links; a failed owner lookup only its row', async (t) => {
   const lines: string[] = [];
   t.mock.method(console, 'error', (line: string) => lines.push(line));
   const map = answers();
-  map.set(seenSql('30d'), 500);
+  map.set(activitySql('30d'), 500);
   mockServices(t, map, () => new Response('down', { status: 503 }));
-  const got = await visitorDetail(ENV, ID, '30d', PAGES);
+  const got = await visitorDetail(ENV, ID, '30d');
   assert.ok(got);
   assert.deepEqual(got.sameAs, []);
   assert.equal(got.visitor.loyalty, 'came-back');
@@ -486,10 +428,8 @@ test('visitorDetail: a forged list of 700 WebRTC addresses costs at most four ow
     { length: 700 },
     (_, i) => `1.2.${Math.floor(i / 250)}.${(i % 250) + 1}`
   ).join(', ');
-  const map = answers();
-  map.set(profilesSql('one'), [profileRow(ID, forged)]);
-  const calls = mockServices(t, map);
-  const got = await visitorDetail(ENV, ID, '30d', PAGES);
+  const calls = mockServices(t, answers({ ...PERSON, webrtc_ips: forged }));
+  const got = await visitorDetail(ENV, ID, '30d');
   assert.ok(got);
   assert.equal(calls.rdap.length, 4);
   assert.equal(calls.ptr.length, 4);
@@ -500,5 +440,5 @@ test('visitorDetail: a failed visitor query rejects, as the page’s error line 
   const map = answers();
   map.set(PERSON_SQL, 500);
   mockServices(t, map);
-  await assert.rejects(visitorDetail(ENV, ID, '30d', PAGES));
+  await assert.rejects(visitorDetail(ENV, ID, '30d'));
 });

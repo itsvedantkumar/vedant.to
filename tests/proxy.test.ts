@@ -11,10 +11,19 @@ import { setRedis } from '@/tests/fakes/redis';
 
 // Redis is made truthy and the limiter counts its calls, so "no limiter work"
 // below is measured with a limiter that would have run. It counts every
-// address's first page view of the hour, so the page-view cap never bites here.
+// address's first page view of the hour, so the page-view cap never bites here;
+// it knows no network or owner address and takes any owner address it is
+// given, and its network lookups are spent for the day, so the page view's
+// labels never reach proxycheck.
 stub('@upstash/ratelimit', '@/tests/fakes/ratelimit');
 stub('@/lib/redis', '@/tests/fakes/redis');
-setRedis({ incr: async () => 1, expire: async () => 1 });
+setRedis({
+  incr: async () => 1,
+  incrby: async () => 1_000_000,
+  expire: async () => 1,
+  mget: async (...keys: string[]) => keys.map(() => null),
+  set: async () => 'OK',
+});
 
 const SECRET = 'test-session-secret-at-least-32-chars!!';
 process.env.KEYSTATIC_SESSION_SECRET = SECRET;
@@ -24,7 +33,8 @@ process.env.KEYSTATIC_SESSION_SECRET = SECRET;
 const { proxy: runProxy, config } = await import('@/proxy');
 const { NextRequest } = await import('next/server');
 const { unstable_doesMiddlewareMatch } = await import('next/experimental/testing/server');
-const { SESSION_COOKIE, bytesToB64Url, signSession } = await import('@/lib/auth/session');
+const { SESSION_COOKIE, bytesToB64Url, signOwnerMark, signSession } =
+  await import('@/lib/auth/session');
 
 /** A correctly signed cookie carrying any payload, built the way signSession builds one. */
 async function signRaw(payload: object): Promise<string> {
@@ -738,7 +748,13 @@ const PAGE = { ...NAVIGATE, 'user-agent': CHROME, 'sec-fetch-dest': 'document' }
 
 /** The ids the server page views carried, in the order they were sent. */
 function capturing(t: TestContext, respond?: () => Promise<Response>) {
-  const sent: { id: string; first: boolean; ip?: string; body: string }[] = [];
+  const sent: {
+    id: string;
+    first: boolean;
+    ip?: string;
+    body: string;
+    properties: Record<string, unknown>;
+  }[] = [];
   t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
     const body = String(init.body);
     const [{ properties }] = JSON.parse(body).batch;
@@ -747,6 +763,7 @@ function capturing(t: TestContext, respond?: () => Promise<Response>) {
       first: properties.first_load,
       ip: properties.$ip,
       body,
+      properties,
     });
     return respond ? respond() : Response.json({ status: 'Ok' });
   });
@@ -792,6 +809,88 @@ test('a first page load gets a new 400-day id and one server page view under it'
       { id: a, isFirst: true, ip: '1.2.3.4' },
       { id: b, isFirst: true, ip: '1.2.3.4' },
     ]
+  );
+});
+
+/** The `vd` lines a response set. */
+const didCookies = (res: Response) =>
+  res.headers.getSetCookie().filter((c) => c.startsWith('vd='));
+
+test('what the reader did: a first load nothing, a return visit stayed, a report’s level kept', async (t) => {
+  const sent = capturing(t);
+  const cases: [string, string, string, boolean, string[]][] = [
+    // [label, cookie, did sent, scripted, vd set]
+    ['first load', '', '', false, []],
+    ['return visit, no script', `vid=${KNOWN}`, 's', false, []],
+    [
+      'return visit, script reported nothing yet',
+      `vid=${KNOWN}; vd=0`,
+      's',
+      true,
+      [
+        `vd=s; Domain=${SITE_HOST}; Path=/; Max-Age=34560000; SameSite=Lax; Secure; HttpOnly`,
+      ],
+    ],
+    ['first load, script said stayed', 'vd=s', 's', true, []],
+    ['return visit after a click', `vid=${KNOWN}; vd=c`, 'c', true, []],
+    ['first load, script said nothing', 'vd=0', '', true, []],
+    ['a malformed level is no report', `vid=${KNOWN}; vd=x`, 's', false, []],
+  ];
+  for (const [label, cookie, , , setDid] of cases) {
+    const res = await tracked(() =>
+      proxy(onSite('/', cookie ? { ...PAGE, cookie } : PAGE))
+    );
+    // One at a time: a labelled page view takes longer to send than one without.
+    await settled();
+    assert.deepEqual(didCookies(res), setDid, label);
+  }
+  assert.deepEqual(
+    sent.map(({ properties }) => [properties.did, properties.scripted]),
+    cases.map(([, , did, scripted]) => [did, scripted])
+  );
+});
+
+test('a load that brings a valid id marks the browser returned, once', async (t) => {
+  capturing(t);
+  const MARK = `vr=1; Domain=${SITE_HOST}; Path=/; Max-Age=34560000; SameSite=Lax; Secure; HttpOnly`;
+  const cases: [string, string, string[]][] = [
+    // [label, cookie, vr set]
+    ['first load', '', []],
+    ['a malformed id is no return', `vid=${KNOWN.toUpperCase()}`, []],
+    [
+      'an adopted PostHog id is no return',
+      `ph_${TOKEN}_posthog=${encodeURIComponent(JSON.stringify({ distinct_id: KNOWN }))}`,
+      [],
+    ],
+    ['return visit', `vid=${KNOWN}`, [MARK]],
+    ['return visit after a report', `vid=${KNOWN}; vd=0`, [MARK]],
+    ['already marked', `vid=${KNOWN}; vr=1`, []],
+  ];
+  for (const [label, cookie, mark] of cases) {
+    const res = await tracked(() =>
+      proxy(onSite('/', cookie ? { ...PAGE, cookie } : PAGE))
+    );
+    await settled();
+    assert.deepEqual(
+      res.headers.getSetCookie().filter((c) => c.startsWith('vr=')),
+      mark,
+      label
+    );
+  }
+});
+
+test('the owner’s signed mark labels his page view yours; a made-up one does not', async (t) => {
+  const sent = capturing(t);
+  const mark = await signOwnerMark(SECRET);
+  for (const own of [mark, '1', await signSession({ m: 'passkey' }, SECRET)]) {
+    await tracked(() =>
+      proxy(onSite('/', { ...PAGE, cookie: `vid=${KNOWN}; own=${own}` }))
+    );
+    await settled();
+  }
+  assert.deepEqual(
+    sent.map(({ properties }) => properties.kind),
+    ['you', 'reader', 'reader']
   );
 });
 
