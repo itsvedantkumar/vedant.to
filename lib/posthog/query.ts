@@ -30,11 +30,13 @@ const responseSchema = z.object({ results: z.array(z.array(z.unknown())) });
 /**
  * Runs one HogQL query and returns its rows. `values` fill the query's `{name}`
  * placeholders on PostHog's side, so nothing in them is ever read as SQL.
+ * Gives up after `timeoutMs`.
  */
 export async function runHogQL(
   env: PostHogQueryEnv,
   sql: string,
-  values: Record<string, unknown> = {}
+  values: Record<string, unknown> = {},
+  timeoutMs = TIMEOUT_MS
 ): Promise<unknown[][]> {
   const res = await fetch(`${POSTHOG_APP_URL}/api/projects/${env.projectId}/query/`, {
     method: 'POST',
@@ -44,7 +46,7 @@ export async function runHogQL(
     },
     body: JSON.stringify({ query: { kind: 'HogQLQuery', query: sql, values } }),
     cache: 'no-store',
-    signal: AbortSignal.timeout(TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) throw new PostHogQueryError(res.status);
   const parsed = responseSchema.safeParse(await res.json().catch(() => null));

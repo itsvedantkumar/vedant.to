@@ -428,6 +428,31 @@ test('takeCensus: a stored “probably you” sticks only through a recorded add
   assert.equal(by.get('dropped')?.mine, null);
 });
 
+test('takeCensus: waits 20 seconds for PostHog, past a card’s 10', async (t) => {
+  // A cold census scan took 7 to 10 s on the live project: at 10 s the census
+  // timed out and every census card said PostHog did not answer.
+  const answers = censusAnswers();
+  const waits = new WeakMap<AbortSignal, number>();
+  const asked: (number | undefined)[] = [];
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    const signal = realTimeout(ms);
+    waits.set(signal, ms);
+    return signal;
+  });
+  t.mock.method(console, 'error', () => {});
+  t.mock.method(globalThis, 'fetch', async (input: string, init: RequestInit) => {
+    if (new URL(String(input)).hostname === 'proxycheck.io') {
+      return new Response('busy', { status: 503 });
+    }
+    asked.push(init.signal ? waits.get(init.signal) : undefined);
+    return mockAnswer(answers, init);
+  });
+  await takeCensus(ENV, '30d', PAGES);
+  assert.ok(asked.length >= 6);
+  assert.deepEqual(new Set(asked), new Set([20_000]));
+});
+
 test('takeCensus: with Redis down nobody is probably the owner this load', async (t) => {
   t.mock.method(console, 'error', () => {});
   redis.broken = true;

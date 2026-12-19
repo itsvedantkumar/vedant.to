@@ -1,14 +1,15 @@
 // The analytics page at /dashboard/analytics: without a PostHog key it says so
-// and asks nothing; with one, the census of visitors comes first, then each
-// card either shows its numbers or its own "try again" line when its query
-// fails, without taking the page down. The owner's own visitors and automated
-// ones are left out unless `?me=1` brings the owner's back.
+// and asks nothing; with one, the heading and range picker come at once and
+// each card streams in, either with its numbers or its own "try again" line
+// when its query fails, without taking the page down. The owner's own visitors
+// and automated ones are left out unless `?me=1` brings the owner's back.
 // PostHog and proxycheck are a mocked fetch; the Keystatic reader is
 // tests/fakes/reader.ts. Fixtures use invented public addresses only
 // (documentation ranges are refused as not public).
 import { afterEach, beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { renderToStaticMarkup } from 'react-dom/server';
+import { renderToReadableStream } from 'react-dom/server';
+import { prerender } from 'react-dom/static';
 import { stub } from '@/tests/alias-hook.mjs';
 import { content } from '@/tests/fakes/reader';
 import { session } from '@/tests/fakes/analytics-session';
@@ -48,9 +49,11 @@ const NOT_CONNECTED = 'analytics isn’t connected yet';
 const SECTION_ERROR = 'PostHog didn’t answer, try again in a minute.';
 const NOW = '2026-12-19T12:00:00.000000+05:30';
 
+/** The page once every card has landed, as the owner reads it when it is done. */
 async function render(range?: string | string[], me?: string): Promise<string> {
   const page = await AnalyticsPage({ searchParams: Promise.resolve({ range, me }) });
-  return renderToStaticMarkup(page);
+  const { prelude } = await prerender(page);
+  return new Response(prelude).text();
 }
 
 /** The words a person reads: tags dropped, the page's entities decoded. */
@@ -739,6 +742,97 @@ test('a population of nobody, or of unknown networks, says so in the group cards
   assert.ok(unknown.includes('no network details yet.'));
   assert.ok(!unknown.includes('top networks'));
 });
+
+const QUERY_CARDS = [
+  'people who visited',
+  'right now',
+  'where they came from',
+  'what they read',
+  'how they moved through the site',
+  'problems readers hit',
+];
+const CENSUS_CARDS = CARDS.filter((title) => !QUERY_CARDS.includes(title));
+
+test(
+  'the heading, range picker and query cards stream in before the census lands; a failed card shows its error line',
+  { timeout: 10_000 },
+  async (t) => {
+    connect();
+    mockPostHog(
+      t,
+      new Map<string, unknown[][]>([
+        ...censusAnswers('30d'),
+        [totalsSql('30d', leaveMine), [[15, 40, 10, 22]]],
+        [trendSql('30d', leaveMine), [[0, 5, 4, 8, '2026-12-05', 14]]],
+        [visitsSql('30d', leaveMine), [[1, 5, 7, 700, '2026-12-05', 14]]],
+        [pagesSql('30d', leaveMine), [['/blog/hello', 9]]],
+        [sourcesSql('30d', leaveMine), [['Direct', '$direct', 8]]],
+        [flowSql('30d', leaveMine), [['$direct', '/blog/hello', null, null, 6]]],
+        [liveSql(leaveMine), [[0, 'visitor-a', '/blog/hello']]],
+        // problemsSql is left out: PostHog answers 500 for it.
+      ]),
+      NETS
+    );
+    // The census's first query waits until the test lets it answer.
+    const { promise: held, resolve: release } = Promise.withResolvers<void>();
+    const answer = globalThis.fetch;
+    let censusHeld = false;
+    t.mock.method(globalThis, 'fetch', async (input: string, init: RequestInit) => {
+      if (
+        new URL(String(input)).hostname === 'us.posthog.com' &&
+        JSON.parse(String(init.body)).query.query === seenSql('30d')
+      ) {
+        censusHeld = true;
+        await held;
+      }
+      return answer(input, init);
+    });
+
+    const page = await AnalyticsPage({ searchParams: Promise.resolve({ range: '30d' }) });
+    const errors: unknown[] = [];
+    const stream = await renderToReadableStream(page, {
+      onError: (error) => void errors.push(error),
+    });
+    const reader = stream.getReader();
+    const decoder = new TextDecoder();
+    let html = '';
+    /** Reads on until `enough` holds or the stream ends. */
+    const readUntil = async (enough: (html: string) => boolean) => {
+      while (!enough(html)) {
+        const chunk = await reader.read();
+        if (chunk.done) return;
+        html += decoder.decode(chunk.value, { stream: true });
+      }
+    };
+
+    await readUntil((sent) =>
+      QUERY_CARDS.every((title) => sent.includes(`${title}</h2>`))
+    );
+    assert.ok(censusHeld, 'the census was asked and is still waiting');
+    // The heading and the range picker lead the page.
+    assert.ok(html.indexOf('analytics</h1>') >= 0);
+    assert.ok(html.indexOf('href="?range=7d"') >= 0);
+    assert.ok(html.indexOf('analytics</h1>') < html.indexOf('people who visited</h2>'));
+    for (const title of QUERY_CARDS) assert.ok(html.includes(`${title}</h2>`), title);
+    const early = textOf(html);
+    assert.ok(early.includes('direct or apps'));
+    assert.ok(early.includes('direct → Hello there → left'));
+    // The failed query costs its own card only.
+    assert.equal(count(html, SECTION_ERROR), 1);
+    assert.ok(cardText(html, 'problems readers hit').includes(SECTION_ERROR));
+    // The census-fed parts are still placeholders.
+    for (const title of CENSUS_CARDS) assert.ok(!html.includes(`${title}</h2>`), title);
+    assert.ok(!early.includes('left out'));
+
+    release();
+    await readUntil(() => false);
+    const text = textOf(html);
+    for (const title of CENSUS_CARDS) assert.ok(html.includes(`${title}</h2>`), title);
+    assert.ok(text.includes('left out: 1 visitor that was you · 2 automated'));
+    assert.ok(text.includes('all 7 visitors →'));
+    assert.deepEqual(errors, []);
+  }
+);
 
 test('ids the census labelled on this load reach every card query as values, never as SQL', async (t) => {
   connect();

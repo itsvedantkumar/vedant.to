@@ -757,6 +757,10 @@ function linkPeople(
 
 // --- the census --------------------------------------------------------------
 
+// A cold census scan takes 7 to 10 s on the live project, past a card's 10 s
+// limit. Two queries run one after the other, so the census can take 40 s.
+const CENSUS_TIMEOUT_MS = 20_000;
+
 /**
  * Everyone seen in the range or the period before it, each browser once (ids
  * a restore replaced folded into the surviving id), judged and linked into
@@ -771,15 +775,14 @@ export async function takeCensus(
   range: AnalyticsRange,
   pages: ReadonlySet<string> | null
 ): Promise<Census> {
+  const ask = (sql: string) => runHogQL(env, sql, {}, CENSUS_TIMEOUT_MS);
   const [seen, [profiles, chrome], [reading, linkRows], arrivals] = await Promise.all([
-    runHogQL(env, seenSql(range)),
-    runHogQL(env, profilesSql()).then(
-      async (rows) => [rows, await runHogQL(env, CHROME_SQL)] as const
+    ask(seenSql(range)),
+    ask(profilesSql()).then(async (rows) => [rows, await ask(CHROME_SQL)] as const),
+    ask(readingSql(range)).then(
+      async (rows) => [rows, await ask(linksSql(range))] as const
     ),
-    runHogQL(env, readingSql(range)).then(
-      async (rows) => [rows, await runHogQL(env, linksSql(range))] as const
-    ),
-    runHogQL(env, arrivalsSql()),
+    ask(arrivalsSql()),
   ]);
   const all = seen.map(baseOf);
   // `[restored id, replaced id]` from the `vid_restored` rows.

@@ -1,20 +1,12 @@
-// Shown at once while the analytics page asks PostHog: the thirteen cards at
-// their real spans and about their real heights, so the grid does not jump in.
-const CARDS = [
-  'h-[372px] lg:col-span-8',
-  'h-[372px] lg:col-span-4',
-  'h-48 lg:col-span-3',
-  'h-48 lg:col-span-3',
-  'h-48 lg:col-span-3',
-  'h-48 lg:col-span-3',
-  'h-80 lg:col-span-4',
-  'h-80 lg:col-span-4',
-  'h-80 lg:col-span-4',
-  'h-80 lg:col-span-4',
-  'h-80 lg:col-span-8',
-  'h-[560px] lg:col-span-12',
-  'h-32 lg:col-span-12',
-];
+// Shown at once while the analytics page checks the session: the left-out
+// line's place and the thirteen cards at their real spans and about their real
+// heights, the same placeholders the page streams its cards into, so the grid
+// does not jump in.
+import {
+  CARD_ORDER,
+  CardSkeleton,
+  LinesSkeleton,
+} from '@/components/dashboard/analytics/skeleton';
 
 export default function AnalyticsLoading() {
   return (
@@ -22,14 +14,11 @@ export default function AnalyticsLoading() {
       <div className="flex min-h-11 items-center">
         <h1 className="font-medium text-2xl tracking-tight">analytics</h1>
       </div>
-      <div role="status" className="mt-6 grid grid-cols-1 gap-4 lg:grid-cols-12">
+      <LinesSkeleton />
+      <div role="status" className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-12">
         <span className="sr-only">loading the numbers…</span>
-        {CARDS.map((card, i) => (
-          <div
-            key={i}
-            aria-hidden
-            className={`animate-pulse rounded-lg bg-gray-100 dark:bg-zinc-900 ${card}`}
-          />
+        {CARD_ORDER.map((size, i) => (
+          <CardSkeleton key={i} size={size} />
         ))}
       </div>
     </div>
