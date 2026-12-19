@@ -8,7 +8,7 @@ import { Fragment } from 'react';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { requireDashboardSession } from '@/lib/dashboard/session';
-import { pageTitles, titleOf } from '@/lib/dashboard/page-titles';
+import { pageTitles, sitePages, titleOf } from '@/lib/dashboard/page-titles';
 import { posthogQueryEnv } from '@/lib/env';
 import { POSTHOG_APP_URL } from '@/lib/posthog/query';
 import { formatCount, formatDuration } from '@/lib/posthog/format';
@@ -502,7 +502,10 @@ export default async function VisitorPage({
   let detail: VisitorDetail | null;
   let titles: Map<string, string>;
   try {
-    [detail, titles] = await Promise.all([visitorDetail(env, id, range), pageTitles()]);
+    [detail, titles] = await Promise.all([
+      sitePages().then((pages) => visitorDetail(env, id, range, pages)),
+      pageTitles(),
+    ]);
   } catch (err) {
     const why = err instanceof Error ? `${err.name}: ${err.message}` : 'unknown';
     console.error(`analytics: visitor failed (${why})`);

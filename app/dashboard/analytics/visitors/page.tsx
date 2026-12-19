@@ -8,7 +8,7 @@
 import Link from 'next/link';
 import { headers } from 'next/headers';
 import { requireDashboardSession } from '@/lib/dashboard/session';
-import { pageTitles } from '@/lib/dashboard/page-titles';
+import { pageTitles, sitePages } from '@/lib/dashboard/page-titles';
 import { posthogQueryEnv } from '@/lib/env';
 import { formatCount } from '@/lib/posthog/format';
 import { saveLabels, takeCensus, type Census } from '@/lib/visitors/census';
@@ -29,6 +29,8 @@ import {
   SEEN_LISTS,
   VisitorRows,
   counted,
+  seenSince,
+  sinceWords,
 } from '@/components/dashboard/analytics/visitors';
 
 // Read fresh on every visit, and the nonce CSP needs a per-request render.
@@ -82,7 +84,7 @@ export default async function VisitorsPage({
 
   let census: Census;
   try {
-    census = await takeCensus(env, range);
+    census = await takeCensus(env, range, await sitePages());
   } catch (err) {
     const detail = err instanceof Error ? `${err.name}: ${err.message}` : 'unknown';
     console.error(`analytics: visitors failed (${detail})`);
@@ -97,11 +99,16 @@ export default async function VisitorsPage({
   }
   const [titles] = await Promise.all([pageTitles(), saveLabels(census)]);
   const view = viewOf(census.visitors, { mine, group });
-  const rows = seen ? view.rows.filter(SEEN_LISTS[seen].has) : view.rows;
+  // A list compares only readers seen since the server began counting, as the
+  // analytics page's reconciliation line does.
+  const rows = seen
+    ? seenSince(view.rows, census.serverSince).filter(SEEN_LISTS[seen].has)
+    : view.rows;
   const shown = rows.slice(0, SHOWN_MAX);
+  const since = sinceWords(census.serverSince);
   const showing = [
     group && groupLabel(group.dim, group.value),
-    seen && SEEN_LISTS[seen].label,
+    seen && (since ? `${SEEN_LISTS[seen].label} ${since}` : SEEN_LISTS[seen].label),
   ].filter(Boolean);
 
   return (

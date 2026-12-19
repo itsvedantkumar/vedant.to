@@ -6,6 +6,7 @@
 // without these writes, so a failure is logged and the next load tries again.
 import { getTrustedIP } from '@/lib/request';
 import { redis } from '@/lib/redis';
+import { NOT_A_READER } from '@/lib/visitors/judge';
 
 export type PersonUpdate = { id: string; set: Record<string, string> };
 
@@ -66,10 +67,6 @@ export type ServerPageview = {
 };
 
 const PAGEVIEW_TIMEOUT_MS = 2000;
-
-/** User agents that are not a person reading: crawlers, previews, scripts. */
-const NOT_A_READER =
-  /bot|crawl|spider|headless|curl|wget|python|scrapy|httpclient|preview|facebookexternalhit|whatsapp/i;
 
 /** Page views one address (an IPv6 /64) may send in a UTC hour; past it, a flood, not a reader. */
 const HOURLY_CAP = 120;

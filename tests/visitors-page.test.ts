@@ -130,6 +130,8 @@ type Seen = {
   edge?: { city: string; region: string; postal: string; lat: string; lon: string };
   /** The latest server page view's user agent. */
   ua?: string | null;
+  /** The earliest server page view; by default 1 Nov when the server saw any. */
+  serverFirst?: string;
 };
 
 /** One `seen` row, 47 columns, in the query's order (lib/visitors/query.ts). */
@@ -175,7 +177,8 @@ function seenRow(s: Seen): unknown[] {
     s.edge?.lon ?? null,
     or(s.lat, null),
     or(s.lon, null),
-    [],
+    // The server saw the same pages the script did.
+    or(s.server, 0) > 0 ? or(s.paths, ['/']) : [],
     or(s.ua, null),
     null,
     ['2026-12-18'],
@@ -183,6 +186,13 @@ function seenRow(s: Seen): unknown[] {
     null,
     // The script sent nothing but its page views, leaves and clicks.
     0,
+    // `minIf` over no server page view is the epoch.
+    or(
+      s.serverFirst,
+      or(s.server, 0) > 0
+        ? '2026-11-01T10:00:00.000000+05:30'
+        : '1970-01-01T05:30:00+05:30'
+    ),
     NOW,
   ];
 }
@@ -657,6 +667,40 @@ test('list: a reader who blocked the script is tagged blocked; ?seen= narrows to
 
   const forged = await renderList({ range: '30d', seen: "blocked' OR 1" });
   assert.ok(textOf(forged).includes('showing everyone · 3 visitors'));
+});
+
+test('list: ?seen= lists only readers seen since the server began counting, and says since when', async (t) => {
+  connect();
+  mockServices(
+    t,
+    listAnswers([
+      seenRow(OWNER),
+      // The server's first page view was the reader's, on 18 Dec.
+      seenRow({ ...READER, server: 3, serverFirst: '2026-12-18T20:00:00.000000+05:30' }),
+      seenRow({ ...BLOCKER, serverFirst: '2026-12-18T22:00:00.000000+05:30' }),
+      // Last seen 16 Dec, before the server counted anyone.
+      seenRow(ABROAD),
+      seenRow(FLEET),
+    ])
+  );
+  const lists: [string, string[], string][] = [
+    ['script', ['reader'], 'readers the script reported since 18 dec · 1 visitor'],
+    ['server', ['reader', 'blocker'], 'readers the server saw since 18 dec · 2 visitors'],
+    ['blocked', ['blocker'], 'readers who blocked the script since 18 dec · 1 visitor'],
+  ];
+  for (const [seen, ids, line] of lists) {
+    const list = await renderList({ range: '30d', seen });
+    assert.deepEqual(
+      rowLinks(list),
+      ids.map((id) => `/dashboard/analytics/visitors/${id}?range=30d`),
+      seen
+    );
+    assert.ok(textOf(list).includes(`showing ${line} · show everyone`), textOf(list));
+  }
+  // Everyone is still everyone.
+  assert.ok(
+    textOf(await renderList({ range: '30d' })).includes('showing everyone · 3 visitors')
+  );
 });
 
 test('list: a forged group reads as everyone', async (t) => {

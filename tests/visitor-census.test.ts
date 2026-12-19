@@ -29,6 +29,8 @@ const {
 
 const ENV = { key: 'phx_test_key_123', projectId: '4242' };
 const NOW = '2026-12-19T02:00:00.000000+05:30';
+/** The site's pages (lib/dashboard/page-titles.ts `sitePages`). */
+const PAGES: ReadonlySet<string> = new Set(['/', '/blog', '/blog/a', '/quotes']);
 
 const HOME = '1.1.1.1';
 const PHONE = '1.1.1.2';
@@ -113,9 +115,14 @@ type Seen = {
   ua?: string | null;
   navigated?: string | null;
   dayList?: string[];
+  /** The earliest server page view; by default 1 Nov when the server saw any. */
+  serverFirst?: string;
 };
 
-/** One `seen` row, 47 columns, in the query's order. */
+/** ClickHouse's `minIf` over no rows: the epoch, in the project's zone. */
+const NO_SERVER_VIEW = '1970-01-01T05:30:00+05:30';
+
+/** One `seen` row, 48 columns, in the query's order. */
 function seenRow(s: Seen): unknown[] {
   const views = s.views ?? 2;
   const clicks = s.clicks ?? 1;
@@ -166,6 +173,8 @@ function seenRow(s: Seen): unknown[] {
     '560002',
     'IN',
     s.scriptElse ?? 0,
+    s.serverFirst ??
+      ((s.serverViews ?? 0) > 0 ? '2026-11-01T10:00:00.000000+05:30' : NO_SERVER_VIEW),
     NOW,
   ];
 }
@@ -315,7 +324,7 @@ afterEach(() => {
 
 test('takeCensus: the six queries, the owner, probably the owner, and the automated', async (t) => {
   const calls = mockServices(t, censusAnswers());
-  const census = await takeCensus(ENV, '30d');
+  const census = await takeCensus(ENV, '30d', PAGES);
   assert.deepEqual(
     new Set(calls.sql),
     new Set([
@@ -384,14 +393,14 @@ test('takeCensus: probably the owner only through a line the server saw the owne
   ]);
   answers.set(profilesSql(), [profileRow('stranger', 'true')]);
   mockServices(t, answers);
-  let by = new Map((await takeCensus(ENV, '30d')).visitors.map((v) => [v.id, v]));
+  let by = new Map((await takeCensus(ENV, '30d', PAGES)).visitors.map((v) => [v.id, v]));
   assert.equal(by.get('stranger')?.mine, 'you', 'a marked browser hides only itself');
   assert.equal(by.get('neighbour')?.mine, null);
   assert.equal(by.get('family')?.mine, 'probably you', 'a recorded line still counts');
 
   // Once the server has seen the owner on that line, it counts too.
   redis.store.set(ownerKey(FAR), 1);
-  by = new Map((await takeCensus(ENV, '30d')).visitors.map((v) => [v.id, v]));
+  by = new Map((await takeCensus(ENV, '30d', PAGES)).visitors.map((v) => [v.id, v]));
   assert.equal(by.get('neighbour')?.mine, 'probably you');
 });
 
@@ -412,7 +421,9 @@ test('takeCensus: a stored “probably you” sticks only through a recorded add
       ? new Response('busy', { status: 503 })
       : mockAnswer(answers, init)
   );
-  const by = new Map((await takeCensus(ENV, '30d')).visitors.map((v) => [v.id, v]));
+  const by = new Map(
+    (await takeCensus(ENV, '30d', PAGES)).visitors.map((v) => [v.id, v])
+  );
   assert.equal(by.get('kept')?.mine, 'probably you');
   assert.equal(by.get('dropped')?.mine, null);
 });
@@ -426,7 +437,9 @@ test('takeCensus: with Redis down nobody is probably the owner this load', async
     profileRow('family', null, { visitor_mine: 'probably you' }),
   ]);
   mockServices(t, answers);
-  const by = new Map((await takeCensus(ENV, '30d')).visitors.map((v) => [v.id, v]));
+  const by = new Map(
+    (await takeCensus(ENV, '30d', PAGES)).visitors.map((v) => [v.id, v])
+  );
   assert.equal(by.get('owner')?.mine, 'you');
   assert.equal(by.get('family')?.mine, null);
 });
@@ -443,7 +456,7 @@ test('takeCensus: the outdated-browser rule gives the same verdict on every rang
   answers.set(linksSql('today'), []);
   mockServices(t, answers);
   for (const range of ['today', '30d'] as const) {
-    const census = await takeCensus(ENV, range);
+    const census = await takeCensus(ENV, range, PAGES);
     const fleet = census.visitors.find((v) => v.id === 'fleet');
     assert.deepEqual(
       fleet?.verdict,
@@ -471,7 +484,7 @@ test('takeCensus: never more than four PostHog queries at once', async (t) => {
     open -= 1;
     return mockAnswer(answers, init);
   });
-  await takeCensus(ENV, '30d');
+  await takeCensus(ENV, '30d', PAGES);
   assert.ok(asked.includes(CHROME_SQL));
   assert.ok(asked.includes(linksSql('30d')));
   assert.equal(most, 4);
@@ -489,7 +502,7 @@ test('takeCensus: one lookup for latest and shared addresses; a visitor without 
     }),
   ]);
   const calls = mockServices(t, answers);
-  const census = await takeCensus(ENV, '30d');
+  const census = await takeCensus(ENV, '30d', PAGES);
   assert.deepEqual(calls.proxy, []);
   assert.deepEqual(census.visitors[0].network, {
     name: 'example net',
@@ -504,13 +517,18 @@ test('takeCensus: a failed seen or reading query rejects', async (t) => {
     const answers = censusAnswers();
     answers.set(failing, 500);
     mockServices(t, answers);
-    await assert.rejects(takeCensus(ENV, '30d'));
+    await assert.rejects(takeCensus(ENV, '30d', PAGES));
     t.mock.restoreAll();
   }
 });
 
 test('audienceOf: pending ids by whether mine is included', () => {
-  const census = { now: NOW, visitors: [], pending: { automated: ['b1'], mine: ['m1'] } };
+  const census = {
+    now: NOW,
+    visitors: [],
+    serverSince: null,
+    pending: { automated: ['b1'], mine: ['m1'] },
+  };
   assert.deepEqual(audienceOf(census, false), { mine: false, pending: ['b1', 'm1'] });
   assert.deepEqual(audienceOf(census, true), { mine: true, pending: ['b1'] });
   assert.deepEqual(audienceOf(null, false), { mine: false, pending: [] });
@@ -548,7 +566,7 @@ test('saveLabels: sends only changed keys, newest first, nothing for a visitor a
   answers.set(readingSql('30d'), []);
   answers.set(arrivalsSql(), []);
   const calls = mockServices(t, answers);
-  const census = await takeCensus(ENV, '30d');
+  const census = await takeCensus(ENV, '30d', PAGES);
   assert.equal(await saveLabels(census), true);
 
   assert.equal(calls.batches.length, 1);
@@ -571,7 +589,7 @@ test('saveLabels: at most 500 visitors a load', async (t) => {
   );
   answers.set(profilesSql(), []);
   const calls = mockServices(t, answers);
-  assert.equal(await saveLabels(await takeCensus(ENV, '30d')), true);
+  assert.equal(await saveLabels(await takeCensus(ENV, '30d', PAGES)), true);
   assert.equal((calls.batches[0] as Batch).batch.length, 500);
 });
 
@@ -579,7 +597,7 @@ test('saveLabels: a 500 returns false without throwing; nothing to change asks n
   process.env.NEXT_PUBLIC_POSTHOG_KEY = 'phc_test_token';
   t.mock.method(console, 'error', () => {});
   const calls = mockServices(t, censusAnswers(), 500);
-  const census = await takeCensus(ENV, '30d');
+  const census = await takeCensus(ENV, '30d', PAGES);
   assert.equal(await saveLabels(census), false);
   assert.equal(calls.batches.length, 1);
   assert.equal(await saveLabels({ ...census, visitors: [] }), true);
@@ -639,7 +657,7 @@ test('takeCensus: a reader whose blocker stopped the script is counted from the 
   ]);
   answers.set(profilesSql(), []);
   mockServices(t, answers);
-  const census = await takeCensus(ENV, '30d');
+  const census = await takeCensus(ENV, '30d', PAGES);
   const by = new Map(census.visitors.map((v) => [v.id, v]));
 
   const blocked = by.get('blocked')!;
@@ -672,6 +690,111 @@ test('takeCensus: a reader whose blocker stopped the script is counted from the 
     why: 'no script, one request',
   });
   assert.deepEqual(census.pending.automated, ['one-hit']);
+});
+
+/** A reader without the script who asked for `serverPaths`, two page views. */
+const scriptless = (id: string, serverPaths: string[], ua = IPHONE_UA) =>
+  seenRow({
+    id,
+    views: 0,
+    clicks: 0,
+    browserEvents: 0,
+    serverViews: 2,
+    serverPaths,
+    paths: [],
+    ua,
+    navigated: 'true',
+  });
+
+test('takeCensus: without the script, only probes for pages the site does not have are automated', async (t) => {
+  const answers = censusAnswers();
+  answers.set(seenSql('30d'), [
+    scriptless('probe', ['/wp-admin', '/login']),
+    scriptless('reader', ['/quotes']),
+    // A probe first, then a real page: a reader who mistyped.
+    scriptless('lost', ['/wp-admin', '/blog']),
+  ]);
+  answers.set(profilesSql(), []);
+  mockServices(t, answers);
+  const by = new Map(
+    (await takeCensus(ENV, '30d', PAGES)).visitors.map((v) => [v.id, v.verdict])
+  );
+  assert.deepEqual(by.get('probe'), {
+    kind: 'automated',
+    why: 'no script, unknown pages',
+  });
+  assert.deepEqual(by.get('reader'), { kind: 'person', why: '' });
+  assert.deepEqual(by.get('lost'), { kind: 'person', why: '' });
+
+  // The site's pages could not be read: nobody is judged by them.
+  mockServices(t, answers);
+  const unread = await takeCensus(ENV, '30d', null);
+  assert.ok(unread.visitors.every((v) => v.verdict.kind === 'person'));
+});
+
+test('takeCensus: a scanner’s user agent on its server page views is automated', async (t) => {
+  const answers = censusAnswers();
+  answers.set(seenSql('30d'), [
+    scriptless(
+      'observatory',
+      ['/'],
+      'Mozilla/5.0 (X11; Linux x86_64; rv:129.0) Gecko/20100101 Firefox/129.0 Observatory/129.0'
+    ),
+  ]);
+  answers.set(profilesSql(), []);
+  mockServices(t, answers);
+  const census = await takeCensus(ENV, '30d', PAGES);
+  assert.deepEqual(census.visitors[0].verdict, {
+    kind: 'automated',
+    why: 'scanner or crawler',
+  });
+});
+
+test('takeCensus: server counting began at the earliest server page view; a range that starts before it is clipped', async (t) => {
+  const answers = censusAnswers();
+  answers.set(seenSql('30d'), [
+    seenRow({
+      id: 'late',
+      serverViews: 1,
+      serverFirst: '2026-12-19T01:40:00.000000+05:30',
+    }),
+    // Times from PostHog carry an offset: this one is the earliest instant.
+    seenRow({
+      id: 'first',
+      serverViews: 3,
+      serverFirst: '2026-12-18T19:21:00.000000+00:00',
+    }),
+    // No server page view: its column is the epoch, never the start.
+    seenRow({ id: 'script-only' }),
+  ]);
+  answers.set(seenSql('today'), answers.get(seenSql('30d'))!);
+  answers.set(readingSql('today'), []);
+  answers.set(linksSql('today'), []);
+  mockServices(t, answers);
+  const month = await takeCensus(ENV, '30d', PAGES);
+  assert.deepEqual(month.serverSince, {
+    at: '2026-12-18T19:21:00.000000+00:00',
+    clips: true,
+  });
+  // Today began at midnight in the project's zone, 18 Dec 18:30 UTC: before it.
+  assert.deepEqual((await takeCensus(ENV, 'today', PAGES)).serverSince?.clips, true);
+
+  // Counting began before today: nothing to clip.
+  answers.set(seenSql('today'), [
+    seenRow({
+      id: 'first',
+      serverViews: 3,
+      serverFirst: '2026-12-18T23:59:00.000000+05:30',
+    }),
+  ]);
+  assert.deepEqual((await takeCensus(ENV, 'today', PAGES)).serverSince, {
+    at: '2026-12-18T23:59:00.000000+05:30',
+    clips: false,
+  });
+
+  // The server saw none of them.
+  answers.set(seenSql('30d'), [seenRow({ id: 'script-only' })]);
+  assert.equal((await takeCensus(ENV, '30d', PAGES)).serverSince, null);
 });
 
 const RESTORED = '2026-12-18T11:00:00.000000+05:30';
@@ -723,7 +846,7 @@ test('takeCensus: an id a restore replaced is folded into the restored id, count
   ]);
   answers.set(linksSql('30d'), [['kept', FAR, null, 'fresh']]);
   const calls = mockServices(t, answers);
-  const census = await takeCensus(ENV, '30d');
+  const census = await takeCensus(ENV, '30d', PAGES);
 
   assert.deepEqual(
     census.visitors.map((v) => v.id),
@@ -770,7 +893,7 @@ test('takeCensus: a folded id is left out of the cards wherever its restored id 
   owned.set(profilesSql(), [profileRow('kept', 'true', { visitor_mine: 'you' })]);
   owned.set(linksSql('30d'), [['kept', FAR, null, 'fresh']]);
   mockServices(t, owned);
-  const mine = await takeCensus(ENV, '30d');
+  const mine = await takeCensus(ENV, '30d', PAGES);
   // The stored label already says `you`, but `fresh` carries no label at all.
   assert.deepEqual(mine.pending, { automated: [], mine: ['fresh'] });
   assert.deepEqual(audienceOf(mine, false).pending, ['fresh']);
@@ -782,7 +905,7 @@ test('takeCensus: a folded id is left out of the cards wherever its restored id 
   fleet.set(profilesSql(), [profileRow('kept', null, { visitor_kind: 'automated' })]);
   fleet.set(linksSql('30d'), [['kept', FAR, null, 'fresh']]);
   mockServices(t, fleet);
-  const bots = await takeCensus(ENV, '30d');
+  const bots = await takeCensus(ENV, '30d', PAGES);
   assert.equal(bots.visitors[0].verdict.kind, 'automated');
   assert.deepEqual(bots.pending, { automated: ['fresh'], mine: [] });
   assert.deepEqual(audienceOf(bots, true).pending, ['fresh']);
@@ -823,7 +946,7 @@ test('takeCensus: a chain of restores folds into the one id never replaced', asy
     ['b', FAR, null, 'c'],
   ]);
   mockServices(t, answers);
-  const census = await takeCensus(ENV, '30d');
+  const census = await takeCensus(ENV, '30d', PAGES);
   assert.deepEqual(
     census.visitors.map((v) => v.id),
     ['a', 'other']
@@ -860,7 +983,9 @@ test('takeCensus: a shared fingerprint with a shared address is one person, and 
     ['twin', PHONE, '1.0.0.40', null],
   ]);
   mockServices(t, answers);
-  const by = new Map((await takeCensus(ENV, '30d')).visitors.map((v) => [v.id, v]));
+  const by = new Map(
+    (await takeCensus(ENV, '30d', PAGES)).visitors.map((v) => [v.id, v])
+  );
   assert.equal(by.has('fresh'), false);
   assert.deepEqual(by.get('kept')?.sameAs, [{ id: 'twin', why: 'fingerprint+address' }]);
   assert.deepEqual(by.get('twin')?.sameAs, [{ id: 'kept', why: 'fingerprint+address' }]);
@@ -885,7 +1010,7 @@ test('takeCensus: behind a VPN, the address WebRTC saw names the place and the n
   ]);
   process.env.NEXT_PUBLIC_POSTHOG_KEY = 'phc_test_token';
   const calls = mockServices(t, answers);
-  const census = await takeCensus(ENV, '30d');
+  const census = await takeCensus(ENV, '30d', PAGES);
   const by = new Map(census.visitors.map((v) => [v.id, v]));
   const tunnel = by.get('tunnel')!;
   assert.deepEqual(tunnel.realIps, [HOME]);
@@ -925,7 +1050,7 @@ test('takeCensus: a forged list of 700 WebRTC addresses costs at most four looku
   ]);
   answers.set(linksSql('30d'), [['tunnel', RELAY, forged, null]]);
   const calls = mockServices(t, answers);
-  const census = await takeCensus(ENV, '30d');
+  const census = await takeCensus(ENV, '30d', PAGES);
   for (const v of census.visitors) assert.equal(v.realIps.length, 4, v.id);
   const asked = calls.proxy.filter((ip) => ip !== RELAY);
   assert.equal(asked.length, 8);
@@ -942,7 +1067,9 @@ test('takeCensus: a Mac’s version comes from its platform version when the bro
     profileRow('mac', null, {}, { platformVersion: '26.4.1' }),
   ]);
   mockServices(t, answers);
-  const by = new Map((await takeCensus(ENV, '30d')).visitors.map((v) => [v.id, v]));
+  const by = new Map(
+    (await takeCensus(ENV, '30d', PAGES)).visitors.map((v) => [v.id, v])
+  );
   assert.equal(by.get('mac')?.osVersion, '26.4.1');
   assert.equal(by.get('old-mac')?.osVersion, '10.15.7');
 });
@@ -954,7 +1081,7 @@ test('saveLabels: a second load inside PostHog’s delay does not send the same 
   const calls = mockServices(t, censusAnswers());
   // The stored labels stay stale between the two loads, as they do for the
   // few minutes PostHog takes to apply a $set.
-  const census = await takeCensus(ENV, '30d');
+  const census = await takeCensus(ENV, '30d', PAGES);
   assert.equal(await saveLabels(census), true);
   assert.equal(await saveLabels(census), true);
   assert.equal(calls.batches.length, 1);
@@ -966,7 +1093,7 @@ test('saveLabels: a second load inside PostHog’s delay does not send the same 
 test('saveLabels: a label that changed since the last send is sent again', async (t) => {
   process.env.NEXT_PUBLIC_POSTHOG_KEY = 'phc_test_token';
   const calls = mockServices(t, censusAnswers());
-  const census = await takeCensus(ENV, '30d');
+  const census = await takeCensus(ENV, '30d', PAGES);
   assert.equal(await saveLabels(census), true);
   const changed = {
     ...census,
@@ -988,7 +1115,7 @@ test('saveLabels: a failed send leaves no memo, so the next load retries', async
   process.env.NEXT_PUBLIC_POSTHOG_KEY = 'phc_test_token';
   t.mock.method(console, 'error', () => {});
   const calls = mockServices(t, censusAnswers(), 500);
-  const census = await takeCensus(ENV, '30d');
+  const census = await takeCensus(ENV, '30d', PAGES);
   assert.equal(await saveLabels(census), false);
   assert.equal(sentKeys().length, 0);
   assert.equal(await saveLabels(census), false);
@@ -1000,7 +1127,7 @@ test('saveLabels: with Redis down it sends as before and logs only the error nam
   const errors: string[] = [];
   t.mock.method(console, 'error', (line: string) => errors.push(line));
   const calls = mockServices(t, censusAnswers());
-  const census = await takeCensus(ENV, '30d');
+  const census = await takeCensus(ENV, '30d', PAGES);
   redis.broken = true;
   assert.equal(await saveLabels(census), true);
   assert.equal(await saveLabels(census), true);
@@ -1145,7 +1272,7 @@ function visitorAnswers(seen: unknown[][]): Answers {
 
 test('fetchVisitor: the six visitor queries carry the id as a value, and visits are built from the events', async (t) => {
   const calls = mockServices(t, visitorAnswers([seenRow({ id: ID, ip: HOME })]));
-  const got = await fetchVisitor(ENV, ID);
+  const got = await fetchVisitor(ENV, ID, PAGES);
   assert.ok(got);
   assert.equal(calls.sql.length, 7);
   calls.sql.forEach((sql, i) =>
@@ -1196,21 +1323,21 @@ test('fetchVisitor: the six visitor queries carry the id as a value, and visits 
 
 test('fetchVisitor: an outdated browser is judged against the clicks of its months, nothing stored', async (t) => {
   mockServices(t, visitorAnswers([seenRow({ ...FLEET, id: ID, zone: 'Europe/London' })]));
-  const got = await fetchVisitor(ENV, ID);
+  const got = await fetchVisitor(ENV, ID, PAGES);
   assert.deepEqual(got?.visitor.verdict, { kind: 'automated', why: 'outdated browser' });
 });
 
 test('fetchVisitor: probably the owner only through a recorded line', async (t) => {
   const answers = visitorAnswers([seenRow({ id: ID, ip: FAR, shared: [FAR] })]);
   mockServices(t, answers);
-  assert.equal((await fetchVisitor(ENV, ID))?.visitor.mine, null);
+  assert.equal((await fetchVisitor(ENV, ID, PAGES))?.visitor.mine, null);
   redis.store.set(ownerKey(FAR), 1);
-  assert.equal((await fetchVisitor(ENV, ID))?.visitor.mine, 'probably you');
+  assert.equal((await fetchVisitor(ENV, ID, PAGES))?.visitor.mine, 'probably you');
 });
 
 test('fetchVisitor: an unknown id is null', async (t) => {
   mockServices(t, visitorAnswers([]));
-  assert.equal(await fetchVisitor(ENV, 'nobody'), null);
+  assert.equal(await fetchVisitor(ENV, 'nobody', PAGES), null);
 });
 
 test('fetchVisitor: a background tab never seen has its visits from the server’s page views', async (t) => {
@@ -1255,7 +1382,7 @@ test('fetchVisitor: a background tab never seen has its visits from the server�
   answers.set(SESSIONS_SQL, []);
   answers.set(RECORDINGS_SQL, []);
   mockServices(t, answers);
-  const got = await fetchVisitor(ENV, ID);
+  const got = await fetchVisitor(ENV, ID, PAGES);
   assert.equal(got?.visitor.script, 'ran');
   assert.deepEqual(got?.visits, [
     {
@@ -1302,7 +1429,7 @@ test('fetchVisitor: a reader whose script was blocked has visits from the server
   answers.set(SESSIONS_SQL, []);
   answers.set(RECORDINGS_SQL, []);
   mockServices(t, answers);
-  const got = await fetchVisitor(ENV, ID);
+  const got = await fetchVisitor(ENV, ID, PAGES);
   assert.equal(got?.visitor.script, 'blocked');
   // Page views 30 minutes or more apart are separate visits.
   assert.deepEqual(got?.visits, [

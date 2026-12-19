@@ -14,7 +14,7 @@ import {
 } from '@/lib/posthog/query';
 import { FOCUS_RING } from '@/lib/styles';
 import type { AnalyticsRange } from '@/lib/validation';
-import type { Visitor } from '@/lib/visitors/census';
+import type { ServerSince, Visitor } from '@/lib/visitors/census';
 import {
   placeOf,
   viewOf,
@@ -253,6 +253,7 @@ export function AnalyticsReport({
   mine,
   data,
   now,
+  serverSince,
   titles,
   posthogUrl,
 }: {
@@ -262,6 +263,8 @@ export function AnalyticsReport({
   data: ReportData;
   /** PostHog's clock from the census, for "2h ago". */
   now: string;
+  /** When the server began counting readers (the census's); null without one. */
+  serverSince: ServerSince | null;
   /** Page path -> what a person would call it (post title, daily date). */
   titles: Map<string, string>;
   posthogUrl: string;
@@ -284,7 +287,11 @@ export function AnalyticsReport({
             mine={mine}
             href={`/dashboard/analytics?range=${range}${mine ? '' : '&me=1'}`}
           />
-          <SeenLine rows={view.value.rows} href={`${VISITORS_PATH}${query}`} />
+          <SeenLine
+            rows={view.value.rows}
+            since={serverSince}
+            href={`${VISITORS_PATH}${query}`}
+          />
         </div>
       )}
       <div

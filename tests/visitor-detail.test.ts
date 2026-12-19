@@ -30,6 +30,8 @@ const {
 
 const ENV = { key: 'phx_detail_test', projectId: '4242' };
 const NOW = '2026-12-19T02:00:00.000000+05:30';
+/** The site's pages (lib/dashboard/page-titles.ts `sitePages`). */
+const PAGES: ReadonlySet<string> = new Set(['/', '/quotes']);
 const ID = '01a28d09-0000-7000-8000-00000000d001';
 const TWIN = '01a28d09-0000-7000-8000-00000000d002';
 
@@ -122,6 +124,7 @@ function seenRow(id: string, ip: string, dayList: string[]): unknown[] {
     'NL',
     // It also sent its facts.
     1,
+    '2026-12-03T10:00:00.000000+05:30',
     NOW,
   ];
 }
@@ -308,7 +311,7 @@ afterEach(() => setRedis(null));
 
 test('visitorDetail: who they are, every property, each source’s place and each address’s owner', async (t) => {
   const calls = mockServices(t, answers());
-  const got = await visitorDetail(ENV, ID, '30d');
+  const got = await visitorDetail(ENV, ID, '30d', PAGES);
   assert.ok(got);
 
   // The id reaches PostHog as a value only.
@@ -453,7 +456,7 @@ test('visitorDetail: an unknown id is null', async (t) => {
   const map = answers();
   map.set(seenSql('one'), []);
   mockServices(t, map);
-  assert.equal(await visitorDetail(ENV, 'nobody', '30d'), null);
+  assert.equal(await visitorDetail(ENV, 'nobody', '30d', PAGES), null);
 });
 
 test('visitorDetail: a failed census costs only the links; a failed owner lookup only its row', async (t) => {
@@ -462,7 +465,7 @@ test('visitorDetail: a failed census costs only the links; a failed owner lookup
   const map = answers();
   map.set(seenSql('30d'), 500);
   mockServices(t, map, () => new Response('down', { status: 503 }));
-  const got = await visitorDetail(ENV, ID, '30d');
+  const got = await visitorDetail(ENV, ID, '30d', PAGES);
   assert.ok(got);
   assert.deepEqual(got.sameAs, []);
   assert.equal(got.visitor.loyalty, 'came-back');
@@ -486,7 +489,7 @@ test('visitorDetail: a forged list of 700 WebRTC addresses costs at most four ow
   const map = answers();
   map.set(profilesSql('one'), [profileRow(ID, forged)]);
   const calls = mockServices(t, map);
-  const got = await visitorDetail(ENV, ID, '30d');
+  const got = await visitorDetail(ENV, ID, '30d', PAGES);
   assert.ok(got);
   assert.equal(calls.rdap.length, 4);
   assert.equal(calls.ptr.length, 4);
@@ -497,5 +500,5 @@ test('visitorDetail: a failed visitor query rejects, as the page’s error line 
   const map = answers();
   map.set(PERSON_SQL, 500);
   mockServices(t, map);
-  await assert.rejects(visitorDetail(ENV, ID, '30d'));
+  await assert.rejects(visitorDetail(ENV, ID, '30d', PAGES));
 });

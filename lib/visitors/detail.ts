@@ -232,20 +232,22 @@ const countOf = (v: unknown): number => (Number.isFinite(Number(v)) ? Number(v) 
  * census over `range`; null when PostHog has no events for the id. A failed
  * query of the visitor's own rejects; a failed census logs one line and
  * leaves the links out; a failed owner lookup leaves its row out. The id
- * reaches PostHog as a query value only.
+ * reaches PostHog as a query value only. `pages` are the site's own
+ * (lib/dashboard/page-titles.ts `sitePages`), null when unread.
  */
 export async function visitorDetail(
   env: PostHogQueryEnv,
   id: string,
-  range: AnalyticsRange
+  range: AnalyticsRange,
+  pages: ReadonlySet<string> | null
 ): Promise<VisitorDetail | null> {
   const values = { id };
   const [found, person, addresses, ja4, census] = await Promise.all([
-    fetchVisitor(env, id),
+    fetchVisitor(env, id, pages),
     runHogQL(env, PERSON_SQL, values),
     runHogQL(env, ADDRESSES_SQL, values),
     runHogQL(env, JA4_SQL, values),
-    takeCensus(env, range).then(
+    takeCensus(env, range, pages).then(
       (value) => ({ ok: true as const, value }),
       (err: unknown) => {
         console.error(
