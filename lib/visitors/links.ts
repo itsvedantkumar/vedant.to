@@ -1,15 +1,12 @@
-// Which visitor ids are one person. Pure.
-// - One browser (certain): the script found its stored id after the cookie was
-//   lost, and named the id the server had just issued (`vid_restored`). The
-//   census folds such a replaced id into the id that survives (`foldRestores`)
-//   before anything is counted, so it is never a visitor of its own.
-// - Probably one person (`linkVisitors`): the same browser fingerprint
-//   (`fp_id`) and either a shared address (as the site or WebRTC saw it) or
-//   the same home or office line. iPhones and iPads of one model share a
-//   fingerprint, so there the shared address is required.
+// Which visitor ids are probably one person (`linkVisitors`). Pure. The same
+// browser fingerprint (`fp_id`) and either a shared address (as the site or
+// WebRTC saw it) or the same home or office line. iPhones and iPads of one
+// model share a fingerprint, so there the shared address is required.
 // Links chain: if a is b and b is c, a is c. The owner's visitors link only to
-// each other, so a forged owner mark cannot pull a stranger into the owner's
-// set or the other way round.
+// each other, so nothing a stranger's browser sends can pull it into the
+// owner's set or the other way round.
+// An id a restore replaced (`vid_restored`) stays a visitor of its own: it
+// saw one page, so it is a quick look and counts nowhere.
 
 export type LinkWhy = 'fingerprint+address' | 'fingerprint+line';
 
@@ -23,8 +20,8 @@ export type LinkNode = {
   fpId: string | null;
   /** An iPhone or iPad: a shared fingerprint there needs a shared address. */
   apple: boolean;
-  /** The owner's own visitor ('you' or 'probably you'). */
-  mine: boolean;
+  /** The owner's own visitor (`visitor_kind` is `you`). */
+  owner: boolean;
   /** Every address seen for it, as the site and as WebRTC saw them. */
   addresses: readonly string[];
   /** The network name when its kind is a home or office line, else null. */
@@ -35,52 +32,6 @@ export type LinkNode = {
 
 /** Per id: the other ids of the same person, nearest first, and the distinct days of the whole set. */
 export type Links = Map<string, { sameAs: SameAs[]; days: number }>;
-
-/**
- * Per id a restore replaced, the id it folds into: `restored` pairs are
- * `[restored id, replaced id]`, `ids` the census's ids newest first. Restores
- * chain (a replaced b, b replaced c: both fold into a), and the surviving id
- * is the newest one in the chain never replaced; when each was (restores that
- * replaced each other), the newest. A pair naming an id outside `ids` folds
- * nothing. Ids that fold nothing are absent.
- */
-export function foldRestores(
-  ids: readonly string[],
-  restored: readonly (readonly [string, string])[]
-): Map<string, string> {
-  const known = new Set(ids);
-  const parent = new Map<string, string>();
-  const root = (id: string): string => {
-    let at = id;
-    while (parent.has(at)) at = parent.get(at)!;
-    if (at !== id) parent.set(id, at);
-    return at;
-  };
-  const replaced = new Set<string>();
-  for (const [kept, gone] of restored) {
-    if (kept === gone || !known.has(kept) || !known.has(gone)) continue;
-    replaced.add(gone);
-    const a = root(kept);
-    const b = root(gone);
-    if (a !== b) parent.set(a, b);
-  }
-
-  const survivor = new Map<string, string>();
-  for (const id of ids) {
-    const group = root(id);
-    const best = survivor.get(group);
-    // `ids` is newest first: the first id never replaced wins, else the first.
-    if (best === undefined || (replaced.has(best) && !replaced.has(id))) {
-      survivor.set(group, id);
-    }
-  }
-  const into = new Map<string, string>();
-  for (const id of ids) {
-    const kept = survivor.get(root(id))!;
-    if (kept !== id) into.set(id, kept);
-  }
-  return into;
-}
 
 /** Indexes of visitors that all link to each other by one shared address, or one line. */
 type Hub = number[];
@@ -103,7 +54,7 @@ export function linkVisitors(nodes: readonly LinkNode[]): Links {
   const hubs = new Map<string, Hub>();
   const hubsOf = nodes.map(() => ({ address: [] as Hub[], line: [] as Hub[] }));
   const join = (i: number, kind: 'address' | 'line', value: string) => {
-    const key = JSON.stringify([nodes[i].fpId, nodes[i].mine, kind, value]);
+    const key = JSON.stringify([nodes[i].fpId, nodes[i].owner, kind, value]);
     let hub = hubs.get(key);
     if (!hub) {
       hub = [];

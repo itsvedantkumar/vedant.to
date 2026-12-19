@@ -1,9 +1,9 @@
 // lib/visitors/labels.ts: the groups a visitor falls in (loyalty, reads, depth),
 // the tag on a row, the words the screens print, and viewOf, which picks the
-// people a page counts and groups them.
+// people a page counts by the label decided at the visit and groups them.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { Visitor } from '@/lib/visitors/census';
+import type { Visitor } from '@/lib/visitors/read';
 import {
   depthOf,
   deviceWords,
@@ -30,6 +30,8 @@ import {
 function visitor(over: Partial<Visitor> = {}): Visitor {
   return {
     id: 'v',
+    kind: 'reader',
+    yourWifi: false,
     firstSeen: '2026-12-01T10:00:00.000000+05:30',
     lastSeen: '2026-12-18T10:00:00.000000+05:30',
     current: true,
@@ -43,10 +45,8 @@ function visitor(over: Partial<Visitor> = {}): Visitor {
     placeRadiusKm: 20,
     countryCode: 'IN',
     country: 'India',
-    geoZone: 'Asia/Kolkata',
     zone: 'Asia/Kolkata',
     deviceType: 'Mobile',
-    device: 'iPhone',
     os: 'iOS',
     osVersion: '18.1',
     browser: 'Mobile Safari',
@@ -54,11 +54,7 @@ function visitor(over: Partial<Visitor> = {}): Visitor {
     language: 'en-IN',
     screenWidth: 390,
     screenHeight: 844,
-    webviewApp: null,
-    traffic: 'Regular',
     script: 'ran',
-    userNavigated: null,
-    sitePage: true,
     serverViews: 0,
     browserEvents: 4,
     postal: null,
@@ -71,27 +67,8 @@ function visitor(over: Partial<Visitor> = {}): Visitor {
     realIp: null,
     via: null,
     sameAs: [],
-    botName: null,
     paths: ['/'],
-    shared: [],
-    stored: {
-      owner: false,
-      kind: null,
-      why: null,
-      mine: null,
-      loyalty: null,
-      reads: null,
-      depth: null,
-      source: null,
-      netName: null,
-      netKind: null,
-      netAsn: null,
-      netOrg: null,
-      script: null,
-    },
     network: { name: 'jio', kind: 'mobile', asn: 'AS64500', org: null },
-    verdict: { kind: 'person', why: '' },
-    mine: null,
     reading: [],
     source: 'direct or apps',
     sourceSite: 'direct',
@@ -113,6 +90,15 @@ function visitor(over: Partial<Visitor> = {}): Visitor {
       fpId: null,
       fpConfidence: null,
       webrtcIps: null,
+    },
+    groups: { loyalty: null, reads: null, depth: null, source: null },
+    window: {
+      views: new Map(),
+      pages: [],
+      scroll: new Map(),
+      visits: new Map(),
+      seconds: new Map(),
+      sources: new Map(),
     },
     ...over,
   };
@@ -163,12 +149,12 @@ test('depth: to the end at 90% for 30 seconds, on a page other than home', () =>
   assert.equal(depthOf([]), 'glance');
 });
 
-test('tag order: you, probably you, regular, came back, none', () => {
-  assert.equal(tagOf(visitor({ mine: 'you', loyalty: 'regular' })), 'you');
+test('tag order: you, your wifi, regular, came back, none', () => {
   assert.equal(
-    tagOf(visitor({ mine: 'probably you', loyalty: 'regular' })),
-    'probably you'
+    tagOf(visitor({ kind: 'you', yourWifi: true, loyalty: 'regular' })),
+    'you'
   );
+  assert.equal(tagOf(visitor({ yourWifi: true, loyalty: 'regular' })), 'your wifi');
   assert.equal(tagOf(visitor({ loyalty: 'regular' })), 'regular');
   assert.equal(tagOf(visitor({ loyalty: 'came-back' })), 'came back');
   assert.equal(tagOf(visitor()), null);
@@ -184,22 +170,20 @@ test('source words: channels in plain words, sites as said', () => {
 });
 
 test('device words', () => {
-  const d = (device: string | null, os: string | null, deviceType: string | null) =>
-    deviceWords(
-      visitor({ device, os, deviceType, screenWidth: null, screenHeight: null })
-    );
-  assert.equal(d('iPhone', 'iOS', 'Mobile'), 'iphone');
-  assert.equal(d('iPad', 'iOS', 'Tablet'), 'ipad');
-  assert.equal(d(null, 'Android', 'Mobile'), 'android phone');
-  assert.equal(d(null, 'Android', 'Tablet'), 'android tablet');
-  assert.equal(d(null, 'Mac OS X', 'Desktop'), 'mac');
-  assert.equal(d(null, 'Windows', 'Desktop'), 'windows pc');
-  assert.equal(d(null, 'Linux', 'Desktop'), 'linux pc');
-  assert.equal(d(null, 'Chrome OS', 'Desktop'), 'chromebook');
-  assert.equal(d(null, 'Plan 9', 'Mobile'), 'phone');
-  assert.equal(d(null, null, 'Tablet'), 'tablet');
-  assert.equal(d(null, null, 'Desktop'), 'computer');
-  assert.equal(d(null, null, null), 'unknown device');
+  const d = (os: string | null, deviceType: string | null) =>
+    deviceWords(visitor({ os, deviceType, screenWidth: null, screenHeight: null }));
+  assert.equal(d('iOS', 'Mobile'), 'iphone');
+  assert.equal(d('iOS', 'Tablet'), 'ipad');
+  assert.equal(d('Android', 'Mobile'), 'android phone');
+  assert.equal(d('Android', 'Tablet'), 'android tablet');
+  assert.equal(d('Mac OS X', 'Desktop'), 'mac');
+  assert.equal(d('Windows', 'Desktop'), 'windows pc');
+  assert.equal(d('Linux', 'Desktop'), 'linux pc');
+  assert.equal(d('Chrome OS', 'Desktop'), 'chromebook');
+  assert.equal(d('Plan 9', 'Mobile'), 'phone');
+  assert.equal(d(null, 'Tablet'), 'tablet');
+  assert.equal(d(null, 'Desktop'), 'computer');
+  assert.equal(d(null, null), 'unknown device');
 });
 
 /** A visitor with the stored device facts `facts` laid over none. */
@@ -230,14 +214,14 @@ test('device words: an iPhone is named by its screen size, either way up', () =>
 });
 
 test('device words: an iPad on iPadOS Safari reports a Mac, but has touch points', () => {
-  const mac = { device: null, os: 'Mac OS X', deviceType: 'Desktop' };
+  const mac = { os: 'Mac OS X', deviceType: 'Desktop' };
   assert.equal(deviceWords(withFacts(mac, { touchPoints: '5' })), 'ipad');
   assert.equal(deviceWords(withFacts(mac, { touchPoints: '1' })), 'mac');
   assert.equal(deviceWords(withFacts(mac, { touchPoints: null })), 'mac');
 });
 
 test('device words: a Mac is named by its chip when the GPU string gives it', () => {
-  const mac = { device: null, os: 'Mac OS X', deviceType: 'Desktop' };
+  const mac = { os: 'Mac OS X', deviceType: 'Desktop' };
   const gpu = (g: string | null) => deviceWords(withFacts(mac, { gpu: g }));
   assert.equal(
     gpu('ANGLE (Apple, ANGLE Metal Renderer: Apple M3 Pro, Unspecified Version)'),
@@ -254,7 +238,6 @@ test('device words: a Mac laptop by its screen, with the chip when the GPU names
   // 1470 × 956 is the 13-inch MacBook Air's default (M2 and later): the
   // owner's own MacBook Air (Mac17,3, Apple M5) reports exactly this.
   const air = {
-    device: null,
     os: 'Mac OS X',
     deviceType: 'Desktop',
     screenWidth: 1470,
@@ -281,7 +264,6 @@ test('device words: a Mac laptop by its screen, with the chip when the GPU names
 
 test('the macOS version from the browser’s own platform version, not the frozen 10.15.7', () => {
   const mac = {
-    device: null,
     os: 'Mac OS X',
     deviceType: 'Desktop',
     osVersion: '10.15.7',
@@ -289,7 +271,7 @@ test('the macOS version from the browser’s own platform version, not the froze
   assert.equal(osVersionOf(withFacts(mac, { platformVersion: '26.4.1' })), '26.4.1');
   assert.equal(osVersionOf(withFacts(mac, { platformVersion: null })), '10.15.7');
   // Windows reports its platform version on another scale: PostHog's stays.
-  const pc = { device: null, os: 'Windows', deviceType: 'Desktop', osVersion: '10' };
+  const pc = { os: 'Windows', deviceType: 'Desktop', osVersion: '10' };
   assert.equal(osVersionOf(withFacts(pc, { platformVersion: '15.0.0' })), '10');
 });
 
@@ -357,7 +339,6 @@ test('uaParts: the same in PostHog’s own words, so the cards count them alike'
 test('device words: a reader whose script was blocked is named from the server’s user agent', () => {
   const v = visitor({
     script: 'blocked',
-    device: null,
     os: 'iOS',
     deviceType: 'Mobile',
     screenWidth: null,
@@ -370,7 +351,7 @@ test('device words: a reader whose script was blocked is named from the server�
 
 test('device words: an Android device is named by the model its browser reports', () => {
   const android = (deviceType: string, model: string | null) =>
-    deviceWords(withFacts({ device: null, os: 'Android', deviceType }, { model }));
+    deviceWords(withFacts({ os: 'Android', deviceType }, { model }));
   assert.equal(android('Mobile', 'Pixel 9'), 'android phone (pixel 9)');
   assert.equal(android('Tablet', 'SM-X710'), 'android tablet (sm-x710)');
   assert.equal(android('Mobile', null), 'android phone');
@@ -594,29 +575,29 @@ const POPULATION = [
   }),
   visitor({
     id: 'me',
+    kind: 'you',
     lastSeen: '2026-12-18T12:00:00+05:30',
-    mine: 'you',
     loyalty: 'regular',
     reads: 'daily',
   }),
-  visitor({ id: 'home', lastSeen: '2026-12-18T08:00:00+05:30', mine: 'probably you' }),
-  visitor({ id: 'bot', verdict: { kind: 'automated', why: 'data centre' } }),
+  visitor({ id: 'me2', kind: 'you', lastSeen: '2026-12-18T08:00:00+05:30' }),
+  visitor({ id: 'bot', kind: 'automated' }),
+  visitor({ id: 'glance', kind: 'quick look', lastSeen: '2026-12-18T07:00:00+05:30' }),
+  visitor({ id: 'glance2', kind: 'quick look', lastSeen: '2026-12-18T06:00:00+05:30' }),
+  visitor({ id: 'new', kind: null }),
   visitor({ id: 'old', current: false }),
-  visitor({
-    id: 'oldbot',
-    current: false,
-    verdict: { kind: 'automated', why: 'data centre' },
-  }),
+  visitor({ id: 'oldbot', current: false, kind: 'automated' }),
+  visitor({ id: 'oldglance', current: false, kind: 'quick look' }),
 ];
 
-test('viewOf: current people only, mine left out, newest first', () => {
+test('viewOf: current readers only, the rest counted as left out, newest first', () => {
   const view = viewOf(POPULATION, { mine: false });
   assert.deepEqual(
     view.rows.map((v) => v.id),
     ['b', 'c', 'a']
   );
   assert.equal(view.total, 3);
-  assert.deepEqual(view.left, { mine: 2, automated: 1 });
+  assert.deepEqual(view.left, { mine: 2, automated: 1, quick: 2, unlabelled: 1 });
   assert.deepEqual(view.groups.loyalty, [
     { dim: 'loyalty', value: 'first-time', label: 'first time', people: 2 },
     { dim: 'loyalty', value: 'regular', label: 'regulars', people: 1 },
@@ -649,13 +630,34 @@ test('viewOf: current people only, mine left out, newest first', () => {
   ]);
 });
 
+// V's wifi hides nobody: only `visitor_kind` decides who counts.
+test('viewOf: a reader on V’s wifi counts as a reader, tagged, never left out', () => {
+  const view = viewOf([visitor({ id: 'neighbour', yourWifi: true })], { mine: false });
+  assert.deepEqual(
+    view.rows.map((v) => [v.id, tagOf(v)]),
+    [['neighbour', 'your wifi']]
+  );
+  assert.deepEqual(view.left, { mine: 0, automated: 0, quick: 0, unlabelled: 0 });
+});
+
+test('viewOf: quick looks are their own list, and `mine` adds nothing to it', () => {
+  for (const mine of [false, true]) {
+    const view = viewOf(POPULATION, { mine, kind: 'quick look' });
+    assert.deepEqual(
+      view.rows.map((v) => v.id),
+      ['glance', 'glance2']
+    );
+    assert.deepEqual(view.left, { mine: 2, automated: 1, quick: 2, unlabelled: 1 });
+  }
+});
+
 test('viewOf: with mine, the owner’s visitors count', () => {
   const view = viewOf(POPULATION, { mine: true });
   assert.deepEqual(
     view.rows.map((v) => v.id),
-    ['me', 'b', 'c', 'a', 'home']
+    ['me', 'b', 'c', 'a', 'me2']
   );
-  assert.deepEqual(view.left, { mine: 2, automated: 1 });
+  assert.deepEqual(view.left, { mine: 2, automated: 1, quick: 2, unlabelled: 1 });
   assert.deepEqual(
     view.groups.reads.map((g) => [g.value, g.people]),
     [

@@ -3,6 +3,7 @@
 // API key from lib/env.ts. The SQL is a set of templates; the only text that
 // varies comes from WINDOWS, looked up by a range checked to be one of its keys,
 // and from the audience's `mine` switch. Ids travel as query values, never as text.
+// The dashboard's reads go through a one-minute memory cache (`cachedHogQL`).
 import { z } from 'zod';
 import { SITE_HOST } from '@/lib/constants';
 import type { AnalyticsRange } from '@/lib/validation';
@@ -52,6 +53,44 @@ export async function runHogQL(
   const parsed = responseSchema.safeParse(await res.json().catch(() => null));
   if (!parsed.success) throw new PostHogQueryError(res.status);
   return parsed.data.results;
+}
+
+const CACHE_MS = 60_000;
+const CACHE_MAX = 64;
+/**
+ * Answers by project, query and values: in flight or settled, for a minute.
+ * Memory only, so no second copy of visitor data rests anywhere.
+ */
+const answers = new Map<string, { at: number; rows: Promise<unknown[][]> }>();
+
+/**
+ * `runHogQL`, sharing one answer for a minute: a reload, or two cards asking
+ * the same, sends one query. Holds the newest 64 answers; a failure is
+ * forgotten at once, so the next ask tries again.
+ */
+export function cachedHogQL(
+  env: PostHogQueryEnv,
+  sql: string,
+  values: Record<string, unknown> = {},
+  timeoutMs = TIMEOUT_MS
+): Promise<unknown[][]> {
+  const key = JSON.stringify([env.projectId, sql, values]);
+  const now = Date.now();
+  const had = answers.get(key);
+  if (had && now - had.at < CACHE_MS) return had.rows;
+  answers.delete(key);
+  const entry = { at: now, rows: runHogQL(env, sql, values, timeoutMs) };
+  answers.set(key, entry);
+  entry.rows.catch(() => {
+    if (answers.get(key) === entry) answers.delete(key);
+  });
+  if (answers.size > CACHE_MAX) answers.delete(answers.keys().next().value!);
+  return entry.rows;
+}
+
+/** Empties `cachedHogQL`'s answers: tests start each case from PostHog. */
+export function clearHogQLCache(): void {
+  answers.clear();
 }
 
 // --- SQL templates -------------------------------------------------------------
@@ -110,7 +149,7 @@ export function windowOf(range: AnalyticsRange): Window {
  * either (`both`), and the bucket a row falls in, counted from its own
  * period's start so both periods line up on the same x.
  */
-function fragments(range: AnalyticsRange, col: string) {
+export function fragments(range: AnalyticsRange, col: string) {
   const { start, length, unit } = windowOf(range);
   const cur = `${col} >= ${start}`;
   const prev = `(${col} >= ${start} - ${length} AND ${col} < now() - ${length})`;
@@ -122,95 +161,21 @@ function fragments(range: AnalyticsRange, col: string) {
 }
 
 const EVENTS = 'timestamp';
-const SESSIONS = '$start_timestamp';
 
 /** SITE_HOST comes from site.config.mjs; quotes are escaped all the same. */
-const SITE_HOST_SQL = `'${SITE_HOST.replace(/[\\']/g, '\\$&')}'`;
+export const SITE_HOST_SQL = `'${SITE_HOST.replace(/[\\']/g, '\\$&')}'`;
 
 /**
- * Whose visits a card counts. People the census labelled on an earlier load are
- * left out by their person properties (automated always, V's own unless `mine`);
- * `pending` are the ids labelled on this load whose properties PostHog does not
- * hold yet. They reach PostHog as the `{pending}` value only.
+ * Whose visits a card counts: readers, by the `visitor_kind` decided at the
+ * visit (lib/visitors/stamp.ts), and V's own only with `mine`.
  */
-export type Audience = { mine: boolean; pending: readonly string[] };
+export type Audience = { mine: boolean };
 
 /** Appended to a WHERE whose table has a `distinct_id` column (events and sessions both do). */
 const keep = ({ mine }: Audience): string =>
-  ` AND distinct_id NOT IN (SELECT distinct_id FROM person_distinct_ids WHERE person.properties.visitor_kind = 'automated'${
-    mine ? '' : ` OR person.properties.visitor_mine IN ('you', 'probably you')`
-  }) AND distinct_id NOT IN {pending}`;
-
-const audienceValues = (audience: Audience) => ({ pending: [...audience.pending] });
-
-/** Visitors and page views in this period, then the same for the period before. */
-export function totalsSql(range: AnalyticsRange, audience: Audience): string {
-  const { cur, prev, both } = fragments(range, EVENTS);
-  return `SELECT uniqIf(distinct_id, ${cur}), countIf(${cur}),
-  uniqIf(distinct_id, ${prev}), countIf(${prev})
-FROM events
-WHERE event = '$pageview' AND ${both}${keep(audience)}`;
-}
-
-/** Visitors and page views per bucket of both periods; `today` and this hour anchor the labels. */
-export function trendSql(range: AnalyticsRange, audience: Audience): string {
-  const { cur, both, bucket } = fragments(range, EVENTS);
-  return `SELECT if(${cur}, 1, 0) AS is_cur, ${bucket} AS i, uniq(distinct_id), count(), toDate(now()), toHour(now())
-FROM events
-WHERE event = '$pageview' AND ${both}${keep(audience)}
-GROUP BY is_cur, i
-ORDER BY is_cur, i
-LIMIT 1000`;
-}
-
-/** Visits and their summed length per bucket of both periods. */
-export function visitsSql(range: AnalyticsRange, audience: Audience): string {
-  const { cur, both, bucket } = fragments(range, SESSIONS);
-  return `SELECT if(${cur}, 1, 0) AS is_cur, ${bucket} AS i, count(), sum($session_duration), toDate(now()), toHour(now())
-FROM sessions
-WHERE ${both}${keep(audience)}
-GROUP BY is_cur, i
-ORDER BY is_cur, i
-LIMIT 1000`;
-}
-
-/** Visits by PostHog's channel and the site they came from; never the site itself. */
-export function sourcesSql(range: AnalyticsRange, audience: Audience): string {
-  const { cur } = fragments(range, SESSIONS);
-  return `SELECT $channel_type AS channel, coalesce($entry_referring_domain, '$direct') AS site, count() AS visits
-FROM sessions
-WHERE ${cur} AND site != ${SITE_HOST_SQL}${keep(audience)}
-GROUP BY channel, site
-ORDER BY visits DESC
-LIMIT 200`;
-}
-
-export function pagesSql(range: AnalyticsRange, audience: Audience): string {
-  const { cur } = fragments(range, EVENTS);
-  return `SELECT properties.$pathname AS path, uniq(distinct_id) AS visitors
-FROM events
-WHERE event = '$pageview' AND ${cur} AND properties.$pathname IS NOT NULL${keep(audience)}
-GROUP BY path
-ORDER BY visitors DESC
-LIMIT 8`;
-}
-
-/**
- * Average furthest scroll per page, 0 to 1. posthog-js reports it for the page
- * just left on the next `$pageview` (in-app navigation) or on `$pageleave`.
- */
-export function readDepthSql(range: AnalyticsRange, audience: Audience): string {
-  const { cur } = fragments(range, EVENTS);
-  return `SELECT properties.$prev_pageview_pathname AS path,
-  avg(toFloat(properties.$prev_pageview_max_scroll_percentage)) AS depth
-FROM events
-WHERE event IN ('$pageview', '$pageleave') AND ${cur}
-  AND properties.$prev_pageview_pathname IS NOT NULL
-  AND properties.$prev_pageview_max_scroll_percentage IS NOT NULL${keep(audience)}
-GROUP BY path
-ORDER BY count() DESC
-LIMIT 1000`;
-}
+  ` AND distinct_id IN (SELECT distinct_id FROM person_distinct_ids WHERE person.properties.visitor_kind IN ('reader'${
+    mine ? ", 'you'" : ''
+  }))`;
 
 /**
  * Page errors, angry clicks and dead clicks. A dead click whose last page
@@ -606,48 +571,9 @@ export function mapProblems(rows: unknown[][]): Problems {
 
 // --- one call per card -----------------------------------------------------------
 
-/** Totals, trend and visits together; one failure fails the card. */
-export async function fetchOverview(
-  env: PostHogQueryEnv,
-  range: AnalyticsRange,
-  audience: Audience
-): Promise<Overview> {
-  const values = audienceValues(audience);
-  const [totals, trend, visits] = await Promise.all([
-    runHogQL(env, totalsSql(range, audience), values),
-    runHogQL(env, trendSql(range, audience), values),
-    runHogQL(env, visitsSql(range, audience), values),
-  ]);
-  return mapOverview(range, totals, trend, visits);
-}
-
+/** Never cached: the card shows the last 30 minutes as they are. */
 export async function fetchLive(env: PostHogQueryEnv, audience: Audience): Promise<Live> {
-  return mapLive(await runHogQL(env, liveSql(audience), audienceValues(audience)));
-}
-
-export async function fetchSources(
-  env: PostHogQueryEnv,
-  range: AnalyticsRange,
-  audience: Audience
-): Promise<Sources> {
-  return mapSources(
-    await runHogQL(env, sourcesSql(range, audience), audienceValues(audience))
-  );
-}
-
-/** Top pages; read depth is extra, so its failure leaves the pages without it. */
-export async function fetchPages(
-  env: PostHogQueryEnv,
-  range: AnalyticsRange,
-  audience: Audience
-): Promise<PageRow[]> {
-  const values = audienceValues(audience);
-  const [pages, depths] = await Promise.allSettled([
-    runHogQL(env, pagesSql(range, audience), values),
-    runHogQL(env, readDepthSql(range, audience), values),
-  ]);
-  if (pages.status === 'rejected') throw pages.reason;
-  return mapPages(pages.value, depths.status === 'fulfilled' ? depths.value : null);
+  return mapLive(await runHogQL(env, liveSql(audience)));
 }
 
 export async function fetchFlow(
@@ -655,7 +581,7 @@ export async function fetchFlow(
   range: AnalyticsRange,
   audience: Audience
 ): Promise<FlowRow[]> {
-  return mapFlow(await runHogQL(env, flowSql(range, audience), audienceValues(audience)));
+  return mapFlow(await cachedHogQL(env, flowSql(range, audience)));
 }
 
 export async function fetchProblems(
@@ -663,7 +589,5 @@ export async function fetchProblems(
   range: AnalyticsRange,
   audience: Audience
 ): Promise<Problems> {
-  return mapProblems(
-    await runHogQL(env, problemsSql(range, audience), audienceValues(audience))
-  );
+  return mapProblems(await cachedHogQL(env, problemsSql(range, audience)));
 }

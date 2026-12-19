@@ -1,10 +1,12 @@
-// Groups, tags and words for visitors. Pure: the census sorts each visitor into
-// loyalty, reads and depth groups with these rules, and the screens print the
-// words. viewOf picks who a page counts: current people, the owner's own
-// visitors only when asked for.
+// Groups, tags and words for visitors. Pure: the read (lib/visitors/read.ts)
+// sorts each visitor into loyalty, reads and depth groups with these rules, and
+// the screens print the words. viewOf picks who a page counts by the label
+// decided at the visit: current readers, the owner's own visitors only when
+// asked for.
 import { CHANNELS, siteLabel, type LabelCount } from '@/lib/posthog/query';
-import type { Depth, Facts, Loyalty, Reading, Visitor } from '@/lib/visitors/census';
+import type { VisitorKind } from '@/lib/visitors/kind.mjs';
 import type { NetworkKind } from '@/lib/visitors/network';
+import type { Depth, Facts, Loyalty, Reading, Visitor } from '@/lib/visitors/read';
 
 export type GroupDim = 'loyalty' | 'reads' | 'depth' | 'network';
 export type Group = { dim: GroupDim; value: string; label: string; people: number };
@@ -16,10 +18,13 @@ export type View = {
   groups: Record<GroupDim, Group[]>;
   /** The five most common network names. */
   networks: LabelCount[];
-  /** Current visitors left out: the owner's (people only) and automated ones. */
-  left: { mine: number; automated: number };
+  /**
+   * Current visitors by the kinds a reader view leaves out, counted whatever
+   * the view: the owner's, automated, quick looks, and ids with no label yet.
+   */
+  left: { mine: number; automated: number; quick: number; unlabelled: number };
 };
-export type Tag = 'you' | 'probably you' | 'regular' | 'came back';
+export type Tag = 'you' | 'your wifi' | 'regular' | 'came back';
 
 const END_DEPTH = 0.9;
 const END_SECONDS = 30;
@@ -89,8 +94,11 @@ export function sourceSiteOf(domain: string | null): string {
 }
 
 /** The one tag on a visitor's row, first match wins; null for none. */
-export function tagOf(visitor: Pick<Visitor, 'mine' | 'loyalty'>): Tag | null {
-  if (visitor.mine) return visitor.mine;
+export function tagOf(
+  visitor: Pick<Visitor, 'kind' | 'yourWifi' | 'loyalty'>
+): Tag | null {
+  if (visitor.kind === 'you') return 'you';
+  if (visitor.yourWifi) return 'your wifi';
   if (visitor.loyalty === 'regular') return 'regular';
   return visitor.loyalty === 'came-back' ? 'came back' : null;
 }
@@ -168,10 +176,7 @@ export const MAC_SCREENS: Readonly<Record<string, string>> = {
   '1470x956': 'macbook air 13',
 };
 
-type DeviceSource = Pick<
-  Visitor,
-  'device' | 'os' | 'deviceType' | 'screenWidth' | 'screenHeight'
-> &
+type DeviceSource = Pick<Visitor, 'os' | 'deviceType' | 'screenWidth' | 'screenHeight'> &
   Partial<Pick<Visitor, 'script' | 'userAgent'>> & {
     facts: Pick<Facts, 'model' | 'gpu' | 'touchPoints'>;
   };
@@ -234,7 +239,6 @@ export function uaWords(ua: string): string {
   const { browser, os, deviceType } = uaParts(ua);
   if (!os && !deviceType) return 'unknown device';
   const device = deviceWords({
-    device: null,
     os,
     deviceType,
     screenWidth: null,
@@ -251,14 +255,12 @@ export function uaWords(ua: string): string {
  * reader whose script was blocked is named from the server's user agent.
  */
 export function deviceWords(visitor: DeviceSource): string {
-  const { device, os, deviceType, facts, screenWidth: w, screenHeight: h } = visitor;
+  const { os, deviceType, facts, screenWidth: w, screenHeight: h } = visitor;
   if (visitor.script === 'blocked' && visitor.userAgent)
     return uaWords(visitor.userAgent);
   const size = w && h ? `${Math.min(w, h)}x${Math.max(w, h)}` : '';
-  if (device === 'iPhone' || (os === 'iOS' && deviceType === 'Mobile')) {
-    return IPHONE_SCREENS[size] ?? 'iphone';
-  }
-  if (device === 'iPad' || (os === 'iOS' && deviceType === 'Tablet')) return 'ipad';
+  if (os === 'iOS' && deviceType === 'Mobile') return IPHONE_SCREENS[size] ?? 'iphone';
+  if (os === 'iOS' && deviceType === 'Tablet') return 'ipad';
   const mac = os === 'Mac OS X' || os === 'macOS';
   // iPadOS Safari reports itself as a Mac; a Mac has no touch screen.
   if (mac && Number(facts.touchPoints) > 1) return 'ipad';
@@ -294,7 +296,7 @@ export function osVersionOf(
   return (mac && visitor.facts.platformVersion) || visitor.osVersion;
 }
 
-/** `real address <ip>` when the census used the address WebRTC saw behind a VPN; else null. */
+/** `real address <ip>` when the visit's network came from the address WebRTC saw behind a VPN; else null. */
 export function realAddressWords(
   visitor: Pick<Visitor, 'realIp' | 'via'>
 ): string | null {
@@ -335,7 +337,7 @@ const cityName = (city: string | null): string | null =>
  * when it has one (it named the right city where PostHog's GeoIP named another
  * 500 km away); else PostHog's, its city only within `CITY_RADIUS_KM`. On
  * mobile data the city is never known: both name the carrier's hub. Behind a
- * VPN whose real address the census found (`via`), PostHog's place is the
+ * VPN whose real address the visit found (`via`), PostHog's place is the
  * VPN's, so only proxycheck's place for the real address counts.
  */
 export function placeOf(visitor: PlaceSource): Place {
@@ -595,23 +597,33 @@ export function dayWords(iso: string): string {
 const inGroup = (v: Visitor, dim: GroupDim): boolean =>
   dim !== 'depth' || v.script !== 'blocked';
 
+const LEFT: Partial<Record<VisitorKind, keyof View['left']>> = {
+  you: 'mine',
+  automated: 'automated',
+  'quick look': 'quick',
+};
+
 /**
- * The people a page counts and their groups. Population: current visitors
- * judged people, the owner's own only with `mine`. The group filter narrows
- * `rows` only; `groups` and `networks` describe the whole population.
+ * The people a page counts and their groups. Population: current visitors of
+ * `kind`, readers when none is asked for, with the owner's own added by
+ * `mine`. The group filter narrows `rows` only; `groups` and `networks`
+ * describe the whole population.
  */
 export function viewOf(
   visitors: readonly Visitor[],
-  opts: { mine: boolean; group?: { dim: GroupDim; value: string } }
+  opts: { mine: boolean; group?: { dim: GroupDim; value: string }; kind?: VisitorKind }
 ): View {
-  const left = { mine: 0, automated: 0 };
+  const left = { mine: 0, automated: 0, quick: 0, unlabelled: 0 };
   const population: Visitor[] = [];
   for (const v of visitors) {
     if (!v.current) continue;
-    if (v.verdict.kind === 'automated') left.automated++;
-    else {
-      if (v.mine) left.mine++;
-      if (opts.mine || v.mine === null) population.push(v);
+    const counted = v.kind === null ? 'unlabelled' : LEFT[v.kind];
+    if (counted) left[counted]++;
+    if (
+      v.kind === (opts.kind ?? 'reader') ||
+      (opts.mine && opts.kind === undefined && v.kind === 'you')
+    ) {
+      population.push(v);
     }
   }
 
