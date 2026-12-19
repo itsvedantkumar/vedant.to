@@ -1,6 +1,7 @@
 import Link from 'next/link';
 import { FOCUS_RING } from '@/lib/styles';
 import { SOCIAL_LINKS } from '@/lib/constants';
+import { ConsentSlot } from '@/components/consent-slot';
 
 const navLinks = [
   { name: 'home', href: '/' },
@@ -120,6 +121,7 @@ export default function SiteLayout({ children }: { children: React.ReactNode }) 
           ))}
         </div>
       </footer>
+      <ConsentSlot />
     </div>
   );
 }

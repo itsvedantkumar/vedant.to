@@ -2,6 +2,7 @@
 import { type NextFetchEvent, NextRequest, NextResponse } from 'next/server';
 import { isAdminHost } from '@/lib/admin/host';
 import { isTrackedPath, shouldInitAnalytics } from '@/lib/analytics';
+import { consentCookie, consentState } from '@/lib/consent';
 import { SESSION_COOKIE, verifySession } from '@/lib/auth/session';
 import { ADMIN_URL } from '@/lib/constants';
 import { DIARY_REFERRER, DIARY_ROBOTS } from '@/lib/diary/headers.mjs';
@@ -335,15 +336,28 @@ function hostnameOf(req: NextRequest): string {
  * for 400 days on every load. Under the same rule the page script starts by
  * (shouldInitAnalytics: production, never a preview), the server's own page
  * view goes to PostHog after the response, so a reader whose browser blocks
- * the script is still counted.
+ * the script is still counted. A reader the consent switch (lib/consent.ts)
+ * must ask first, or who said no, gets neither: only the `consent=ask` cookie
+ * the page script shows the banner by, until they answer.
  */
 function visit(req: NextRequest, event: NextFetchEvent): NextResponse {
+  const hostname = hostnameOf(req);
+  const consent = consentState({
+    mode: process.env.NEXT_PUBLIC_ANALYTICS_CONSENT,
+    country: req.headers.get('x-vercel-ip-country'),
+    cookieHeader: req.headers.get('cookie') ?? '',
+  });
+  if (consent !== 'collect') {
+    const res = NextResponse.next();
+    if (consent === 'ask')
+      res.headers.append('Set-Cookie', consentCookie('ask', hostname));
+    return res;
+  }
   const own = req.cookies.get(VISITOR_COOKIE)?.value;
   const firstLoad = !isVisitorId(own);
   const id = firstLoad
     ? (adoptedId(req.headers.get('cookie') ?? '') ?? newVisitorId())
     : own;
-  const hostname = hostnameOf(req);
   const res = NextResponse.next();
   res.headers.append('Set-Cookie', visitorCookie(id, hostname));
   const env = runtimeEnv();
