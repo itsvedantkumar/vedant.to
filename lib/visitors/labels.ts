@@ -156,20 +156,106 @@ export const IPHONE_SCREENS: Readonly<Record<string, string>> = {
 /** An Apple chip in a WebGL renderer string; Safari says only `Apple GPU`. */
 const APPLE_CHIP = /Apple (M\d+(?: (?:Pro|Max|Ultra))?)/;
 
+/**
+ * Mac laptops by screen size in CSS pixels, as macOS sets it by default.
+ * 1470 × 956 is the 13-inch MacBook Air from M2 on (2560 × 1664 panel,
+ * https://support.apple.com/en-us/122209), seen on the owner's own
+ * MacBook Air (Mac17,3, Apple M5). Apple's tech-spec pages give only each
+ * panel's native resolution, not the size macOS reports, so no other size
+ * is named until one is seen on a known Mac.
+ */
+export const MAC_SCREENS: Readonly<Record<string, string>> = {
+  '1470x956': 'macbook air 13',
+};
+
 type DeviceSource = Pick<
   Visitor,
   'device' | 'os' | 'deviceType' | 'screenWidth' | 'screenHeight'
-> & { facts: Pick<Facts, 'model' | 'gpu' | 'touchPoints'> };
+> &
+  Partial<Pick<Visitor, 'script' | 'userAgent'>> & {
+    facts: Pick<Facts, 'model' | 'gpu' | 'touchPoints'>;
+  };
+
+/** PostHog's own device, system and browser words, as `uaParts` gives them. */
+export type UaParts = {
+  browser: string | null;
+  os: string | null;
+  deviceType: 'Mobile' | 'Tablet' | 'Desktop' | null;
+};
+
+/**
+ * The browser, system and kind of device a user agent names, in PostHog's own
+ * words, so a reader the script never described counts beside the others.
+ * PostHog fills none of them on the server's page views.
+ */
+export function uaParts(ua: string): UaParts {
+  const browser = /\bEdg(?:e|A|iOS)?\//.test(ua)
+    ? 'Microsoft Edge'
+    : /\b(?:Firefox|FxiOS)\//.test(ua)
+      ? 'Firefox'
+      : /\b(?:Chrome|CriOS)\//.test(ua)
+        ? 'Chrome'
+        : /\bVersion\/[\d.]+.*\bSafari\//.test(ua)
+          ? /\b(?:iPhone|iPad|iPod)\b/.test(ua)
+            ? 'Mobile Safari'
+            : 'Safari'
+          : null;
+  if (/\b(?:iPhone|iPod)\b/.test(ua)) return { browser, os: 'iOS', deviceType: 'Mobile' };
+  if (/\biPad\b/.test(ua)) return { browser, os: 'iOS', deviceType: 'Tablet' };
+  if (/\bAndroid\b/.test(ua)) {
+    return {
+      browser,
+      os: 'Android',
+      deviceType: /\bMobile\b/.test(ua) ? 'Mobile' : 'Tablet',
+    };
+  }
+  if (/\bMacintosh\b|\bMac OS X\b/.test(ua)) {
+    return { browser, os: 'Mac OS X', deviceType: 'Desktop' };
+  }
+  if (/\bWindows\b/.test(ua)) return { browser, os: 'Windows', deviceType: 'Desktop' };
+  if (/\bCrOS\b/.test(ua)) return { browser, os: 'Chrome OS', deviceType: 'Desktop' };
+  if (/\bLinux\b|\bX11\b/.test(ua))
+    return { browser, os: 'Linux', deviceType: 'Desktop' };
+  if (/\bMobile\b/.test(ua)) return { browser, os: null, deviceType: 'Mobile' };
+  if (/\bTablet\b/.test(ua)) return { browser, os: null, deviceType: 'Tablet' };
+  return { browser, os: null, deviceType: null };
+}
+
+const BROWSER_WORDS: Record<string, string> = {
+  'Microsoft Edge': 'edge',
+  Firefox: 'firefox',
+  Chrome: 'chrome',
+  Safari: 'safari',
+  'Mobile Safari': 'safari',
+};
+
+/** The device and browser a user agent names: `iphone · safari`, `windows pc · edge`. */
+export function uaWords(ua: string): string {
+  const { browser, os, deviceType } = uaParts(ua);
+  if (!os && !deviceType) return 'unknown device';
+  const device = deviceWords({
+    device: null,
+    os,
+    deviceType,
+    screenWidth: null,
+    screenHeight: null,
+    facts: { model: null, gpu: null, touchPoints: null },
+  });
+  return browser ? `${device} · ${BROWSER_WORDS[browser]}` : device;
+}
 
 /**
  * What kind of device, as precisely as the browser lets on: an iPhone by its
- * screen size, a Mac by its chip when the GPU string names it, an Android
- * device by the model its browser reports.
+ * screen size, a Mac laptop by its screen and chip, a Mac by its chip when the
+ * GPU string names it, an Android device by the model its browser reports. A
+ * reader whose script was blocked is named from the server's user agent.
  */
 export function deviceWords(visitor: DeviceSource): string {
   const { device, os, deviceType, facts, screenWidth: w, screenHeight: h } = visitor;
+  if (visitor.script === 'blocked' && visitor.userAgent)
+    return uaWords(visitor.userAgent);
+  const size = w && h ? `${Math.min(w, h)}x${Math.max(w, h)}` : '';
   if (device === 'iPhone' || (os === 'iOS' && deviceType === 'Mobile')) {
-    const size = w && h ? `${Math.min(w, h)}x${Math.max(w, h)}` : '';
     return IPHONE_SCREENS[size] ?? 'iphone';
   }
   if (device === 'iPad' || (os === 'iOS' && deviceType === 'Tablet')) return 'ipad';
@@ -181,8 +267,11 @@ export function deviceWords(visitor: DeviceSource): string {
     return facts.model ? `${words} (${facts.model.toLowerCase()})` : words;
   }
   if (mac) {
-    const chip = facts.gpu?.match(APPLE_CHIP);
-    return chip ? `mac (${chip[1].toLowerCase()})` : 'mac';
+    const chip = facts.gpu?.match(APPLE_CHIP)?.[1].toLowerCase();
+    const laptop =
+      w && h ? MAC_SCREENS[`${Math.max(w, h)}x${Math.min(w, h)}`] : undefined;
+    if (laptop) return chip ? `${laptop} (${chip})` : laptop;
+    return chip ? `mac (${chip})` : 'mac';
   }
   if (os === 'Windows') return 'windows pc';
   if (os === 'Linux') return 'linux pc';
@@ -194,15 +283,38 @@ export function deviceWords(visitor: DeviceSource): string {
 }
 
 /**
+ * The system version to show: on a Mac, the one the browser's client hints
+ * give (`device_platform_version`), since every Mac browser's user agent
+ * says 10.15.7; else PostHog's.
+ */
+export function osVersionOf(
+  visitor: Pick<Visitor, 'os' | 'osVersion'> & { facts: Pick<Facts, 'platformVersion'> }
+): string | null {
+  const mac = visitor.os === 'Mac OS X' || visitor.os === 'macOS';
+  return (mac && visitor.facts.platformVersion) || visitor.osVersion;
+}
+
+/** `real address <ip>` when the census used the address WebRTC saw behind a VPN; else null. */
+export function realAddressWords(
+  visitor: Pick<Visitor, 'realIp' | 'via'>
+): string | null {
+  return visitor.realIp && visitor.via ? `real address ${visitor.realIp}` : null;
+}
+
+/**
  * PostHog's GeoIP city counts only within this many km. Its own radius is 200
  * to 500 km on Indian mobile data, where its cities matched another database
  * for none of the visitors checked.
  */
 export const CITY_RADIUS_KM = 50;
 
-/** Where a visitor is, as far as it is known: `city` null when it is not. */
+/**
+ * Where a visitor is, as far as it is known: `city` null when it is not.
+ * `roughCity` is the city the address names when `city` holds it back.
+ */
 export type Place = {
   city: string | null;
+  roughCity: string | null;
   region: string | null;
   country: string | null;
   countryCode: string | null;
@@ -211,7 +323,8 @@ export type Place = {
 type PlaceSource = Pick<
   Visitor,
   'city' | 'region' | 'country' | 'countryCode' | 'placeRadiusKm' | 'network'
->;
+> &
+  Partial<Pick<Visitor, 'via'>>;
 
 /** proxycheck's district in brackets dropped: `Example City (Industrial Layout)` → `Example City`. */
 const cityName = (city: string | null): string | null =>
@@ -221,23 +334,37 @@ const cityName = (city: string | null): string | null =>
  * The place a visitor is shown at. proxycheck's place for the latest address
  * when it has one (it named the right city where PostHog's GeoIP named another
  * 500 km away); else PostHog's, its city only within `CITY_RADIUS_KM`. On
- * mobile data the city is never known: both name the carrier's hub.
+ * mobile data the city is never known: both name the carrier's hub. Behind a
+ * VPN whose real address the census found (`via`), PostHog's place is the
+ * VPN's, so only proxycheck's place for the real address counts.
  */
 export function placeOf(visitor: PlaceSource): Place {
   const mobile = visitor.network?.kind === 'mobile';
   const at = visitor.network?.place;
   if (at) {
+    const city = cityName(at.city);
     return {
-      city: mobile ? null : cityName(at.city),
+      city: mobile ? null : city,
+      roughCity: mobile ? city : null,
       region: at.region,
       country: at.country,
       countryCode: at.countryCode,
     };
   }
+  if (visitor.via) {
+    return {
+      city: null,
+      roughCity: null,
+      region: null,
+      country: null,
+      countryCode: null,
+    };
+  }
   const radius = visitor.placeRadiusKm;
-  const near = radius !== null && radius <= CITY_RADIUS_KM;
+  const near = radius !== null && radius <= CITY_RADIUS_KM && !mobile;
   return {
-    city: near && !mobile ? visitor.city : null,
+    city: near ? visitor.city : null,
+    roughCity: near ? null : visitor.city,
     region: visitor.region,
     country: visitor.country,
     countryCode: visitor.countryCode,
@@ -257,14 +384,16 @@ export function homeCountryOf(visitors: readonly PlaceSource[]): string | null {
 }
 
 /**
- * The known city; else `<region>, city unknown`; with `, <cc>` either way when
- * abroad. Without a region, the country; else `somewhere`.
+ * The known city; else `≈ <city>` when the address names a city too rough to
+ * trust; else `<region>, city unknown`; with `, <cc>` each way when abroad.
+ * Without a region, the country; else `somewhere`.
  */
 export function placeWords(visitor: PlaceSource, homeCountry: string | null): string {
-  const { city, region, country, countryCode } = placeOf(visitor);
+  const { city, roughCity, region, country, countryCode } = placeOf(visitor);
   const abroad =
     countryCode && countryCode !== homeCountry ? `, ${countryCode.toLowerCase()}` : '';
   if (city) return `${city.toLowerCase()}${abroad}`;
+  if (roughCity) return `≈ ${roughCity.toLowerCase()}${abroad}`;
   if (region) return `${region.toLowerCase()}, city unknown${abroad}`;
   return country ? country.toLowerCase() : 'somewhere';
 }

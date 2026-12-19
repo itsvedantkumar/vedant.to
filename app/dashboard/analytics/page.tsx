@@ -1,8 +1,10 @@
 // /dashboard/analytics: who visited, what they read, where they came from and
 // how they moved through the site, as a dashboard of cards from PostHog's
-// numbers. The census of visitors comes first: it says who is the owner and
-// who is automated, so every card can leave them out. Each card then asks
-// PostHog on its own, so one failed query costs one card.
+// numbers. The census of visitors says who is the owner and who is automated,
+// so every card can leave them out. The cards start beside it, leaving out
+// only what PostHog's stored labels say; when the census labels anyone the
+// stored copy does not know yet, the cards ask again without them. Each card
+// asks PostHog on its own, so one failed query costs one card.
 import { headers } from 'next/headers';
 import { requireDashboardSession } from '@/lib/dashboard/session';
 import { pageTitles } from '@/lib/dashboard/page-titles';
@@ -10,6 +12,7 @@ import { posthogQueryEnv } from '@/lib/env';
 import { analyticsRangeSchema, includeMineSchema } from '@/lib/validation';
 import {
   POSTHOG_APP_URL,
+  type Audience,
   fetchFlow,
   fetchLive,
   fetchOverview,
@@ -35,8 +38,8 @@ import { RangePicker } from '@/components/dashboard/analytics/range-picker';
 // Numbers are read fresh on every visit, and the nonce CSP needs a per-request render.
 export const dynamic = 'force-dynamic';
 
-// The census (up to 10 s), network lookups (up to 8 s) and the cards (up to
-// 10 s) run one after another in the worst case.
+// The census (up to 10 s), network lookups (up to 8 s) and the cards asked
+// again (up to 10 s) run one after another in the worst case.
 export const maxDuration = 60;
 
 export const metadata = { title: 'analytics' };
@@ -75,6 +78,18 @@ export default async function AnalyticsPage({
     );
   }
 
+  const cards = (audience: Audience) =>
+    Promise.allSettled([
+      fetchOverview(env, range, audience),
+      fetchLive(env, audience),
+      fetchSources(env, range, audience),
+      fetchPages(env, range, audience),
+      fetchFlow(env, range, audience),
+      fetchProblems(env, range, audience),
+    ]);
+  // Never rejects (allSettled): left running when the census makes it stale.
+  const early = cards(audienceOf(null, mine));
+
   let census: Census | null = null;
   let visitors: PromiseSettledResult<Visitor[]>;
   try {
@@ -86,14 +101,7 @@ export default async function AnalyticsPage({
   const audience = audienceOf(census, mine);
 
   const [[overview, live, sources, pages, flow, problems], titles] = await Promise.all([
-    Promise.allSettled([
-      fetchOverview(env, range, audience),
-      fetchLive(env, audience),
-      fetchSources(env, range, audience),
-      fetchPages(env, range, audience),
-      fetchFlow(env, range, audience),
-      fetchProblems(env, range, audience),
-    ]),
+    audience.pending.length > 0 ? cards(audience) : early,
     pageTitles(),
     // Beside the cards: the page is right without it, and it never throws.
     census && saveLabels(census),

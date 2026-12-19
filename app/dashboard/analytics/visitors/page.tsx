@@ -1,5 +1,7 @@
 // /dashboard/analytics/visitors: everyone who came in the range, newest first,
-// a group at a time when one is picked on the analytics page. The owner's own
+// a group at a time when one is picked on the analytics page, and only the
+// readers the server saw, the script reported or who blocked it with `seen`
+// (from the analytics page's reconciliation line). The owner's own
 // visitors are left out unless `me=1`; automated ones always are. Worked out
 // from PostHog on every load (lib/visitors/census.ts), with the labels written
 // back before the page answers.
@@ -16,6 +18,7 @@ import {
   analyticsRangeSchema,
   includeMineSchema,
   visitorGroupSchema,
+  visitorSeenSchema,
 } from '@/lib/validation';
 import { Card, NotConnected } from '@/components/dashboard/analytics/report';
 import { RangePicker } from '@/components/dashboard/analytics/range-picker';
@@ -23,6 +26,7 @@ import { Empty, Failed, MUTED } from '@/components/dashboard/analytics/ui';
 import {
   LINE_LINK,
   LeftOut,
+  SEEN_LISTS,
   VisitorRows,
   counted,
 } from '@/components/dashboard/analytics/visitors';
@@ -44,6 +48,7 @@ export default async function VisitorsPage({
     range?: string | string[];
     me?: string | string[];
     group?: string | string[];
+    seen?: string | string[];
   }>;
 }) {
   await requireDashboardSession(PATH);
@@ -54,13 +59,15 @@ export default async function VisitorsPage({
   const range = analyticsRangeSchema.parse(params.range);
   const mine = includeMineSchema.parse(params.me);
   const group = visitorGroupSchema.parse(params.group);
-  const groupParam = group ? `&group=${group.dim}:${group.value}` : '';
+  const seen = visitorSeenSchema.parse(params.seen);
+  // The group and the list, kept across the range picker and the switch.
+  const narrow = `${group ? `&group=${group.dim}:${group.value}` : ''}${seen ? `&seen=${seen}` : ''}`;
   const me = mine ? '&me=1' : '';
 
   const header = (
     <div className="flex flex-wrap items-center justify-between gap-3">
       <h1 className="font-medium text-2xl tracking-tight">visitors</h1>
-      <RangePicker current={range} extra={`${me}${groupParam}`} />
+      <RangePicker current={range} extra={`${me}${narrow}`} />
     </div>
   );
   const env = posthogQueryEnv();
@@ -90,7 +97,12 @@ export default async function VisitorsPage({
   }
   const [titles] = await Promise.all([pageTitles(), saveLabels(census)]);
   const view = viewOf(census.visitors, { mine, group });
-  const shown = view.rows.slice(0, SHOWN_MAX);
+  const rows = seen ? view.rows.filter(SEEN_LISTS[seen].has) : view.rows;
+  const shown = rows.slice(0, SHOWN_MAX);
+  const showing = [
+    group && groupLabel(group.dim, group.value),
+    seen && SEEN_LISTS[seen].label,
+  ].filter(Boolean);
 
   return (
     <div data-wide>
@@ -98,20 +110,20 @@ export default async function VisitorsPage({
       <LeftOut
         left={view.left}
         mine={mine}
-        href={`${PATH}?range=${range}${mine ? '' : '&me=1'}${groupParam}`}
+        href={`${PATH}?range=${range}${mine ? '' : '&me=1'}${narrow}`}
       />
       <p
-        className={`mb-3 flex flex-wrap items-center gap-x-1 text-sm ${group ? 'min-h-11' : 'pt-1'} ${MUTED}`}
+        className={`mb-3 flex flex-wrap items-center gap-x-1 text-sm ${narrow ? 'min-h-11' : 'pt-1'} ${MUTED}`}
       >
         <span>
           showing{' '}
           <span className="font-medium text-gray-900 dark:text-zinc-100">
-            {group ? groupLabel(group.dim, group.value) : 'everyone'}
+            {showing.length > 0 ? showing.join(', ') : 'everyone'}
           </span>
-          {` · ${counted(view.total, 'visitor')}`}
-          {group && ' ·'}
+          {` · ${counted(rows.length, 'visitor')}`}
+          {narrow && ' ·'}
         </span>
-        {group && (
+        {narrow && (
           <>
             {' '}
             <Link
@@ -136,7 +148,7 @@ export default async function VisitorsPage({
           />
         )}
       </Card>
-      {view.total > SHOWN_MAX && (
+      {rows.length > SHOWN_MAX && (
         <p className={`mt-3 text-sm ${MUTED}`}>
           showing the latest {formatCount(SHOWN_MAX)}.
         </p>

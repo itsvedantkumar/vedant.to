@@ -23,6 +23,8 @@ function head(over: Partial<Head> = {}): Head {
     zone: 'America/New_York',
     geoZone: 'Europe/London',
     traffic: null,
+    script: 'ran',
+    userNavigated: null,
     ...over,
   };
 }
@@ -202,5 +204,55 @@ test('rule 0: a Regular or missing verdict changes nothing', () => {
   assert.deepEqual(
     judge({ ...head(), traffic: 'Regular' }, LINE, 159).why,
     'clock does not match address'
+  );
+});
+
+/** A reader whose browser never ran the page script: the server's page views only. */
+const blocked = (over: Partial<Head> = {}) =>
+  head({
+    script: 'blocked',
+    views: 1,
+    deviceType: null,
+    browser: null,
+    browserVersion: null,
+    zone: null,
+    ...over,
+  });
+
+test('no script from a data centre is automated', () => {
+  assert.deepEqual(judge(blocked({ views: 4, userNavigated: true }), HOSTING, 159), {
+    kind: 'automated',
+    why: 'no script, data centre',
+  });
+});
+
+test('no script, one page view the browser did not say a person asked for, is automated', () => {
+  assert.deepEqual(judge(blocked({ userNavigated: false }), LINE, 159), {
+    kind: 'automated',
+    why: 'no script, one request',
+  });
+});
+
+test('no script is a person otherwise: a navigation a person made, or more than one view', () => {
+  assert.deepEqual(judge(blocked({ userNavigated: true }), LINE, 159), {
+    kind: 'person',
+    why: '',
+  });
+  assert.deepEqual(judge(blocked({ views: 2, userNavigated: false }), LINE, 159), {
+    kind: 'person',
+    why: '',
+  });
+  // Whether a person asked for it is unknown: not enough to call it automated.
+  assert.deepEqual(judge(blocked({ userNavigated: null }), null, 159), {
+    kind: 'person',
+    why: '',
+  });
+  // The browser-only rules never apply: there is no clock or version to read.
+  assert.deepEqual(
+    judge(blocked({ userNavigated: true, traffic: 'Automation' }), RELAY, 159),
+    {
+      kind: 'person',
+      why: '',
+    }
   );
 });

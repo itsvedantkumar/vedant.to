@@ -237,6 +237,20 @@ test('visits and flow read as the plan’s SQL', () => {
   );
 });
 
+// The tap on a redacted line opens its form at once, but PostHog stamps the
+// click a few ms after the page changed and calls it dead. A dead click whose
+// last page change landed 0 to 100 ms before it is the page answering, so it
+// is not counted; one without a page change, or with an older one, still is.
+// Ran against the live project on 2026-12-19: 10 of 191 dead clicks in 90
+// days had the answering shape, 7 had no page change at all.
+test('problems leave out dead clicks the page answered within 100 ms', () => {
+  assert.equal(
+    pinned(problemsSql('30d', OTHERS)),
+    "SELECT countIf(event = '$exception'), countIf(event = '$rageclick'), countIf(event = '$dead_click' AND NOT ifNull(dateDiff('millisecond', properties.$dead_click_last_mutation_timestamp, properties.$dead_click_event_timestamp) BETWEEN 0 AND 100, false)) FROM events WHERE event IN ('$exception', '$rageclick', '$dead_click') AND timestamp >= now() - INTERVAL 30 DAY" +
+      KEEP
+  );
+});
+
 // Each template ends its WHERE with the audience filter, before any GROUP BY.
 test('every card query leaves out automated visitors, and V unless asked', () => {
   const ends: [string, (a: Audience) => string, string][] = [

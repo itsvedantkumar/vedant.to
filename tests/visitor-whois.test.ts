@@ -20,7 +20,12 @@ const { lookupOwner } = await import('@/lib/visitors/whois');
 const DAY = 86_400;
 const NOTHING = { org: null, netName: null, range: null, country: null, hostname: null };
 
-type Call = { url: string; accept: string | null; signal: AbortSignal | null };
+type Call = {
+  url: string;
+  accept: string | null;
+  userAgent: string | null;
+  signal: AbortSignal | null;
+};
 
 /** Stubs fetch: RDAP and DoH requests get `rdap` and `ptr` (a body, or a Response). */
 function answer(t: TestContext, rdap: unknown, ptr: unknown): Call[] {
@@ -30,6 +35,7 @@ function answer(t: TestContext, rdap: unknown, ptr: unknown): Call[] {
     calls.push({
       url,
       accept: new Headers(init.headers).get('accept'),
+      userAgent: new Headers(init.headers).get('user-agent'),
       signal: init.signal ?? null,
     });
     const body = url.startsWith('https://rdap.org/') ? rdap : ptr;
@@ -71,6 +77,8 @@ test('names the owner of an ARIN address and its reverse DNS host, then caches i
     ]
   );
   assert.ok(calls.every((c) => c.signal instanceof AbortSignal));
+  // rdap.org answers 403 to Node fetch's default user agent.
+  assert.ok(calls.every((c) => c.userAgent));
   assert.deepEqual(store.sets, [{ key: 'visitors:whois:8.8.8.8', ex: 30 * DAY }]);
 });
 
