@@ -3,7 +3,11 @@
 // lists block under any prefix; without that key posthog-js keeps its default
 // `/e/` (posthog-core.js `analyticsDefaultEndpoint`), so events go to /mx/e/.
 // next.config.mjs leaves this one path out of its /mx rewrite so it lands here.
+// The request names the site as its origin, as the browser's own would:
+// PostHog sends the replay settings only to an origin the project allows, and
+// to any other, or none, `sessionRecording: false`, which leaves replay off.
 import { NextRequest, NextResponse } from 'next/server';
+import { SITE_URL } from '@/lib/constants';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -27,6 +31,7 @@ export async function GET(_req: NextRequest, { params }: Context): Promise<NextR
   let config: unknown;
   try {
     res = await fetch(`https://us.i.posthog.com/array/${key}/config`, {
+      headers: { Origin: SITE_URL },
       cache: 'no-store',
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });

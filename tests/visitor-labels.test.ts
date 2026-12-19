@@ -686,6 +686,24 @@ test('viewOf: a group filters the rows, not the groups', () => {
   );
 });
 
+test('viewOf: a reader whose script was blocked is in no depth group, only in the others', () => {
+  const rows = [
+    visitor({ id: 'reader', depth: 'part' }),
+    visitor({ id: 'blocked', script: 'blocked', depth: 'glance', reading: [] }),
+  ];
+  const view = viewOf(rows, { mine: false });
+  assert.deepEqual(
+    view.groups.depth.map((g) => [g.value, g.people]),
+    [['part', 1]]
+  );
+  assert.equal(
+    view.groups.loyalty.reduce((n, g) => n + g.people, 0),
+    2
+  );
+  const glance = viewOf(rows, { mine: false, group: { dim: 'depth', value: 'glance' } });
+  assert.deepEqual(glance.rows, []);
+});
+
 test('viewOf: networks are the top five names', () => {
   const rows = ['a', 'b', 'b', 'c', 'd', 'e', 'f', 'f', 'f', ''].map((name, i) =>
     visitor({ id: `n${i}`, network: { name, kind: 'line', asn: null, org: null } })

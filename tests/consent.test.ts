@@ -8,8 +8,12 @@ import {
   CONSENT_EVENT,
   consentCookie,
   consentState,
+  pageConsentState,
   whenConsented,
 } from '@/lib/consent';
+
+/** A visitor id as proxy.ts issues it (lib/visitor-id.ts). */
+const VID = '0193f0c2-7b1e-7c3a-9d4f-1a2b3c4d5e6f';
 
 const COUNTRIES = ['DE', 'FR', 'IE', 'NO', 'IS', 'LI', 'GB', 'CH', 'IN', 'US', null];
 
@@ -96,8 +100,12 @@ test('the answer cookies: ask lasts the session, yes 400 days, no 180; Secure bu
   );
 });
 
-/** A page: its cookie jar as `document.cookie` behaves, and its event target. */
-function page(initial: string) {
+/**
+ * A page: its cookie jar as `document.cookie` behaves (or, `refused`, a
+ * browser that keeps no cookies), its event target, and the page script's
+ * reading of the switch under `eu`.
+ */
+function page(initial: string, { refused = false } = {}) {
   const jar = new Map(
     initial
       .split('; ')
@@ -109,27 +117,84 @@ function page(initial: string) {
       return [...jar].map(([k, v]) => `${k}=${v}`).join('; ');
     },
     set cookie(line: string) {
+      if (refused) return;
       const [pair] = line.split('; ');
       const [k, v] = pair.split('=') as [string, string];
       jar.set(k, v);
     },
   };
-  const read = () =>
-    consentState({ mode: 'eu', country: null, cookieHeader: doc.cookie });
+  const read = () => pageConsentState({ mode: 'eu', cookieHeader: doc.cookie });
   return { doc, target: new EventTarget(), read };
 }
 
 test('analytics start at once for a counted reader and never for one who said no', () => {
   for (const [cookie, runs] of [
-    ['', 1],
+    // The proxy counted this reader: it set the visitor id and asked nothing.
+    [`vid=${VID}`, 1],
+    [`a=1; vid=${VID}; b=2`, 1],
     ['consent=yes', 1],
+    [`consent=yes; vid=${VID}`, 1],
     ['consent=no', 0],
+    [`consent=no; vid=${VID}`, 0],
+    // An id from before the reader was asked does not outrank the question.
+    [`consent=ask; vid=${VID}`, 0],
   ] as const) {
     const { target, read } = page(cookie);
     let started = 0;
     whenConsented(read, target, () => started++);
     target.dispatchEvent(new Event(CONSENT_EVENT));
     assert.equal(started, runs, cookie);
+  }
+});
+
+// Under `eu` the page script starts only on what the proxy left: a visitor id
+// (the reader was counted) or a yes. A load the proxy never saw left neither,
+// and the reader may be one the proxy would have asked.
+for (const [name, cookie, refused] of [
+  // Chrome's speculation rules prerender the page: `sec-purpose: prefetch;prerender`.
+  ['a prerendered first load', '', false],
+  // A browser prefetch (`purpose: prefetch`) the proxy's matcher leaves out.
+  ['a prefetched first load', '', false],
+  // Landed on /dashboard or /auth (no visitor id), then went to / in the app:
+  // the script runs once, and in-app navigation never reaches the proxy.
+  [
+    'an untracked landing, then an in-app visit',
+    'theme=dark; ph_x_posthog=%7B%7D',
+    false,
+  ],
+  // The proxy set the id, but the browser kept no cookie.
+  ['a browser that refuses cookies', '', true],
+] as const) {
+  test(`eu: ${name} is not counted, and no banner is shown`, () => {
+    const { target, read } = page(cookie, { refused });
+    let started = 0;
+    whenConsented(read, target, () => started++);
+    assert.notEqual(read(), 'collect');
+    // Not `ask`: only the proxy, which knows the country, asks (ConsentSlot).
+    assert.notEqual(read(), 'ask');
+    assert.equal(started, 0);
+  });
+}
+
+test('eu: a malformed visitor id counts for nothing', () => {
+  for (const cookie of ['vid=', 'vid=x', `vid=${VID.toUpperCase()}`, `xvid=${VID}`]) {
+    assert.notEqual(
+      pageConsentState({ mode: 'eu', cookieHeader: cookie }),
+      'collect',
+      cookie
+    );
+  }
+});
+
+test('off, unset or any other value never gates the page script', () => {
+  for (const mode of [undefined, '', 'off', 'EU']) {
+    for (const cookieHeader of ['', 'consent=ask', 'consent=no']) {
+      assert.equal(
+        pageConsentState({ mode, cookieHeader }),
+        'collect',
+        `${mode} ${cookieHeader}`
+      );
+    }
   }
 });
 

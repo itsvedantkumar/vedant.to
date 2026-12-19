@@ -473,10 +473,11 @@ export const config = {
       has: [{ type: 'host', value: 'admin\\..+' }],
     },
     // Public pages, for the visitor id (visit()): not build output, APIs,
-    // PostHog's /mx, images or /.well-known, nor any path with a dot, which
-    // is a file (no page route has one), nor a router or browser prefetch.
+    // PostHog's /mx, the social-card images under /og (fetched by link
+    // previews, not read), images or /.well-known, nor any path with a dot,
+    // which is a file (no page route has one), nor a router or browser prefetch.
     {
-      source: '/((?!_next/|api/|mx/|images/|\\.well-known/|.*\\..*).*)',
+      source: '/((?!_next/|api/|mx/|og(?:/|$)|images/|\\.well-known/|.*\\..*).*)',
       missing: [
         { type: 'header', key: 'next-router-prefetch' },
         { type: 'header', key: 'purpose', value: 'prefetch' },

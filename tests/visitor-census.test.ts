@@ -2,7 +2,8 @@
 // the owner, who is probably the owner, who is automated and which of those
 // the stored labels do not know yet; the labels it saves back; and one
 // visitor's page with its visits built from a recorded event list. Fixtures use
-// example.com and documentation addresses only.
+// example.com and invented public addresses only (documentation ranges are
+// refused as not public).
 import { afterEach, beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { stub } from '@/tests/alias-hook.mjs';
@@ -29,11 +30,11 @@ const {
 const ENV = { key: 'phx_test_key_123', projectId: '4242' };
 const NOW = '2026-12-19T02:00:00.000000+05:30';
 
-const HOME = '203.0.113.1';
-const PHONE = '203.0.113.2';
-const RELAY = '203.0.113.3';
-const ODD = '203.0.113.4';
-const FAR = '203.0.113.5';
+const HOME = '1.1.1.1';
+const PHONE = '1.1.1.2';
+const RELAY = '1.1.1.3';
+const ODD = '1.1.1.4';
+const FAR = '1.1.1.5';
 
 /** proxycheck v3 entries by address, in its real shape. */
 const NETS: Record<string, unknown> = {
@@ -99,9 +100,11 @@ type Seen = {
   traffic?: string;
   paths?: string[];
   shared?: string[];
-  /** The server's page views and the browser's other events. */
+  /** The server's page views, the script's page views, leaves and clicks. */
   serverViews?: number;
   browserEvents?: number;
+  /** 1 when the script sent anything else (its facts, from a background tab). */
+  scriptElse?: number;
   serverPaths?: string[];
   os?: string | null;
   deviceType?: string | null;
@@ -112,7 +115,7 @@ type Seen = {
   dayList?: string[];
 };
 
-/** One `seen` row, 46 columns, in the query's order. */
+/** One `seen` row, 47 columns, in the query's order. */
 function seenRow(s: Seen): unknown[] {
   const views = s.views ?? 2;
   const clicks = s.clicks ?? 1;
@@ -162,6 +165,7 @@ function seenRow(s: Seen): unknown[] {
     s.dayList ?? ['2026-12-18'],
     '560002',
     'IN',
+    s.scriptElse ?? 0,
     NOW,
   ];
 }
@@ -603,15 +607,20 @@ test('takeCensus: a reader whose blocker stopped the script is counted from the 
       navigated: 'true',
     }),
     // Opened in a background tab: posthog-js holds `$pageview` until the tab is
-    // seen, but the script ran and sent its facts, so it is not blocked.
+    // seen, but the script ran and sent its facts (`$set`, `visitor_network`),
+    // which the activity columns never see, so it is not blocked.
     seenRow({
       id: 'hidden-tab',
       views: 0,
       clicks: 0,
-      browserEvents: 1,
+      browserEvents: 0,
+      scriptElse: 1,
       serverViews: 2,
       serverPaths: ['/quotes'],
       paths: [],
+      os: null,
+      deviceType: null,
+      browser: null,
       ua: IPHONE_UA,
       navigated: 'true',
     }),
@@ -644,7 +653,14 @@ test('takeCensus: a reader whose blocker stopped the script is counted from the 
   assert.equal(blocked.userAgent, IPHONE_UA);
   assert.deepEqual(blocked.verdict, { kind: 'person', why: '' });
 
-  assert.equal(by.get('hidden-tab')?.script, 'ran');
+  // The script reported no page view: the server's views, paths and device stand.
+  const hidden = by.get('hidden-tab')!;
+  assert.equal(hidden.script, 'ran');
+  assert.equal(hidden.views, 2);
+  assert.deepEqual(hidden.paths, ['/quotes']);
+  assert.equal(hidden.deviceType, 'Mobile');
+  assert.equal(hidden.os, 'iOS');
+  assert.deepEqual(hidden.verdict, { kind: 'person', why: '' });
 
   const script = by.get('script')!;
   assert.equal(script.script, 'ran');
@@ -839,9 +855,9 @@ test('takeCensus: a shared fingerprint with a shared address is one person, and 
   answers.set(linksSql('30d'), [
     // `kept` came back after its cookie was lost and replaced `fresh`.
     ['kept', FAR, null, 'fresh'],
-    ['kept', FAR, '198.51.100.40', null],
+    ['kept', FAR, '1.0.0.40', null],
     // The same fingerprint seen at an address `kept` used.
-    ['twin', PHONE, '198.51.100.40', null],
+    ['twin', PHONE, '1.0.0.40', null],
   ]);
   mockServices(t, answers);
   const by = new Map((await takeCensus(ENV, '30d')).visitors.map((v) => [v.id, v]));
@@ -891,6 +907,29 @@ test('takeCensus: behind a VPN, the address WebRTC saw names the place and the n
   );
   assert.equal(sent?.properties.$set.net_name, 'example broadband');
   assert.equal(sent?.properties.$set.visitor_script, 'ran');
+});
+
+test('takeCensus: a forged list of 700 WebRTC addresses costs at most four lookups per visitor', async (t) => {
+  const forged = Array.from(
+    { length: 700 },
+    (_, i) => `1.2.${Math.floor(i / 250)}.${(i % 250) + 1}`
+  ).join(', ');
+  const answers = censusAnswers();
+  answers.set(seenSql('30d'), [
+    seenRow({ id: 'tunnel', ip: RELAY }),
+    seenRow({ id: 'other', ip: RELAY }),
+  ]);
+  answers.set(profilesSql(), [
+    profileRow('tunnel', null, {}, { webrtc: forged }),
+    profileRow('other', null, {}, { webrtc: forged.split(', ').reverse().join(', ') }),
+  ]);
+  answers.set(linksSql('30d'), [['tunnel', RELAY, forged, null]]);
+  const calls = mockServices(t, answers);
+  const census = await takeCensus(ENV, '30d');
+  for (const v of census.visitors) assert.equal(v.realIps.length, 4, v.id);
+  const asked = calls.proxy.filter((ip) => ip !== RELAY);
+  assert.equal(asked.length, 8);
+  assert.equal(new Set(asked).size, 8);
 });
 
 test('takeCensus: a Mac’s version comes from its platform version when the browser gives it', async (t) => {
@@ -1054,7 +1093,7 @@ const TIMELINE = [
     null,
     null,
     null,
-    '198.51.100.30',
+    '1.0.0.30',
   ],
   [
     '2026-12-18T10:00:00.000000+05:30',
@@ -1144,7 +1183,7 @@ test('fetchVisitor: the six visitor queries carry the id as a value, and visits 
       seconds: 185,
       source: 'search',
       recording: true,
-      webrtcIps: ['198.51.100.30'],
+      webrtcIps: ['1.0.0.30'],
       steps: [
         { kind: 'page', path: '/', seconds: 12.5, depth: 0.4 },
         { kind: 'out', host: 'example.org' },
@@ -1172,6 +1211,63 @@ test('fetchVisitor: probably the owner only through a recorded line', async (t) 
 test('fetchVisitor: an unknown id is null', async (t) => {
   mockServices(t, visitorAnswers([]));
   assert.equal(await fetchVisitor(ENV, 'nobody'), null);
+});
+
+test('fetchVisitor: a background tab never seen has its visits from the server’s page views', async (t) => {
+  const answers = visitorAnswers([
+    seenRow({
+      id: ID,
+      views: 0,
+      clicks: 0,
+      browserEvents: 0,
+      scriptElse: 1,
+      serverViews: 1,
+      serverPaths: ['/quotes'],
+      ua: IPHONE_UA,
+    }),
+  ]);
+  answers.set(TIMELINE_SQL, [
+    [
+      '2026-12-18T10:00:02.000000+05:30',
+      'visitor_network',
+      's9',
+      '/quotes',
+      null,
+      null,
+      null,
+      null,
+      null,
+      FAR,
+    ],
+    [
+      '2026-12-18T10:00:00.000000+05:30',
+      'server_pageview',
+      null,
+      '/quotes',
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+    ],
+  ]);
+  answers.set(SESSIONS_SQL, []);
+  answers.set(RECORDINGS_SQL, []);
+  mockServices(t, answers);
+  const got = await fetchVisitor(ENV, ID);
+  assert.equal(got?.visitor.script, 'ran');
+  assert.deepEqual(got?.visits, [
+    {
+      sessionId: 'server-2026-12-18T10:00:00.000000+05:30',
+      start: '2026-12-18T10:00:00.000000+05:30',
+      seconds: 0,
+      source: '',
+      recording: false,
+      webrtcIps: [],
+      steps: [{ kind: 'page', path: '/quotes', seconds: null, depth: null }],
+    },
+  ]);
 });
 
 test('fetchVisitor: a reader whose script was blocked has visits from the server’s page views', async (t) => {

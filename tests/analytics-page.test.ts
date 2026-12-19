@@ -4,7 +4,8 @@
 // fails, without taking the page down. The owner's own visitors and automated
 // ones are left out unless `?me=1` brings the owner's back.
 // PostHog and proxycheck are a mocked fetch; the Keystatic reader is
-// tests/fakes/reader.ts. Fixtures use documentation addresses only.
+// tests/fakes/reader.ts. Fixtures use invented public addresses only
+// (documentation ranges are refused as not public).
 import { afterEach, beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -125,8 +126,8 @@ function wrapProblems(inner: typeof fetch, problems: string) {
 
 // --- the census's answers --------------------------------------------------------
 
-const LINE = '203.0.113.10';
-const MOBILE = '203.0.113.11';
+const LINE = '1.1.1.10';
+const MOBILE = '1.1.1.11';
 
 function net(provider: string, type: string) {
   return {
@@ -208,6 +209,8 @@ function seenRow(s: Seen): unknown[] {
     ['2026-12-18'],
     null,
     null,
+    // The script sent nothing but its page views, leaves and clicks.
+    0,
     NOW,
   ];
 }
@@ -360,8 +363,8 @@ test('a signed-in load records the owner’s address the platform saw, and a sig
   setRedis(redis);
   // The platform's own header; a client-sent x-forwarded-for is not trusted.
   request.headers = new Headers({
-    'x-vercel-forwarded-for': '203.0.113.77',
-    'x-forwarded-for': '198.51.100.9',
+    'x-vercel-forwarded-for': '1.1.1.77',
+    'x-forwarded-for': '1.0.0.9',
   });
   mockPostHog(t, new Map(censusAnswers('30d')), NETS);
 
@@ -373,7 +376,7 @@ test('a signed-in load records the owner’s address the platform saw, and a sig
   await render('30d');
   assert.deepEqual(
     redis.sets.filter((s) => s.key.startsWith('visitors:owner-ip:')),
-    [{ key: 'visitors:owner-ip:203.0.113.77', ex: 400 * 86_400 }]
+    [{ key: 'visitors:owner-ip:1.1.1.77', ex: 400 * 86_400 }]
   );
 });
 
@@ -384,7 +387,7 @@ test('a Redis failure while recording the owner’s address leaves the page as i
   setRedis(redis);
   const errors: string[] = [];
   t.mock.method(console, 'error', (line: string) => errors.push(line));
-  request.headers = new Headers({ 'x-vercel-forwarded-for': '203.0.113.77' });
+  request.headers = new Headers({ 'x-vercel-forwarded-for': '1.1.1.77' });
   mockPostHog(t, new Map(censusAnswers('30d')), NETS);
   const text = textOf(await render('30d'));
   assert.ok(text.includes('all 7 visitors →'));
@@ -392,7 +395,7 @@ test('a Redis failure while recording the owner’s address leaves the page as i
     errors.includes('analytics: owner address not recorded (Error)'),
     errors.join('\n')
   );
-  assert.ok(errors.every((line) => !line.includes('203.0.113.77')));
+  assert.ok(errors.every((line) => !line.includes('1.1.1.77')));
 });
 
 test('the census’s labels are saved to PostHog in one batch beside the cards', async (t) => {

@@ -221,6 +221,8 @@ const SAVE_MAX = 500;
 const SENT_SECONDS = 7 * 86_400;
 const SENT_WRITES_AT_ONCE = 50;
 const COPY_MAX = 80;
+/** Real addresses kept per visitor; a real browser's WebRTC finds one or two. */
+const REAL_IPS_MAX = 4;
 /** Server page views this far apart start another visit, for a reader without the script. */
 const VISIT_GAP_MS = 30 * 60_000;
 /** Networks that hide the person's own address. */
@@ -282,16 +284,19 @@ const nowOf = (row: unknown[] | undefined): string =>
 
 /**
  * A `seen` row (see `seenSql` for the column order). A reader with server page
- * views and no event at all from the script is `blocked`: its views and paths
- * are the server's, and its device comes from the user agent. Any script event
+ * views and no event at all from the script is `blocked`. Any script event
  * counts, not only `$pageview`: posthog-js holds that until a background tab is
- * seen, while its facts go out at once.
+ * seen, while its facts go out at once. Whenever the script reported no page
+ * view (blocked, or a background tab never seen), the views and paths are the
+ * server's, and the device comes from the user agent.
  */
 function baseOf(row: unknown[]): Base {
   const serverViews = count(row[30]);
-  const blocked = serverViews > 0 && count(row[31]) === 0;
+  const browserEvents = count(row[31]);
+  const blocked = serverViews > 0 && browserEvents === 0 && count(row[45]) === 0;
+  const fromServer = serverViews > 0 && count(row[6]) === 0;
   const userAgent = text(row[40]);
-  const ua = blocked && userAgent ? uaParts(userAgent) : null;
+  const ua = fromServer && userAgent ? uaParts(userAgent) : null;
   const navigated = text(row[41]);
   return {
     id: String(row[0]),
@@ -299,9 +304,9 @@ function baseOf(row: unknown[]): Base {
     lastSeen: String(row[2]),
     current: row[3] === true || Number(row[3]) === 1,
     // The server knows no sessions: at least one visit a day.
-    sessions: blocked ? Math.max(count(row[4]), count(row[5])) : count(row[4]),
+    sessions: fromServer ? Math.max(count(row[4]), count(row[5])) : count(row[4]),
     days: count(row[5]),
-    views: blocked ? serverViews : count(row[6]),
+    views: fromServer ? serverViews : count(row[6]),
     clicks: count(row[7]),
     ip: text(row[8]),
     city: text(row[9]),
@@ -322,11 +327,11 @@ function baseOf(row: unknown[]): Base {
     webviewApp: text(row[24]),
     traffic: text(row[25]),
     botName: text(row[26]),
-    paths: strings(blocked ? row[39] : row[27]),
+    paths: strings(fromServer ? row[39] : row[27]),
     shared: strings(row[28]),
     placeRadiusKm: numberOrNull(row[29]),
     serverViews,
-    browserEvents: count(row[31]),
+    browserEvents,
     edge: {
       city: text(row[32]),
       region: text(row[33]),
@@ -384,10 +389,19 @@ function factsOf(row: unknown[] | undefined): Facts {
   };
 }
 
-/** The public addresses in a `webrtc_ips` value other than `ip`. */
+/**
+ * The first `REAL_IPS_MAX` public addresses in a `webrtc_ips` value other than
+ * `ip`. The browser writes the value through the public token, so a forged
+ * list of hundreds must not become hundreds of lookups.
+ */
 function realIpsOf(webrtcIps: string | null, ip: string | null): string[] {
-  const ips = (webrtcIps ?? '').split(',').map((s) => s.trim());
-  return [...new Set(ips)].filter((a) => a !== ip && isPublicAddress(a));
+  const found = new Set<string>();
+  for (const part of (webrtcIps ?? '').split(',')) {
+    const a = part.trim();
+    if (a !== ip && isPublicAddress(a)) found.add(a);
+    if (found.size === REAL_IPS_MAX) break;
+  }
+  return [...found];
 }
 
 function storedNetwork(stored: Stored): Network | null {
@@ -934,16 +948,16 @@ function serverVisitsOf(timeline: unknown[][]): Visit[] {
  * One visitor's visits, newest first. Per session, events oldest first: a page
  * view opens a page step; a later event naming that page as the one just left
  * fills its time and scroll; outbound clicks and copied text add their steps;
- * `visitor_network` adds the addresses WebRTC saw. A reader whose script was
- * blocked gets its visits from the server's page views instead.
+ * `visitor_network` adds the addresses WebRTC saw. A reader the script sent
+ * no page view for (blocked, or a background tab never seen) gets its visits
+ * from the server's page views instead.
  */
 function visitsOf(
   timeline: unknown[][],
   sessions: unknown[][],
-  recordings: unknown[][],
-  script: Visitor['script']
+  recordings: unknown[][]
 ): Visit[] {
-  if (script === 'blocked') return serverVisitsOf(timeline);
+  if (!timeline.some((row) => row[1] === '$pageview')) return serverVisitsOf(timeline);
   const recorded = new Set(recordings.map((r) => String(r[0])));
   const sessionById = new Map(sessions.map((r) => [String(r[0]), r]));
   const visits = new Map<string, { visit: Visit; open: Step | null; last: string }>();
@@ -1064,7 +1078,7 @@ export async function fetchVisitor(
   );
   return {
     visitor,
-    visits: visitsOf(timeline, sessions, recordings, base.script),
+    visits: visitsOf(timeline, sessions, recordings),
     now: nowOf(row),
   };
 }

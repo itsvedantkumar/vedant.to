@@ -22,8 +22,14 @@ export const OWNER_DAYS = `SELECT properties.$ip, toDate(timestamp) FROM events 
 // blocker that lets an unload beacon through would make them look like one.
 const ACTIVITY = `event IN ('$pageview', '$pageleave', '$autocapture', 'server_pageview') AND ${REAL}`;
 
+// Everything else the script sent: its facts (`$set`, `visitor_network`), a
+// restore, vitals, errors. A background tab sends its facts at once and holds
+// its page view until the tab is seen, so these alone prove the script ran.
+const SCRIPT_ELSE = `SELECT distinct_id FROM events WHERE properties.$lib = 'web' AND event NOT IN ('$pageview', '$pageleave', '$autocapture') AND ${REAL}`;
+
+// A server page view has no session: an empty one is not a visit.
 const SEEN_COLUMNS =
-  'uniq($session_id), uniq(toDate(timestamp)), ' +
+  "uniqIf($session_id, $session_id != ''), uniq(toDate(timestamp)), " +
   "countIf(event = '$pageview'), countIf(event = '$autocapture'), " +
   'argMax(properties.$ip, timestamp), argMax(properties.$geoip_city_name, timestamp), ' +
   'argMax(properties.$geoip_subdivision_1_name, timestamp), ' +
@@ -53,7 +59,8 @@ const SEEN_COLUMNS =
   "argMaxIf(toString(properties.sec_fetch_user), timestamp, event = 'server_pageview'), " +
   'groupUniqArray(400)(toString(toDate(timestamp))), ' +
   'argMax(properties.$geoip_postal_code, timestamp), ' +
-  'argMax(properties.edge_country, timestamp), now()';
+  'argMax(properties.edge_country, timestamp), ' +
+  `toInt(distinct_id IN (${SCRIPT_ELSE})), now()`;
 
 /**
  * One row per visitor seen in the range or the period before it, newest first:
@@ -62,11 +69,14 @@ const SEEN_COLUMNS =
  * browser, browserVersion, language, screenWidth, screenHeight, webviewApp,
  * traffic, botName, paths, shared, radiusKm, serverViews, browserEvents,
  * edgeCity, edgeRegion, edgePostal, edgeLat, edgeLon, lat, lon, serverPaths,
- * userAgent, secFetchUser, dayList, postal, edgeCountry, now]`. `views` and
- * `paths` are the script's page views, `serverViews` and `serverPaths` the
- * server's; `shared` holds up to five addresses the visitor used on a day the
- * owner's browsers used them; `radiusKm` is GeoIP's own accuracy radius for
- * the latest place; `edge*` is where Vercel put the latest server page view;
+ * userAgent, secFetchUser, dayList, postal, edgeCountry, scriptElse, now]`.
+ * `views` and `paths` are the script's page views, `serverViews` and
+ * `serverPaths` the server's; `browserEvents` the script's page views, leaves
+ * and clicks, and `scriptElse` 1 when it sent anything else, ever (its facts
+ * from a background tab never seen); `shared` holds up to five addresses the
+ * visitor used on a day the owner's browsers used them; `radiusKm` is GeoIP's
+ * own accuracy radius for the latest place; `edge*` is where Vercel put the
+ * latest server page view;
  * `userAgent` and `secFetchUser` (`'true'` when the browser said a person
  * asked for the page) come from the server's page views only; `dayList` is
  * up to 400 of the days seen. A latest value skips events that lack it.

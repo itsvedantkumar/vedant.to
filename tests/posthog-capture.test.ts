@@ -352,6 +352,48 @@ test('one address sends at most 120 page views an hour', async (t) => {
   assert.equal(calls.length, 121);
 });
 
+test('an IPv6 sender is counted by its /64, which one connection usually owns whole', async (t) => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
+  const store = countingRedis();
+  setRedis(store);
+  const calls = mockFetch(t, () => Response.json({ status: 'Ok' }));
+  // Every address a sender can pick inside its /64, however it is written.
+  const inside = [
+    '2001:db8:aa:bb::1',
+    '2001:db8:aa:bb:ffff:ffff:ffff:ffff',
+    '2001:0DB8:00aa:00bb:1:2:3:4',
+    '2001:db8:aa:bb:0:0:0:9',
+  ];
+  for (let i = 0; i < 122; i++) {
+    await pageview({
+      ...VERCEL,
+      'x-vercel-forwarded-for': inside[i % inside.length],
+      'user-agent': CHROME,
+    });
+  }
+  assert.equal(calls.length, 120);
+  const hour = new Date().toISOString().slice(0, 13);
+  assert.deepEqual(
+    [...store.counts.keys()],
+    [`visitors:spv:2001:db8:aa:bb::/64:${hour}`]
+  );
+  // The next /64 has its own count, and so does `::`-compressed `2001:db8::`.
+  for (const ip of ['2001:db8:aa:bc::1', '2001:db8::1', '::ffff:203.0.113.9']) {
+    await pageview({ ...VERCEL, 'x-vercel-forwarded-for': ip, 'user-agent': CHROME });
+  }
+  assert.equal(calls.length, 123);
+  assert.deepEqual([...store.counts.keys()].slice(1), [
+    `visitors:spv:2001:db8:aa:bc::/64:${hour}`,
+    `visitors:spv:2001:db8:0:0::/64:${hour}`,
+    `visitors:spv:203.0.113.9:${hour}`,
+  ]);
+  // The event itself still carries the full address.
+  assert.equal(
+    JSON.parse(String(calls[0].init.body)).batch[0].properties.$ip,
+    '2001:db8:aa:bb::1'
+  );
+});
+
 test('a failing or slow Redis does not stop the page view', async (t) => {
   process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
   const calls = mockFetch(t, () => Response.json({ status: 'Ok' }));

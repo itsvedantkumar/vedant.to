@@ -563,7 +563,7 @@ test('a sign-in anywhere else sets no owner cookie', async () => {
   }
 });
 
-const OWNER_IP = '203.0.113.60';
+const OWNER_IP = '1.1.1.60';
 
 /** The owner addresses written to Redis, with their expiry, while `set` is watched. */
 const ownerWrites = (set: { mock: { calls: { arguments: unknown[] }[] } }) =>

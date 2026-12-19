@@ -143,6 +143,35 @@ test('the owner’s visitors link only to each other by fingerprint', () => {
   assert.deepEqual(sameAsOf(links, 'guest'), []);
 });
 
+test('800 ids on one fingerprint and one address link in under a second', () => {
+  const nodes = Array.from({ length: 800 }, (_, i) =>
+    node(`id-${i}`, {
+      fpId: 'fp1',
+      addresses: ['203.0.113.1'],
+      line: 'example broadband',
+      days: [`2026-12-${String((i % 28) + 1).padStart(2, '0')}`],
+    })
+  );
+  const started = performance.now();
+  const links = linkVisitors(nodes);
+  const ms = performance.now() - started;
+  assert.ok(ms < 1000, `took ${Math.round(ms)} ms`);
+  assert.equal(links.size, 800);
+  for (const id of ['id-0', 'id-799']) {
+    const { sameAs, days } = links.get(id)!;
+    assert.equal(sameAs.length, 799, id);
+    assert.ok(sameAs.every((s) => s.why === 'fingerprint+address'));
+    assert.equal(days, 28);
+  }
+  assert.deepEqual(
+    links
+      .get('id-5')!
+      .sameAs.slice(0, 3)
+      .map((s) => s.id),
+    ['id-0', 'id-1', 'id-2']
+  );
+});
+
 test('an unlinked visitor keeps its own days', () => {
   const links = linkVisitors([node('solo', { days: ['2026-12-01', '2026-12-02'] })]);
   assert.deepEqual(links.get('solo'), { sameAs: [], days: 2 });

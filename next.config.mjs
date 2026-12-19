@@ -51,6 +51,29 @@ const PERMISSIONS_POLICY =
 const DIARY_PERMISSIONS_POLICY =
   'camera=(self), microphone=(self), geolocation=(), interest-cohort=(), browsing-topics=(), payment=(), usb=()';
 
+// Every path posthog-js (1.456.2) sends to on the API host, beyond the
+// /static/ scripts, as a path-to-regexp pattern. In node_modules/posthog-js/lib/src
+// (and @posthog/browser-common/dist, its shared code):
+// - `e/`: events, exceptions, web vitals, heatmaps and dead clicks
+//   (posthog-core.js:361, sent at :1794; entrypoints/exception-autocapture.js:258
+//   and extensions/web-vitals/index.js:114 capture through it);
+// - `i/v0/e/`: the events endpoint PostHog's remote config names
+//   (posthog-core.js:1168), kept should that config ever reach the script
+//   unfiltered;
+// - `flags/`: feature flags (@posthog/browser-common feature-flags.js:1081);
+// - `s/`: session replay (extensions/replay/external/lazy-loaded-session-recorder.js:115,
+//   sent at :2386);
+// - `i/v1/logs`: console logs, when the remote config turns them on
+//   (@posthog/browser-common logs.js:393, :449);
+// - `i/v1/metrics`: the SDK's metrics (posthog-metrics.js:24, sent at :231);
+// - `array/<token>/config.js`: the config script, for site apps
+//   (entrypoints/external-scripts-loader.js:175).
+// Not forwarded: surveys, early access, product tours, web experiments,
+// conversations and site apps (all under /api/), which this site turns off or
+// never enables.
+const POSTHOG_PATHS =
+  'e/|i/v0/e/|flags/|s/|i/v1/logs|i/v1/metrics|array/[^/]+/config\\.js';
+
 // Production only: a local `next start` over http must not pin localhost to https.
 const HSTS = isProd
   ? [
@@ -114,7 +137,9 @@ export default {
   // PostHog reverse proxy. instrumentation-client.ts sends to /mx, which lands
   // here and is forwarded server-side, so the browser only ever talks to this
   // origin: connect-src 'self' covers it. A short prefix of our own, because
-  // tracker lists name PostHog's usual /ingest paths.
+  // tracker lists name PostHog's usual /ingest paths. Only the paths
+  // posthog-js sends to are forwarded (POSTHOG_PATHS); anything else under
+  // /mx, such as PostHog's own /api, is a 404 here, not an open relay.
   skipTrailingSlashRedirect: true,
   async rewrites() {
     return {
@@ -139,10 +164,10 @@ export default {
           missing: OWN_HEADER_HOSTS,
         },
         {
-          // All but the remote config, which app/mx/array/[token]/config
+          // Not the remote config's JSON, which app/mx/array/[token]/config
           // serves: these rewrites are tried before dynamic routes, so the
-          // route is only reached when this one leaves its path alone.
-          source: '/mx/:path((?!array/[^/]+/config/?$).*)',
+          // route is only reached when no rewrite takes its path.
+          source: `/mx/:path(${POSTHOG_PATHS})`,
           destination: 'https://us.i.posthog.com/:path',
           missing: OWN_HEADER_HOSTS,
         },

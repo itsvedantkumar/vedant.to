@@ -77,6 +77,8 @@ export type VisitorDetail = {
 };
 
 const OWNERS_AT_ONCE = 3;
+/** Each owner is two requests (RDAP and reverse DNS): a forged address list stays cheap. */
+const OWNERS_MAX = 4;
 const VALUE_MAX = 500;
 
 const DISPLAY: readonly string[] = [
@@ -200,12 +202,15 @@ function placesOf(v: Visitor): PlaceReport[] {
   ].filter((p): p is PlaceReport => p !== null);
 }
 
-/** Owners of the latest and real addresses, three lookups at a time; owners nothing is known of are left out. */
+/**
+ * Owners of the latest address and the real ones, at most `OWNERS_MAX`, three
+ * lookups at a time; owners nothing is known of are left out.
+ */
 async function ownersOf(v: Visitor): Promise<OwnerReport[]> {
   const wanted = [
     ...(v.ip ? [{ ip: v.ip, real: false }] : []),
     ...v.realIps.filter((ip) => ip !== v.ip).map((ip) => ({ ip, real: true })),
-  ];
+  ].slice(0, OWNERS_MAX);
   const found: OwnerReport[] = [];
   for (let i = 0; i < wanted.length; i += OWNERS_AT_ONCE) {
     const batch = wanted.slice(i, i + OWNERS_AT_ONCE);

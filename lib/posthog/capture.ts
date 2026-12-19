@@ -71,7 +71,7 @@ const PAGEVIEW_TIMEOUT_MS = 2000;
 const NOT_A_READER =
   /bot|crawl|spider|headless|curl|wget|python|scrapy|httpclient|preview|facebookexternalhit|whatsapp/i;
 
-/** Page views one address may send in a UTC hour; past it, a flood, not a reader. */
+/** Page views one address (an IPv6 /64) may send in a UTC hour; past it, a flood, not a reader. */
 const HOURLY_CAP = 120;
 // @upstash/redis has no timeout of its own and retries: a slow Redis must not
 // hold the proxy's background work past this.
@@ -111,6 +111,26 @@ function referrerOf(referer: string | null): [string, string] {
   }
 }
 
+/**
+ * Who `ip` counts as against the cap: an IPv4 address itself; an IPv6 one by
+ * its /64, since a single connection is handed a whole /64 and may send from
+ * any address in it. An IPv4-mapped IPv6 address counts as its IPv4 one.
+ */
+function capHolder(ip: string): string {
+  if (!ip.includes(':')) return ip;
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
+  if (mapped) return mapped[1];
+  const [head, tail] = ip.split('::');
+  const left = head ? head.split(':') : [];
+  const right = tail ? tail.split(':') : [];
+  // `::` stands for as many zero groups as the eight need; none for a malformed one.
+  const zeros = Math.max(0, 8 - left.length - right.length);
+  const groups =
+    tail === undefined ? left : [...left, ...Array<string>(zeros).fill('0'), ...right];
+  const prefix = groups.slice(0, 4).map((group) => parseInt(group, 16).toString(16));
+  return `${prefix.join(':')}::/64`;
+}
+
 type CapStore = {
   incr(key: string): Promise<number>;
   expire(key: string, seconds: number): Promise<unknown>;
@@ -124,7 +144,7 @@ type CapStore = {
 async function underCap(ip: string): Promise<boolean> {
   const store = redis as CapStore | null;
   if (!store) return true;
-  const key = `visitors:spv:${ip}:${new Date().toISOString().slice(0, 13)}`;
+  const key = `visitors:spv:${capHolder(ip)}:${new Date().toISOString().slice(0, 13)}`;
   const timeout = Promise.withResolvers<'timeout'>();
   const timer = setTimeout(() => timeout.resolve('timeout'), CAP_WAIT_MS);
   try {

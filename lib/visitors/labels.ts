@@ -584,6 +584,13 @@ export function whenWords(iso: string, now: string): string {
 }
 
 /**
+ * Only the script measures reading: a reader whose script was blocked has no
+ * depth, so it is in no depth group (it would read as `a glance`).
+ */
+const inGroup = (v: Visitor, dim: GroupDim): boolean =>
+  dim !== 'depth' || v.script !== 'blocked';
+
+/**
  * The people a page counts and their groups. Population: current visitors
  * judged people, the owner's own only with `mine`. The group filter narrows
  * `rows` only; `groups` and `networks` describe the whole population.
@@ -607,6 +614,7 @@ export function viewOf(
   for (const dim of ['loyalty', 'reads', 'depth', 'network'] as const) {
     const people = new Map<string, number>();
     for (const v of population) {
+      if (!inGroup(v, dim)) continue;
       const value = valueOf(v, dim);
       people.set(value, (people.get(value) ?? 0) + 1);
     }
@@ -636,7 +644,9 @@ export function viewOf(
 
   const { group } = opts;
   const rows = population
-    .filter((v) => !group || valueOf(v, group.dim) === group.value)
+    .filter(
+      (v) => !group || (inGroup(v, group.dim) && valueOf(v, group.dim) === group.value)
+    )
     .sort((a, b) => Date.parse(b.lastSeen) - Date.parse(a.lastSeen));
   return { rows, total: rows.length, groups, networks, left };
 }

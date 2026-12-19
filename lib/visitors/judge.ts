@@ -18,12 +18,12 @@ export type Verdict = {
 export type Head = {
   /** `$autocapture` events, all-time. */
   clicks: number;
-  /** Page views, all-time: the script's, or the server's when the script was blocked. */
+  /** Page views, all-time: the script's, or the server's when the script reported none. */
   views: number;
   /**
-   * `blocked`: the server saw page views and the script sent none (a blocker
-   * or no JavaScript). Other stray browser events do not count: a blocker can
-   * let an unload beacon through.
+   * `blocked`: the server saw page views and the script sent nothing at all
+   * (a blocker or no JavaScript). Its facts alone, from a background tab never
+   * seen, mean it ran.
    */
   script: 'ran' | 'blocked';
   /**

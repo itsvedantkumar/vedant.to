@@ -104,6 +104,13 @@ test('matcher runs on the admin paths and on public pages, never on assets, APIs
   ]) {
     assert.equal(matches(url), false, url);
   }
+  // Social-card images (app/og) are fetched by link previews, not read.
+  for (const url of ['/og', '/og/', '/og/blog/some-post']) {
+    assert.equal(matches(url), false, url);
+  }
+  for (const url of ['/ogre', '/blog/og', '/og-x']) {
+    assert.equal(matches(url), true, url);
+  }
   // A router or browser prefetch is not a reader on the page.
   assert.equal(matches('/blog', { 'next-router-prefetch': '1' }), false);
   assert.equal(matches('/blog', { purpose: 'prefetch' }), false);

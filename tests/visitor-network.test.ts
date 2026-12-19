@@ -1,7 +1,8 @@
 // lib/visitors/network.ts: which addresses may be looked up, the proxycheck v3
 // answer turned into a network, the 30-day cache, the per-load and per-day
 // allowance, and failures that leave the cached part. Entries copy the shape of
-// real proxycheck answers under documentation addresses.
+// real proxycheck answers under public addresses (the documentation ranges are
+// refused as not public).
 import { afterEach, beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { stub } from '@/tests/alias-hook.mjs';
@@ -11,7 +12,7 @@ import { VisitorRedis } from '@/tests/helpers/fake-visitor-redis';
 stub('@/lib/redis', '@/tests/fakes/redis');
 // Dynamic: the stub has to be in place before lib/visitors/network loads.
 
-const { lookupNetworks } = await import('@/lib/visitors/network');
+const { isPublicAddress, lookupNetworks } = await import('@/lib/visitors/network');
 
 const KEY = 'pc-test-key-123';
 
@@ -53,11 +54,11 @@ function entry(
   };
 }
 
-const RELAY = '203.0.113.10';
-const SERVER = '203.0.113.20';
-const LINE = '203.0.113.30';
-const PHONE = '203.0.113.40';
-const PROXY = '203.0.113.50';
+const RELAY = '1.1.1.10';
+const SERVER = '1.1.1.20';
+const LINE = '1.1.1.30';
+const PHONE = '1.1.1.40';
+const PROXY = '1.1.1.50';
 
 const ENTRIES: Record<string, Entry> = {
   [RELAY]: entry('Akamai Technologies, Inc.', 'Hosting', {
@@ -183,7 +184,7 @@ test('without a key the keyless form is used', async (t) => {
 const many = (n: number, from = 0) =>
   Array.from({ length: n }, (_, i) => {
     const k = from + i;
-    return `198.51.${100 + Math.floor(k / 250)}.${(k % 250) + 1}`;
+    return `1.0.${Math.floor(k / 250)}.${(k % 250) + 1}`;
   });
 
 test('150 misses make two requests, of 100 and 50, one after the other', async (t) => {
@@ -285,19 +286,53 @@ test('non-addresses, private, loopback and zoned addresses never leave', async (
     '::1',
     'fe80::1',
     'fc00::1',
-    '2001:db8::1%2F..',
+    '2606:4700::1%2F..',
     'fe80::1%eth0',
-    '203.0.113.1/x',
+    '1.1.1.1/x',
     '',
   ];
   assert.equal((await lookupNetworks(hostile)).size, 0);
   assert.equal(urls.length, 0);
   assert.equal(fake.keys.length, 0);
 
-  await lookupNetworks(['2001:db8::1', '2001:db8::1%2F..', 'fe80::1%eth0']);
+  await lookupNetworks(['2606:4700::1', '2606:4700::1%2F..', 'fe80::1%eth0']);
   assert.equal(urls.length, 1);
-  assert.deepEqual(asked, [['2001:db8::1']]);
+  assert.deepEqual(asked, [['2606:4700::1']]);
   assert.ok(fake.keys.every((k) => !k.includes('%')));
+});
+
+test('documentation, benchmarking, shared, multicast and reserved ranges never leave', async (t) => {
+  const { urls } = mockProxycheck(t);
+  const reserved = [
+    '192.0.2.1',
+    '198.51.100.7',
+    '203.0.113.255',
+    '198.18.0.1',
+    '198.19.255.255',
+    '224.0.0.251',
+    '239.255.255.250',
+    '240.0.0.1',
+    '255.255.255.255',
+    '100.64.0.1',
+    '100.127.255.255',
+    '2001:db8::1',
+    '64:ff9b::808:808',
+    '2002:c000:204::1',
+    'ff02::1',
+  ];
+  for (const ip of reserved) assert.equal(isPublicAddress(ip), false, ip);
+  assert.equal((await lookupNetworks(reserved)).size, 0);
+  assert.equal(urls.length, 0);
+  // Just outside each range is public.
+  for (const ip of [
+    '192.0.3.1',
+    '198.20.0.1',
+    '100.128.0.1',
+    '223.255.255.255',
+    '2606:4700::1',
+  ]) {
+    assert.equal(isPublicAddress(ip), true, ip);
+  }
 });
 
 test('an odd entry is skipped and the rest are kept', async (t) => {
