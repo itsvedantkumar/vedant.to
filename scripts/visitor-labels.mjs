@@ -25,7 +25,8 @@
 // `visitor_script`. Nothing is deleted, and a person already right gets nothing,
 // so a second run sends nothing (once PostHog has taken the first, a few
 // minutes). Run it through the secrets catalog with POSTHOG_PERSONAL_API_KEY
-// mapped to the personal key. Ids are printed cut to 8 characters.
+// mapped to the personal key. Ids are printed as their last 8 characters: the
+// first 8 of a UUIDv7 are its time, shared by ids made within a minute.
 
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -391,7 +392,7 @@ export async function main(args, io = {}) {
   const owners = differ.filter((v) => v.stored === 'you' || v.kind === 'you');
   const others = differ.filter((v) => v.stored !== 'you' && v.kind !== 'you');
   for (const v of [...owners, ...others.slice(0, LISTED)]) {
-    log(`  ${v.id.slice(0, 8)}  ${v.stored} → ${v.kind} (${v.why})`);
+    log(`  …${v.id.slice(-8)}  ${v.stored} → ${v.kind} (${v.why})`);
   }
   if (others.length > LISTED) log(`  … ${others.length - LISTED} more`);
 

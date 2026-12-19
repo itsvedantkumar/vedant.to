@@ -34,8 +34,9 @@ type SetEvent = {
 type Body = { api_key?: string; batch?: SetEvent[]; query?: { query: string } };
 type Call = { method: string; url: string; auth: string | null; body: Body | undefined };
 
-/** An id long enough that printing it whole would show. */
-const idOf = (n: number | string) => `${String(n).padStart(8, '0')}-feedface-1234-5678`;
+/** Ids made in the same minute, as UUIDv7s are: only their ends tell them apart. */
+const idOf = (n: number | string) =>
+  `01a28d7c-feed-7ace-1234-5678${String(n).padStart(8, '0')}`;
 
 /** Evidence of one id: some activity, nothing else, unless said. */
 function seen(fields: Evidence = {}): Evidence {
@@ -220,7 +221,7 @@ test('a dry run prints stored against recounted and what the dashboard should sh
   assert.match(text, /^person\s+2\s+0$/m);
   assert.match(text, /^\(none\)\s+2\s+0$/m);
   assert.match(text, /differ: 4 of 5 ids/);
-  assert.match(text, /00000004\s+\(none\) → you \(legacy flag\)/);
+  assert.match(text, /…00000004\s+\(none\) → you \(legacy flag\)/);
   assert.match(text, /90d: 1 readers · 1 quick looks · 1 automated · 1 yours/);
   assert.match(text, /dry run/i);
   // Ids are cut to 8 characters, the key never printed.
