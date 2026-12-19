@@ -17,12 +17,24 @@ import { setRedis } from '@/tests/fakes/redis';
 // labels never reach proxycheck.
 stub('@upstash/ratelimit', '@/tests/fakes/ratelimit');
 stub('@/lib/redis', '@/tests/fakes/redis');
+/** The session epoch Redis holds; null reads as 0, 'down' fails the read. */
+let epoch: number | null | 'down' = null;
+/** Keys written with `set`, in order. */
+const written: string[] = [];
 setRedis({
   incr: async () => 1,
   incrby: async () => 1_000_000,
   expire: async () => 1,
+  get: async (key: string) => {
+    if (key !== 'ks:session:epoch') return null;
+    if (epoch === 'down') throw new Error('redis down');
+    return epoch;
+  },
   mget: async (...keys: string[]) => keys.map(() => null),
-  set: async () => 'OK',
+  set: async (key: string) => {
+    written.push(key);
+    return 'OK';
+  },
 });
 
 const SECRET = 'test-session-secret-at-least-32-chars!!';
@@ -33,8 +45,9 @@ process.env.KEYSTATIC_SESSION_SECRET = SECRET;
 const { proxy: runProxy, config } = await import('@/proxy');
 const { NextRequest } = await import('next/server');
 const { unstable_doesMiddlewareMatch } = await import('next/experimental/testing/server');
-const { SESSION_COOKIE, bytesToB64Url, signOwnerMark, signSession } =
+const { SESSION_COOKIE, bytesToB64Url, signOwnerMark, signSession, verifyOwnerMark } =
   await import('@/lib/auth/session');
+const { OWNER_COOKIE } = await import('@/lib/analytics');
 
 /** A correctly signed cookie carrying any payload, built the way signSession builds one. */
 async function signRaw(payload: object): Promise<string> {
@@ -509,6 +522,87 @@ test('admin host: a passkey session reaches `/`, the dashboard and the editor wi
       /^[A-Za-z0-9+/=]+$/
     );
     assertAdminOffRecord(res, path);
+  }
+});
+
+/** The owner mark a response sets, or null. */
+function ownerMarkSet(res: Response): string | null {
+  const line = res.headers.getSetCookie().find((c) => c.startsWith(`${OWNER_COOKIE}=`));
+  return line ? line.slice(OWNER_COOKIE.length + 1).split(';')[0] : null;
+}
+
+// A browser signed in before owner marks existed, or whose mark was lost, gets
+// one on its next admin page: without it, its visits count as a visitor's.
+test('admin host: a current session without an owner mark gets one on a page load', async () => {
+  epoch = null;
+  written.length = 0;
+  const cookie = await signSession({ m: 'passkey', cid: 'abc', ep: 0 }, SECRET);
+  for (const path of ['/', '/dashboard/analytics', '/keystatic']) {
+    const res = await inProduction(() =>
+      proxy(onAdmin(path, { ...NAVIGATE, cookie: `${SESSION_COOKIE}=${cookie}` }))
+    );
+    assert.equal(res.headers.get('x-middleware-next'), '1', path);
+    const mark = ownerMarkSet(res);
+    assert.equal(await verifyOwnerMark(mark ?? undefined, SECRET), true, path);
+    assert.match(
+      res.headers.getSetCookie().find((c) => c.startsWith(`${OWNER_COOKIE}=`)) ?? '',
+      /; HttpOnly/,
+      path
+    );
+  }
+  assert.deepEqual(
+    written.filter((k) => k.startsWith('visitors:owner-line:')),
+    Array(3).fill('visitors:owner-line:1.2.3.4')
+  );
+});
+
+test('admin host: no new owner mark for a browser that has one, an API call, or a revoked session', async () => {
+  const current = await signSession({ m: 'passkey', cid: 'abc', ep: 0 }, SECRET);
+  const mark = await signOwnerMark(SECRET);
+  const cases: [string, () => Req][] = [
+    [
+      'already marked',
+      () =>
+        onAdmin('/dashboard', {
+          ...NAVIGATE,
+          cookie: `${SESSION_COOKIE}=${current}; ${OWNER_COOKIE}=${mark}`,
+        }),
+    ],
+    [
+      'API call',
+      () =>
+        onAdmin('/api/dashboard/any', { cookie: `${SESSION_COOKIE}=${current}` }, 'POST'),
+    ],
+    ['no session', () => onAdmin('/dashboard', NAVIGATE)],
+  ];
+  for (const [label, req] of cases) {
+    epoch = null;
+    written.length = 0;
+    const res = await inProduction(() => proxy(req()));
+    assert.equal(ownerMarkSet(res), null, label);
+    assert.deepEqual(written, [], label);
+  }
+  // A production build, where an unreadable epoch refuses rather than passes.
+  const nodeEnv = process.env.NODE_ENV;
+  Object.assign(process.env, { NODE_ENV: 'production' });
+  try {
+    for (const [label, state] of [
+      ['revoked by a later sign-out', 1],
+      ['epoch unreadable', 'down'],
+    ] as const) {
+      epoch = state;
+      written.length = 0;
+      const res = await inProduction(() =>
+        proxy(
+          onAdmin('/dashboard', { ...NAVIGATE, cookie: `${SESSION_COOKIE}=${current}` })
+        )
+      );
+      assert.equal(ownerMarkSet(res), null, label);
+      assert.deepEqual(written, [], label);
+    }
+  } finally {
+    Object.assign(process.env, { NODE_ENV: nodeEnv });
+    epoch = null;
   }
 });
 
