@@ -1,5 +1,6 @@
 // Which visitors are automated, and why. Pure: every threshold of the bot rules
 // lives here, so a rule change relabels everyone on the next admin page load.
+import { NOT_A_READER } from '@/lib/visitors/kind.mjs';
 import type { Network } from '@/lib/visitors/network';
 
 export type Verdict = {
@@ -15,15 +16,6 @@ export type Verdict = {
     | 'no script, one request'
     | 'scanner or crawler';
 };
-
-/**
- * User agents that are not a person reading: crawlers, previews, scripts,
- * scanners and monitors. Each word is checked against real browsers' user
- * agents in tests/visitor-judge.test.ts. The server sends no page view for
- * them (lib/posthog/capture.ts); one already recorded is judged automated.
- */
-export const NOT_A_READER =
-  /bot|crawl|spider|headless|curl|wget|python|scrapy|httpclient|preview|facebookexternalhit|whatsapp|observatory|lighthouse|pagespeed|gtmetrix|pingdom|uptime|monitor|scan/i;
 
 /** The part of a visitor the rules read. Timestamps are PostHog's own, with an offset. */
 export type Head = {

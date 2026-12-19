@@ -3,12 +3,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  NOT_A_READER,
   chromeCeiling,
   judge,
   newestChromeByMonth,
   type Head,
 } from '@/lib/visitors/judge';
+import { NOT_A_READER } from '@/lib/visitors/kind.mjs';
 import type { Network } from '@/lib/visitors/network';
 
 /** A one-view, 8-second Windows Chrome 146 visit: the fleet's shape. */

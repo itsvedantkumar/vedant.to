@@ -301,6 +301,21 @@ export const visitorSeenSchema = z
   .catch(undefined);
 export type VisitorSeen = NonNullable<z.output<typeof visitorSeenSchema>>;
 
+/** `?kind=quick` on the visitors list lists quick looks; anything else reads as readers. */
+export const visitorKindSchema = z.enum(['quick']).optional().catch(undefined);
+
+/**
+ * `POST /api/seen`: what the page script saw since it last reported (a click
+ * `c`, or staying, a second page `s`) and the WebRTC addresses it found. It
+ * names no visitor: the id comes from the `vid` cookie alone.
+ */
+export const seenReportSchema = z
+  .object({
+    did: z.enum(['s', 'c']).optional(),
+    ips: z.array(z.string().max(45)).max(4).optional(),
+  })
+  .strict();
+
 /** A PostHog distinct id in a visitor page's path; a failed parse is a 404. */
 export const visitorIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 

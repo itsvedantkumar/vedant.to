@@ -6,7 +6,7 @@
 // without these writes, so a failure is logged and the next load tries again.
 import { getTrustedIP } from '@/lib/request';
 import { redis } from '@/lib/redis';
-import { NOT_A_READER } from '@/lib/visitors/judge';
+import { NOT_A_READER } from '@/lib/visitors/kind.mjs';
 
 export type PersonUpdate = { id: string; set: Record<string, string> };
 
