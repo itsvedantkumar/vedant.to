@@ -163,6 +163,51 @@ test('vd climbs 0 → s → c and never comes down', async (t) => {
   );
 });
 
+test('a browser the proxy saw come back has stayed, whatever its report says', async (t) => {
+  const sent = capturing(t);
+  const steps: [string, unknown, string][] = [
+    // [cookie, body, vd set]
+    [`vid=${VID}; vr=1`, {}, 's'],
+    [`vid=${VID}; vr=1; vd=0`, {}, 's'],
+    [`vid=${VID}; vr=1; vd=s`, { did: 'c' }, 'c'],
+    [`vid=${VID}; vr=x`, {}, '0'],
+  ];
+  for (const [cookie, body, after] of steps) {
+    const res = await report(body, { cookie });
+    assert.equal(didCookie(res)?.split(';')[0], `vd=${after}`, cookie);
+  }
+  assert.deepEqual(
+    sent.map((e) => [e.properties.did, e.properties.kind]),
+    [
+      ['s', 'reader'],
+      ['s', 'reader'],
+      ['c', 'reader'],
+      ['', 'quick look'],
+    ]
+  );
+});
+
+test('consent on: a reader who just agreed has no vid yet and is heard under PostHog’s id', async (t) => {
+  const sent = capturing(t);
+  process.env.NEXT_PUBLIC_ANALYTICS_CONSENT = 'eu';
+  const adopted = '0193f3a4-5b6c-7d8e-9f01-000000000001';
+  const ph = `ph_${TOKEN}_posthog=${encodeURIComponent(JSON.stringify({ distinct_id: adopted }))}`;
+  const res = await report(
+    { did: 's' },
+    { 'x-vercel-ip-country': 'DE', cookie: `consent=yes; ${ph}` }
+  );
+  assert.match(didCookie(res) ?? '', /^vd=s;/);
+  // The server's id still wins when both are there.
+  await report(
+    {},
+    { 'x-vercel-ip-country': 'DE', cookie: `consent=yes; vid=${VID}; ${ph}` }
+  );
+  assert.deepEqual(
+    sent.map((e) => e.properties.distinct_id),
+    [adopted, VID]
+  );
+});
+
 test('a report from another site, or not as JSON, writes nothing', async (t) => {
   const sent = capturing(t);
   const cases: [string, Record<string, string | null>][] = [
@@ -197,6 +242,12 @@ test('a report without a visitor id, or from a bot, writes nothing', async (t) =
     ['no cookie', { cookie: null }],
     ['no vid', { cookie: 'vd=c' }],
     ['malformed vid', { cookie: `vid=${VID.toUpperCase()}` }],
+    [
+      'a PostHog id that is no visitor id',
+      {
+        cookie: `ph_${TOKEN}_posthog=${encodeURIComponent(JSON.stringify({ distinct_id: 'someone@example.com' }))}`,
+      },
+    ],
     ['no user agent', { 'user-agent': null }],
     ['a crawler', { 'user-agent': 'Mozilla/5.0 (compatible; Googlebot/2.1)' }],
     ['a script', { 'user-agent': 'python-requests/2.32' }],

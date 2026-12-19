@@ -12,6 +12,8 @@ import {
   didOf,
   isVisitorId,
   newVisitorId,
+  RETURN_COOKIE,
+  returnCookie,
   VISITOR_COOKIE,
   visitorBootstrap,
   visitorCookie,
@@ -162,6 +164,22 @@ test('the did cookie has the id cookie’s scope and lifetime, out of scripts’
   assert.equal(
     didCookie('c', 'localhost'),
     'vd=c; Path=/; Max-Age=34560000; SameSite=Lax; HttpOnly'
+  );
+});
+
+test('the return cookie has the id cookie’s scope and lifetime, out of scripts’ reach', () => {
+  assert.equal(RETURN_COOKIE, 'vr');
+  assert.equal(
+    returnCookie(SITE_HOST),
+    `vr=1; Domain=${SITE_HOST}; Path=/; Max-Age=34560000; SameSite=Lax; Secure; HttpOnly`
+  );
+  assert.equal(
+    returnCookie('my-branch.vercel.app'),
+    'vr=1; Path=/; Max-Age=34560000; SameSite=Lax; Secure; HttpOnly'
+  );
+  assert.equal(
+    returnCookie('localhost'),
+    'vr=1; Path=/; Max-Age=34560000; SameSite=Lax; HttpOnly'
   );
 });
 

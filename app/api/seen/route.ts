@@ -6,10 +6,12 @@ import { runtimeEnv } from '@/lib/env';
 import { captureVisitorReport, underCap } from '@/lib/posthog/capture';
 import { seenReportSchema } from '@/lib/validation';
 import {
+  adoptedId,
   DID_COOKIE,
   didCookie,
   didOf,
   isVisitorId,
+  RETURN_COOKIE,
   VISITOR_COOKIE,
 } from '@/lib/visitor-id';
 import { didMax, NOT_A_READER } from '@/lib/visitors/kind.mjs';
@@ -83,7 +85,10 @@ async function reportOf(req: NextRequest) {
  * and sends a `visitor_report` with the labels; the `vd` cookie keeps the
  * highest level heard, so the next page view knows it. Only for the reader
  * the proxy counts, on the site, under the same hourly cap as page views; the
- * visitor is the one its `vid` cookie names, never one the body could name.
+ * visitor is the one its `vid` cookie names (else, as the proxy does, the id
+ * posthog-js stored: a reader who agreed under the consent switch has no `vid`
+ * until their next load), never one the body could name. A browser the proxy
+ * saw come back (`vr`) has stayed, whatever level the report carries.
  */
 export async function POST(req: NextRequest): Promise<NextResponse> {
   if (!fromThisSite(req) || !checkContentType(req)) return quiet();
@@ -103,9 +108,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   ) {
     return quiet();
   }
-  const id = req.cookies.get(VISITOR_COOKIE)?.value;
+  const own = req.cookies.get(VISITOR_COOKIE)?.value;
+  const id = isVisitorId(own) ? own : adoptedId(req.headers.get('cookie') ?? '');
   const ua = req.headers.get('user-agent') ?? '';
-  if (!isVisitorId(id) || !ua || NOT_A_READER.test(ua)) return quiet();
+  if (id === null || !ua || NOT_A_READER.test(ua)) return quiet();
 
   const body = await reportOf(req);
   if (!body) {
@@ -116,7 +122,11 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   }
   if (!(await underCap(readerIp(req.headers) ?? 'unknown'))) return quiet();
 
-  const did = didMax(didOf(req.cookies.get(DID_COOKIE)?.value) ?? '', body.did ?? '');
+  const returned = req.cookies.get(RETURN_COOKIE)?.value === '1' ? 's' : '';
+  const did = didMax(
+    didMax(didOf(req.cookies.get(DID_COOKIE)?.value) ?? '', returned),
+    body.did ?? ''
+  );
   const ips = body.ips ?? [];
   const stamp = await stampOf({
     headers: req.headers,

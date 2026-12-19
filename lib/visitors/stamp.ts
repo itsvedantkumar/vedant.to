@@ -10,7 +10,12 @@ import { authEnv } from '@/lib/env';
 import { redis } from '@/lib/redis';
 import { getTrustedIP } from '@/lib/request';
 import { kindOf, type Did, type VisitorKind } from '@/lib/visitors/kind.mjs';
-import { isPublicAddress, lookupNetworks, type Network } from '@/lib/visitors/network';
+import {
+  addressHolder,
+  isPublicAddress,
+  lookupNetworks,
+  type Network,
+} from '@/lib/visitors/network';
 import { ownerAddresses, recordOwnerAddress } from '@/lib/visitors/owner';
 
 /** Headers as a request carries them. */
@@ -28,9 +33,14 @@ export type Stamp = {
 /** The longest the network labels may hold a visit's write. */
 export const LABEL_WAIT_MS = 5_000;
 
-/** Claimed (WebRTC) addresses looked up per report, and per UTC day in all. */
+/**
+ * Claimed (WebRTC) addresses taken per report; of those not cached, the most
+ * looked up per UTC day in all, and per sender (an address, an IPv6 /64).
+ */
 const REAL_PER_REPORT = 2;
 const REAL_PER_DAY = 100;
+const REAL_PER_SENDER = 6;
+const COUNT_SECONDS = 2 * 86_400;
 
 /** Networks that hide the reader's own. */
 const HIDING: Partial<Record<Network['kind'], true>> = { vpn: true, 'data-centre': true };
@@ -65,18 +75,38 @@ type Found = {
 };
 
 type CountStore = {
-  incr(key: string): Promise<number>;
+  incrby(key: string, n: number): Promise<number>;
   expire(key: string, seconds: number): Promise<unknown>;
 };
 
-/** True while today's lookups of claimed addresses are within the day's 100; false without Redis. */
-async function realBudgetLeft(): Promise<boolean> {
+/** Adds `n` to a day's count; true while it stays within `limit`. */
+async function counted(
+  store: CountStore,
+  key: string,
+  n: number,
+  limit: number
+): Promise<boolean> {
+  const total = await store.incrby(key, n);
+  if (total === n) await store.expire(key, COUNT_SECONDS);
+  return total <= limit;
+}
+
+/**
+ * Whether `n` uncached claimed addresses of a report from `ip` may be looked
+ * up: within the sender's 6 a day, then the day's 100. False without Redis.
+ */
+async function realAllowed(ip: string, n: number): Promise<boolean> {
   const store = redis as CountStore | null;
   if (!store) return false;
-  const key = `visitors:net:real:${new Date().toISOString().slice(0, 10)}`;
-  const n = await store.incr(key);
-  if (n === 1) await store.expire(key, 2 * 86_400);
-  return n <= REAL_PER_DAY;
+  const day = new Date().toISOString().slice(0, 10);
+  return (
+    (await counted(
+      store,
+      `visitors:net:real-by:${addressHolder(ip)}:${day}`,
+      n,
+      REAL_PER_SENDER
+    )) && (await counted(store, `visitors:net:real:${day}`, n, REAL_PER_DAY))
+  );
 }
 
 async function networksOf(
@@ -85,20 +115,22 @@ async function networksOf(
   owner: boolean,
   realIps: readonly string[]
 ): Promise<Found> {
-  const [networks, mine] = await Promise.all([
+  const [networks] = await Promise.all([
     lookupNetworks([ip]),
-    owner
-      ? recordOwnerAddress({ headers }).then(() => new Set<string>())
-      : ownerAddresses([ip]),
+    owner ? recordOwnerAddress({ headers }) : undefined,
   ]);
   const net = networks.get(ip) ?? null;
   let real: Found['real'] = null;
   if (net && HIDING[net.kind]) {
+    // Not the sender's own address, nor another in its /64: that is the same network.
+    const own = addressHolder(ip);
     const claimed = [
-      ...new Set(realIps.filter((a) => a !== ip && isPublicAddress(a))),
+      ...new Set(realIps.filter((a) => isPublicAddress(a) && addressHolder(a) !== own)),
     ].slice(0, REAL_PER_REPORT);
-    if (claimed.length > 0 && (await realBudgetLeft())) {
-      const found = await lookupNetworks(claimed);
+    if (claimed.length > 0) {
+      const found = await lookupNetworks(claimed, {
+        allow: (n) => realAllowed(ip, n),
+      });
       for (const address of claimed) {
         const network = found.get(address);
         if (network && !HIDING[network.kind] && network.kind !== 'unknown') {
@@ -108,7 +140,9 @@ async function networksOf(
       }
     }
   }
-  return { net, real, wifi: !owner && net?.kind === 'line' && mine.has(ip) };
+  // `your wifi` needs a home or office line: nobody else costs a read.
+  const wifi = !owner && net?.kind === 'line' && (await ownerAddresses([ip])).has(ip);
+  return { net, real, wifi };
 }
 
 /**

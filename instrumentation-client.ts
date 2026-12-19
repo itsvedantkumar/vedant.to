@@ -8,9 +8,10 @@
 // addresses WebRTC's STUN servers see (also a `visitor_network` event on every
 // load), and first-touch referrer and utm tags (lib/visitor-facts.ts). It also
 // reports to the server (/api/seen, lib/visitor-report.ts) once a page load
-// with those addresses, and when the reader first stays 30 visible seconds or
-// opens a second page, then first clicks; the server labels the visitor from
-// these. Do Not Track visitors are collected too. Under the consent switch
+// with those addresses, and when the reader first stays 30 visible seconds,
+// opens a second page or has their id restored from a stored copy, then first
+// clicks; the server labels the visitor from these. Do Not Track visitors are
+// collected too. Under the consent switch
 // (lib/consent.ts), a reader asked first gets nothing (no PostHog, facts,
 // fingerprint, reports or id copies) until they agree in the banner, a reader
 // who said no never does, and a load the proxy did not handle (no visitor id,
@@ -51,7 +52,12 @@ import {
   webrtcFacts,
 } from '@/lib/visitor-facts';
 import { visitorBootstrap, visitorCookie } from '@/lib/visitor-id';
-import { afterVisible, createReporter, type Reporter } from '@/lib/visitor-report';
+import {
+  afterVisible,
+  createReporter,
+  type Reporter,
+  watchEvents,
+} from '@/lib/visitor-report';
 
 const key = process.env.NEXT_PUBLIC_POSTHOG_KEY;
 // Vercel builds previews with NODE_ENV=production too; NEXT_PUBLIC_VERCEL_ENV
@@ -89,18 +95,17 @@ function localStore(): Storage | null {
 async function start(key: string): Promise<void> {
   const storage = localStore();
   const reporter = createReporter({
-    send: (body) => {
-      // Lost reports are re-sent by a later page; nothing here may break the page.
-      void fetch('/api/seen', {
+    // Lost reports are re-sent by a later page; nothing here may break the page.
+    send: (body) =>
+      fetch('/api/seen', {
         method: 'POST',
         keepalive: true,
         headers: { 'Content-Type': 'application/json' },
         body,
-      }).catch(() => {});
-    },
+      }).catch(() => {}),
     storage,
   });
-  let pageviews = 0;
+  const seen = watchEvents(reporter);
   const visitor = await resolveVisitorId({
     cookieId: visitorBootstrap(document.cookie)?.distinctID ?? null,
     stores: browserStores(window),
@@ -136,8 +141,7 @@ async function start(key: string): Promise<void> {
       const pathname =
         pathnameOf(event.properties?.$current_url) ?? window.location.pathname;
       if (!isTrackedPath(pathname)) return null;
-      if (event.event === '$autocapture') reporter.note('c');
-      else if (event.event === '$pageview' && ++pageviews === 2) reporter.note('s');
+      seen(event.event);
       return event;
     },
     loaded: (client) => {

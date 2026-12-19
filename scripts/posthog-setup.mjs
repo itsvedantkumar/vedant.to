@@ -20,9 +20,9 @@
 //   node scripts/posthog-setup.mjs --project <id> [--apply]
 //
 // Run it through the secrets catalog with POSTHOG_PERSONAL_API_KEY mapped to
-// the personal key. Without --apply it reads and prints what it would change,
-// writing nothing, and prints the current filters and modifiers on one line to
-// put back if the change is rolled back. It only adds or patches: nothing is
+// the personal key. It first prints the current filters and modifiers on one
+// line, to put back if the change is rolled back; without --apply it then
+// prints what it would change, writing nothing. It only adds or patches: nothing is
 // deleted but its own earlier filter entries, and an existing bot-filter
 // transformation or alert of that name is left as it is, even when set up
 // differently. A step that fails is printed and the others still run, so it is
@@ -523,15 +523,17 @@ export async function main(args, io = {}) {
   );
   const changes = actions.filter((a) => a.op !== 'keep');
 
+  // The settings as they were, on one line, to put back by hand on a rollback;
+  // printed before any write.
+  if (testAccountFilters) {
+    log(
+      `before: ${JSON.stringify({
+        test_account_filters: testAccountFilters,
+        modifiers: settings?.modifiers ?? null,
+      })}`
+    );
+  }
   if (!apply) {
-    if (testAccountFilters) {
-      log(
-        `before: ${JSON.stringify({
-          test_account_filters: testAccountFilters,
-          modifiers: settings?.modifiers ?? null,
-        })}`
-      );
-    }
     for (const a of actions) log(describe(a));
     log(
       changes.length

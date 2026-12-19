@@ -16,6 +16,8 @@ import {
   didOf,
   isVisitorId,
   newVisitorId,
+  RETURN_COOKIE,
+  returnCookie,
   VISITOR_COOKIE,
   visitorCookie,
 } from '@/lib/visitor-id';
@@ -345,8 +347,10 @@ function hostnameOf(req: NextRequest): string {
  *
  * What the reader did goes with the page view: a return visit (a valid id
  * came in) counts as staying, and the `vd` level the page script last
- * reported (app/api/seen/route.ts) is kept and raised to it. The owner mark
- * goes unverified; the page view's labels check it (lib/visitors/stamp.ts).
+ * reported (app/api/seen/route.ts) is kept and raised to it. A return visit
+ * also sets `vr` once, so the page script's reports, which `vd` alone would
+ * not tell, count it too. The owner mark goes unverified; the page view's
+ * labels check it (lib/visitors/stamp.ts).
  */
 function visit(req: NextRequest, event: NextFetchEvent): NextResponse {
   const hostname = hostnameOf(req);
@@ -373,6 +377,9 @@ function visit(req: NextRequest, event: NextFetchEvent): NextResponse {
   // Raised only where the script has reported; `did` is never below it.
   if (reported !== null && did !== reported) {
     res.headers.append('Set-Cookie', didCookie(did || '0', hostname));
+  }
+  if (!firstLoad && req.cookies.get(RETURN_COOKIE)?.value !== '1') {
+    res.headers.append('Set-Cookie', returnCookie(hostname));
   }
   const env = runtimeEnv();
   if (

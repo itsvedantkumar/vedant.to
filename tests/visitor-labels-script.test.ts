@@ -51,7 +51,8 @@ function seen(fields: Evidence = {}): Evidence {
     span: 0,
     reportedClicks: 0,
     reportedStays: 0,
-    ownerEvents: 0,
+    stamped: 0,
+    lastOwner: null,
     scriptEvents: 0,
     reports: 0,
     ...fields,
@@ -148,7 +149,18 @@ const CASES: [string, Props, Evidence, string][] = [
     {},
     'you',
   ],
-  ['an owner-marked page view', { net_kind: 'data-centre' }, { ownerEvents: 1 }, 'you'],
+  [
+    'an owner-marked latest stamp',
+    { net_kind: 'data-centre' },
+    { stamped: 3, lastOwner: 'true' },
+    'you',
+  ],
+  [
+    'the legacy flag after a stamp without the mark (signed out)',
+    { $internal_or_test_user: 'true', net_kind: 'line' },
+    { stamped: 2, lastOwner: 'false' },
+    'quick look',
+  ],
   [
     'a data centre with page views only',
     { net_kind: 'data-centre' },
@@ -173,7 +185,18 @@ const CASES: [string, Props, Evidence, string][] = [
   ['two server page views, no network', {}, { serverViews: 2 }, 'reader'],
   ['two days', { net_kind: 'vpn' }, { days: 2 }, 'reader'],
   ['30 s between first and last', { net_kind: 'line' }, { span: 30 }, 'reader'],
-  ['a reported stay', { net_kind: 'unknown' }, { reportedStays: 1 }, 'reader'],
+  [
+    '30 s wall clock from a reporting browser, never 30 visible s',
+    { net_kind: 'line' },
+    { views: 1, span: 600, reports: 1 },
+    'quick look',
+  ],
+  [
+    'a reported stay',
+    { net_kind: 'unknown' },
+    { reportedStays: 1, reports: 1 },
+    'reader',
+  ],
 ];
 
 test('each rule of the recount gives its kind, and --apply stores it', async () => {
@@ -300,7 +323,7 @@ test('a stored true scripted is never turned off, and the owner is never your wi
   const state: State = {
     evidence: new Map([
       [idOf(1), seen({ views: 2 })],
-      [idOf(2), seen({ views: 2, ownerEvents: 1, scriptEvents: 1 })],
+      [idOf(2), seen({ views: 2, stamped: 1, lastOwner: 'true', scriptEvents: 1 })],
     ]),
     persons: new Map<string, Props>([
       [idOf(1), { visitor_kind: 'reader', scripted: true, net_kind: 'line' }],
@@ -318,6 +341,36 @@ test('a stored true scripted is never turned off, and the owner is never your wi
     ]),
     [[idOf(2), {}, ['visitor_mine']]]
   );
+});
+
+test('stamped ids whose network lookup never answered are listed, at most 30 by name', async () => {
+  const state = emptyState();
+  const stamp = { stamped: 1, lastOwner: 'false' };
+  // Stamped with an address but no network: 32 lost labels.
+  for (let i = 0; i < 32; i++) {
+    state.persons.set(idOf(i), { visitor_kind: 'quick look', net_ip: '203.0.113.9' });
+    state.evidence.set(idOf(i), seen(stamp));
+  }
+  // Stamped and looked up: fine.
+  state.persons.set(idOf(100), {
+    visitor_kind: 'quick look',
+    net_ip: '203.0.113.9',
+    net_kind: 'line',
+  });
+  state.evidence.set(idOf(100), seen(stamp));
+  // Never stamped: its address is the relabel's, filled without a lookup.
+  state.persons.set(idOf(101), { visitor_kind: 'quick look', net_ip: '203.0.113.9' });
+  state.evidence.set(idOf(101), seen());
+  const ph = fakePostHog(state);
+  const { code, text } = await run(['--project', PROJECT], ph.fetch);
+  assert.equal(code, 0, text);
+  assert.match(text, /^no network: 32 stamped ids have net_ip but no net_kind$/m);
+  const named = text.match(/^ {2}…\d{8}$/gm) ?? [];
+  assert.equal(named.length, 30);
+  assert.ok(named.includes(`  …${idOf(0).slice(-8)}`));
+  assert.ok(!text.includes(`…${idOf(100).slice(-8)}`));
+  assert.ok(!text.includes(`…${idOf(101).slice(-8)}`));
+  assert.match(text, /^ {2}… 2 more$/m);
 });
 
 test('--apply sends one batch per 500 people and reports a failed batch without stopping', async () => {

@@ -8,14 +8,18 @@
 //   node scripts/visitor-labels.mjs --project <id> [--range 90d] [--apply]
 //
 // The Recount rule, per visitor id, over all its events:
-//   owner  any server page view or report with `owner = true`, or the legacy
-//          person flag `$internal_or_test_user`;
+//   owner  the `owner` of its latest stamped event (a server page view or a
+//          report that carries a `kind`), as the visit reads the mark now;
+//          an id never stamped falls back to the legacy person flag
+//          `$internal_or_test_user`;
 //   'c'    a click, or a report saying `did = 'c'`;
-//   's'    two script page views, two server page views, two days, 30 s from
-//          the first activity to the last, or a report saying `did = 's'`;
+//   's'    two script page views, two server page views, two days, a report
+//          saying `did = 's'`, or, for an id with no report at all (history
+//          from before reports), 30 s from the first activity to the last;
 //   network the stored `net_kind`.
 // `kindOf` (lib/visitors/kind.mjs), the server's own rule at the visit, turns
-// these into the kind.
+// these into the kind. It also lists the stamped ids holding `net_ip` but no
+// `net_kind`: their network lookup never answered.
 //
 // --apply sends, through the capture API with the project's public token, one
 // `$set` per person whose labels change: `visitor_kind`; `scripted` when the
@@ -64,6 +68,10 @@ const REAL =
 
 /** What counts as a visit (lib/visitors/query.ts `ACTIVITY`). */
 const ACT = "event IN ('$pageview', '$pageleave', '$autocapture', 'server_pageview')";
+
+/** An event the server labelled at the visit: it carries `kind` and `owner`. */
+const STAMPED =
+  "event IN ('server_pageview', 'visitor_report') AND properties.kind IS NOT NULL AND properties.kind != ''";
 
 /**
  * Facts a person may lack, filled from its latest event that has each:
@@ -116,7 +124,8 @@ export const EVIDENCE_COLUMNS = [
   'span',
   'reportedClicks',
   'reportedStays',
-  'ownerEvents',
+  'stamped',
+  'lastOwner',
   'scriptEvents',
   'reports',
   ...FACTS.map(([key]) => key),
@@ -161,7 +170,8 @@ function evidenceSql(range) {
     `dateDiff('second', minIf(timestamp, ${ACT}), maxIf(timestamp, ${ACT}))`,
     "countIf(event = 'visitor_report' AND properties.did = 'c')",
     "countIf(event = 'visitor_report' AND properties.did = 's')",
-    "countIf(event IN ('server_pageview', 'visitor_report') AND toString(properties.owner) = 'true')",
+    `countIf(${STAMPED})`,
+    `argMaxIf(toString(properties.owner), timestamp, ${STAMPED})`,
     "countIf(properties.$lib = 'web')",
     "countIf(event = 'visitor_report')",
     ...facts,
@@ -184,6 +194,7 @@ const PERSONS_SQL = `SELECT distinct_id, ${PERSON_COLUMNS.slice(1)
  *   why: string,
  *   current: boolean,
  *   currentViews: number,
+ *   lost: boolean,
  *   set: Record<string, unknown>,
  *   unset: string[],
  * }} Verdict
@@ -203,17 +214,19 @@ function verdictOf(e, p = {}) {
   const n = (/** @type {string} */ key) => Number(e[key] ?? 0);
   /** @type {Did} */
   let did = n('clicks') > 0 || n('reportedClicks') > 0 ? 'c' : '';
+  // The span is wall clock; a reporting browser's stay is 30 visible seconds,
+  // which only its reports know.
   if (
     n('views') >= 2 ||
     n('serverViews') >= 2 ||
     n('days') >= 2 ||
-    n('span') >= 30 ||
+    (n('reports') === 0 && n('span') >= 30) ||
     n('reportedStays') > 0
   ) {
     did = didMax(did, 's');
   }
-  const legacy = p.$internal_or_test_user === 'true';
-  const owner = n('ownerEvents') > 0 || legacy;
+  const stamped = n('stamped') > 0;
+  const owner = stamped ? e.lastOwner === 'true' : p.$internal_or_test_user === 'true';
   const network = blank(p.net_kind) ? null : p.net_kind;
   const kind = kindOf({ owner, network, did });
 
@@ -232,13 +245,10 @@ function verdictOf(e, p = {}) {
     id: e.id,
     stored: blank(p.visitor_kind) ? '(none)' : p.visitor_kind,
     kind,
-    why: owner
-      ? n('ownerEvents') > 0
-        ? 'owner mark'
-        : 'legacy flag'
-      : (network ?? 'no network'),
+    why: owner ? (stamped ? 'owner mark' : 'legacy flag') : (network ?? 'no network'),
     current: n('current') > 0,
     currentViews: n('currentViews'),
+    lost: stamped && !blank(p.net_ip) && network === null,
     set,
     unset: OLD_LABELS.filter((key) => p[key] !== null && p[key] !== undefined),
   };
@@ -399,6 +409,13 @@ export async function main(args, io = {}) {
     log(`  …${v.id.slice(-8)}  ${v.stored} → ${v.kind} (${v.why})`);
   }
   if (others.length > LISTED) log(`  … ${others.length - LISTED} more`);
+
+  // The stamp writes `net_ip` at every visit and `net_*` only when a lookup
+  // answered; the relabel fills `net_ip` of older ids without one.
+  const lost = verdicts.filter((v) => v.lost);
+  log(`no network: ${lost.length} stamped ids have net_ip but no net_kind`);
+  for (const v of lost.slice(0, LISTED)) log(`  …${v.id.slice(-8)}`);
+  if (lost.length > LISTED) log(`  … ${lost.length - LISTED} more`);
 
   if (range) {
     /** @param {VisitorKind} kind */

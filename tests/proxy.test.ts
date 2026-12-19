@@ -850,6 +850,35 @@ test('what the reader did: a first load nothing, a return visit stayed, a report
   );
 });
 
+test('a load that brings a valid id marks the browser returned, once', async (t) => {
+  capturing(t);
+  const MARK = `vr=1; Domain=${SITE_HOST}; Path=/; Max-Age=34560000; SameSite=Lax; Secure; HttpOnly`;
+  const cases: [string, string, string[]][] = [
+    // [label, cookie, vr set]
+    ['first load', '', []],
+    ['a malformed id is no return', `vid=${KNOWN.toUpperCase()}`, []],
+    [
+      'an adopted PostHog id is no return',
+      `ph_${TOKEN}_posthog=${encodeURIComponent(JSON.stringify({ distinct_id: KNOWN }))}`,
+      [],
+    ],
+    ['return visit', `vid=${KNOWN}`, [MARK]],
+    ['return visit after a report', `vid=${KNOWN}; vd=0`, [MARK]],
+    ['already marked', `vid=${KNOWN}; vr=1`, []],
+  ];
+  for (const [label, cookie, mark] of cases) {
+    const res = await tracked(() =>
+      proxy(onSite('/', cookie ? { ...PAGE, cookie } : PAGE))
+    );
+    await settled();
+    assert.deepEqual(
+      res.headers.getSetCookie().filter((c) => c.startsWith('vr=')),
+      mark,
+      label
+    );
+  }
+});
+
 test('the owner’s signed mark labels his page view yours; a made-up one does not', async (t) => {
   const sent = capturing(t);
   const mark = await signOwnerMark(SECRET);

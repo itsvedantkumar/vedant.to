@@ -2,9 +2,13 @@
 // once per page load a hello with the public addresses WebRTC found, and each
 // time the reader does more than before (stays 30 s or opens a second page,
 // then clicks), that level. The server labels the visitor from these
-// (lib/visitors/stamp.ts). The highest level sent is kept in localStorage, so
-// a level goes once per browser, not once per page. Pure, with no posthog
-// import, so tests can load it without a browser.
+// (lib/visitors/stamp.ts) and each report relabels them, so every report
+// carries all that is known: the hello's addresses ride on each later level
+// (without them the server would write the hiding network back over the real
+// one behind a VPN), and reports go one at a time, each after the last is
+// answered, so a slow report cannot land after a newer one. The highest level
+// sent is kept in localStorage, so a level goes once per browser, not once per
+// page. Pure, with no posthog import, so tests can load it without a browser.
 
 /** Staying (30 s, a second page) or a click; a click outranks staying. */
 export type Level = 's' | 'c';
@@ -18,7 +22,7 @@ export type ReportStorage = {
 export type Reporter = {
   /** Sends the addresses (four at most) and the level known so far; once a page load. */
   hello(ips: readonly string[]): void;
-  /** Sends `level` when it is higher than any sent before. */
+  /** Sends `level`, with the hello's addresses, when it is higher than any sent before. */
   note(level: Level): void;
 };
 
@@ -30,12 +34,14 @@ const MAX_IPS = 4;
 const RANK: Record<'' | Level, number> = { '': 0, s: 1, c: 2 };
 
 /**
- * A reporter that hands each report's JSON body to `send`. `storage` may be
- * null or throw (blocked storage): levels are then remembered for this page
- * load only.
+ * A reporter that hands each report's JSON body to `send`, one at a time: a
+ * report asked for while one is unanswered waits for that one to settle
+ * (either way), and all that wait go as one, with what is known by then.
+ * `storage` may be null or throw (blocked storage): levels are then
+ * remembered for this page load only.
  */
 export function createReporter(opts: {
-  send(body: string): void;
+  send(body: string): Promise<unknown>;
   storage: ReportStorage | null;
 }): Reporter {
   let sent: '' | Level = '';
@@ -45,17 +51,34 @@ export function createReporter(opts: {
   } catch {
     // Storage blocked: nothing was kept.
   }
+  let ips: readonly string[] = [];
   let hailed = false;
-  return {
-    hello(ips) {
-      if (hailed) return;
-      hailed = true;
-      opts.send(
+  let busy = false;
+  let due = false;
+  const flush = (): void => {
+    if (busy || !due) return;
+    due = false;
+    busy = true;
+    const settled = () => {
+      busy = false;
+      flush();
+    };
+    opts
+      .send(
         JSON.stringify({
-          ...(ips.length ? { ips: ips.slice(0, MAX_IPS) } : {}),
+          ...(ips.length ? { ips } : {}),
           ...(sent ? { did: sent } : {}),
         })
-      );
+      )
+      .then(settled, settled);
+  };
+  return {
+    hello(found) {
+      if (hailed) return;
+      hailed = true;
+      ips = found.slice(0, MAX_IPS);
+      due = true;
+      flush();
     },
     note(level) {
       if (RANK[level] <= RANK[sent]) return;
@@ -65,8 +88,25 @@ export function createReporter(opts: {
       } catch {
         // Storage blocked or full: the level is sent again on a later page.
       }
-      opts.send(JSON.stringify({ did: level }));
+      due = true;
+      flush();
     },
+  };
+}
+
+/**
+ * What the page's own events say the reader did, as a handler for each
+ * event's name: a click (`$autocapture`) is clicking; the second page view of
+ * this page load, or an id restored from a stored copy (`vid_restored`: the
+ * browser had been here before), is staying. The caller passes only events of
+ * tracked pages.
+ */
+export function watchEvents(reporter: Pick<Reporter, 'note'>): (event: string) => void {
+  let pageviews = 0;
+  return (event) => {
+    if (event === '$autocapture') reporter.note('c');
+    else if (event === 'vid_restored') reporter.note('s');
+    else if (event === '$pageview' && ++pageviews === 2) reporter.note('s');
   };
 }
 

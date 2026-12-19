@@ -1,9 +1,9 @@
 // Covers lib/visitors/stamp.ts: the labels the server writes on a visitor's
 // PostHog person at each visit. The owner is only ever a browser with a mark
 // this server signed; the network is the one the reader is really on (a
-// WebRTC address behind a VPN or data centre, looked up at most twice a report
-// and 100 times a day); and a slow or broken Redis or lookup costs the network
-// labels, never the visit.
+// WebRTC address behind a VPN or data centre, looked up at most twice a report,
+// and only when not cached, 6 times a day per sender and 100 in all); and a
+// slow or broken Redis or lookup costs the network labels, never the visit.
 import { afterEach, beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate as tick } from 'node:timers/promises';
@@ -228,6 +228,27 @@ test('another browser on his address is your wifi, only on a home or office line
   assert.equal((await at('1.1.1.17')).set.your_wifi, false);
 });
 
+test('a visitor not on a home or office line costs no read of his addresses', async (t) => {
+  noLookups(t);
+  known('1.1.1.18', PHONE);
+  known('1.1.1.19', CLOUD);
+  known('1.1.1.26', VPN);
+  for (const ip of ['1.1.1.18', '1.1.1.19', '1.1.1.26']) {
+    redis.store.set(`visitors:owner-line:${ip}`, 1);
+    const stamp = await stampOf({
+      headers: from(ip),
+      ownerMark: undefined,
+      did: 's',
+      realIps: [],
+    });
+    assert.equal(stamp.set.your_wifi, false);
+  }
+  assert.deepEqual(
+    redis.keys.filter((k) => k.startsWith('visitors:owner-line:')),
+    []
+  );
+});
+
 test('behind a VPN, the first real-looking WebRTC address decides the network', async (t) => {
   noLookups(t);
   known('1.1.1.20', VPN);
@@ -260,10 +281,80 @@ test('behind a VPN, the first real-looking WebRTC address decides the network', 
   });
   assert.deepEqual(stamp.unset, []);
   assert.equal(redis.keys.includes('visitors:net:1.1.1.23'), false);
-  assert.equal(redis.store.get(`visitors:net:real:${DAY()}`), 1);
-  assert.deepEqual(redis.expires, [
-    { key: `visitors:net:real:${DAY()}`, seconds: 2 * 86_400 },
-  ]);
+  // Every claimed address was cached: no budget spent.
+  assert.deepEqual(
+    redis.keys.filter((k) => k.startsWith('visitors:net:real')),
+    []
+  );
+});
+
+test('claimed lookups spend the budgets, counted by address, only on cache misses', async (t) => {
+  const asked = noLookups(t);
+  known('1.1.1.60', VPN);
+  const report = (realIps: string[]) =>
+    stampOf({ headers: from('1.1.1.60'), ownerMark: undefined, did: '', realIps });
+  await report(['1.1.1.61', '1.1.1.62']);
+  assert.deepEqual(asked, ['1.1.1.61,1.1.1.62']);
+  assert.equal(redis.store.get(`visitors:net:real:${DAY()}`), 2);
+  assert.equal(redis.store.get(`visitors:net:real-by:1.1.1.60:${DAY()}`), 2);
+  assert.deepEqual(
+    redis.expires.filter((e) => e.key.includes(':real')),
+    [
+      { key: `visitors:net:real-by:1.1.1.60:${DAY()}`, seconds: 2 * 86_400 },
+      { key: `visitors:net:real:${DAY()}`, seconds: 2 * 86_400 },
+    ]
+  );
+
+  // The same claim, now cached, resolves again and again for nothing.
+  known('1.1.1.61', HOME);
+  for (let i = 0; i < 5; i++) {
+    assert.equal((await report(['1.1.1.61'])).set.real_ip, '1.1.1.61');
+  }
+  assert.equal(asked.length, 1);
+  assert.equal(redis.store.get(`visitors:net:real:${DAY()}`), 2);
+  assert.equal(redis.store.get(`visitors:net:real-by:1.1.1.60:${DAY()}`), 2);
+});
+
+test('a sender past its 6 a day gets no new lookups, but its cached answers still resolve', async (t) => {
+  const asked = noLookups(t);
+  known('1.1.1.63', VPN);
+  known('1.1.1.64', HOME);
+  const report = (realIps: string[]) =>
+    stampOf({ headers: from('1.1.1.63'), ownerMark: undefined, did: '', realIps });
+  // Fresh addresses that come back with nothing: each report spends two.
+  for (let i = 0; i < 4; i++) await report([`1.1.2.${2 * i + 1}`, `1.1.2.${2 * i + 2}`]);
+  assert.deepEqual(asked, ['1.1.2.1,1.1.2.2', '1.1.2.3,1.1.2.4', '1.1.2.5,1.1.2.6']);
+  assert.equal(redis.store.get(`visitors:net:real:${DAY()}`), 6);
+
+  const stamp = await report(['1.1.1.64', '1.1.2.9']);
+  assert.equal(stamp.set.real_ip, '1.1.1.64');
+  assert.equal(stamp.set.net_kind, 'line');
+  assert.equal(asked.length, 3);
+
+  // Another sender has its own allowance.
+  known('1.1.1.65', VPN);
+  await stampOf({
+    headers: from('1.1.1.65'),
+    ownerMark: undefined,
+    did: '',
+    realIps: ['1.1.2.20'],
+  });
+  assert.deepEqual(asked.at(-1), '1.1.2.20');
+});
+
+test('an IPv6 sender’s allowance is its /64’s', async (t) => {
+  const asked = noLookups(t);
+  known('2606:4700:10:20::/64', VPN);
+  for (let i = 1; i <= 4; i++) {
+    await stampOf({
+      headers: from(`2606:4700:10:20::${i}`),
+      ownerMark: undefined,
+      did: '',
+      realIps: [`1.1.3.${2 * i - 1}`, `1.1.3.${2 * i}`],
+    });
+  }
+  assert.equal(asked.length, 3);
+  assert.equal(redis.store.get(`visitors:net:real-by:2606:4700:10:20::/64:${DAY()}`), 8);
 });
 
 test('a data centre with a real address behind it takes that network’s kind', async (t) => {
@@ -297,9 +388,8 @@ test('claimed addresses are not looked up for a visitor on an open network', asy
 });
 
 test('past 100 a day, claimed addresses are not looked up', async (t) => {
-  noLookups(t);
+  const asked = noLookups(t);
   known('1.1.1.32', VPN);
-  known('1.1.1.33', HOME);
   redis.store.set(`visitors:net:real:${DAY()}`, 100);
   const stamp = await stampOf({
     headers: from('1.1.1.32'),
@@ -309,7 +399,17 @@ test('past 100 a day, claimed addresses are not looked up', async (t) => {
   });
   assert.equal(stamp.set.net_kind, 'vpn');
   assert.equal('real_ip' in stamp.set, false);
-  assert.equal(redis.keys.includes('visitors:net:1.1.1.33'), false);
+  assert.deepEqual(asked, []);
+
+  // A claimed address already cached still resolves.
+  known('1.1.1.34', HOME);
+  const cached = await stampOf({
+    headers: from('1.1.1.32'),
+    ownerMark: undefined,
+    did: 's',
+    realIps: ['1.1.1.34'],
+  });
+  assert.equal(cached.set.real_ip, '1.1.1.34');
 });
 
 test('no platform address: no lookups, labels from the mark and what they did', async (t) => {
@@ -370,7 +470,7 @@ test('a Redis error on the daily count costs the network labels and logs its nam
   noLookups(t);
   const logged = logs(t);
   known('1.1.1.51', VPN);
-  t.mock.method(redis, 'incr', async () => {
+  t.mock.method(redis, 'incrby', async () => {
     throw new TypeError('redis down at 1.1.1.51');
   });
   const stamp = await stampOf({

@@ -17,6 +17,14 @@ export const VISITOR_COOKIE = 'vid';
  */
 export const DID_COOKIE = 'vd';
 
+/**
+ * Set by the proxy once a page load arrives with a valid visitor id: this
+ * browser has come back, which counts as staying (`s`). Apart from `vd`, which
+ * marks a browser whose page script has reported and which a report's answer
+ * overwrites, so a report from a returning reader still knows it returned.
+ */
+export const RETURN_COOKIE = 'vr';
+
 const VISITOR_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** The longest PostHog cookie value read; posthog-js keeps its own far below this. */
@@ -50,6 +58,14 @@ function scopeOf(hostname: string): string {
  */
 export function didCookie(value: '0' | 's' | 'c', hostname: string): string {
   return `${DID_COOKIE}=${value}${scopeOf(hostname)}; HttpOnly`;
+}
+
+/**
+ * Set-Cookie value marking a return visit: the id cookie's scope and
+ * lifetime, and HttpOnly, since only the server reads it.
+ */
+export function returnCookie(hostname: string): string {
+  return `${RETURN_COOKIE}=1${scopeOf(hostname)}; HttpOnly`;
 }
 
 /** The level a `vd` cookie holds, or null when it is absent or malformed. */

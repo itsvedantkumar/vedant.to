@@ -1,8 +1,9 @@
 // The network behind a visitor's address, from proxycheck.io's v3 API: its name
 // as a person would say it and its kind (mobile data, a home or office line, a
-// VPN or relay, a data centre). Answers are cached in Redis for 30 days; misses
-// are capped per load and per UTC day so forged addresses cannot burn the free
-// allowance. Never throws: an address it cannot name reads as unknown.
+// VPN or relay, a data centre). Answers are cached in Redis for 30 days, an
+// IPv6 address's by its /64; misses are capped per load and per UTC day so
+// forged addresses cannot burn the free allowance. Never throws: an address it
+// cannot name reads as unknown.
 import { BlockList, isIP } from 'node:net';
 import { z } from 'zod';
 import { proxycheckKey } from '@/lib/env';
@@ -81,7 +82,28 @@ export function isPublicAddress(ip: string): boolean {
   return !PRIVATE.check(ip, family === 4 ? 'ipv4' : 'ipv6');
 }
 
-const cacheKey = (ip: string) => `visitors:net:${ip}`;
+/**
+ * Who `ip` is: an IPv4 address itself; an IPv6 one by its /64, since a single
+ * connection is handed a whole /64 and may send from any address in it. An
+ * IPv4-mapped IPv6 address is its IPv4 one.
+ */
+export function addressHolder(ip: string): string {
+  if (!ip.includes(':')) return ip;
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
+  if (mapped) return mapped[1];
+  const [head, tail] = ip.split('::');
+  const left = head ? head.split(':') : [];
+  const right = tail ? tail.split(':') : [];
+  // `::` stands for as many zero groups as the eight need; none for a malformed one.
+  const zeros = Math.max(0, 8 - left.length - right.length);
+  const groups =
+    tail === undefined ? left : [...left, ...Array<string>(zeros).fill('0'), ...right];
+  const prefix = groups.slice(0, 4).map((group) => parseInt(group, 16).toString(16));
+  return `${prefix.join(':')}::/64`;
+}
+
+/** One entry per holder: every address of an IPv6 /64 shares its network. */
+const cacheKey = (holder: string) => `visitors:net:${holder}`;
 
 const part = z.string().max(NAME_MAX).nullable();
 const cachedSchema = z.object({
@@ -241,27 +263,59 @@ type Store = {
 /**
  * Networks of the public addresses among `ips`, keyed by address. Cached ones
  * come from Redis; up to 200 misses per call (and 600 per UTC day across
- * loads) are asked of proxycheck. Any failure logs and returns what is known.
+ * loads) are asked of proxycheck, one address per holder. `allow`, when given,
+ * is asked only when some are not cached, with how many would be asked; false
+ * asks none, and what it throws is thrown. Any other failure logs and returns
+ * what is known.
  */
-export async function lookupNetworks(ips: string[]): Promise<Map<string, Network>> {
+export async function lookupNetworks(
+  ips: string[],
+  opts: { allow?: (misses: number) => Promise<boolean> } = {}
+): Promise<Map<string, Network>> {
   const found = new Map<string, Network>();
-  const wanted = [...new Set(ips.filter(isPublicAddress))];
-  if (wanted.length === 0) return found;
+  // Each public address's holder; the first address of a holder stands for it.
+  const holderOf = new Map<string, string>();
+  const holders = new Map<string, string>();
+  for (const ip of ips) {
+    if (holderOf.has(ip) || !isPublicAddress(ip)) continue;
+    const holder = addressHolder(ip);
+    holderOf.set(ip, holder);
+    if (!holders.has(holder)) holders.set(holder, ip);
+  }
+  if (holders.size === 0) return found;
+  const byHolder = new Map<string, Network>();
+  const resolved = () => {
+    for (const [ip, holder] of holderOf) {
+      const network = byHolder.get(holder);
+      if (network) found.set(ip, network);
+    }
+    return found;
+  };
   const store = redis as Store | null;
 
-  let misses = wanted;
+  const wanted = [...holders.keys()];
   if (store) {
     try {
       for (let i = 0; i < wanted.length; i += MGET_CHUNK) {
         const chunk = wanted.slice(i, i + MGET_CHUNK);
         const values = await store.mget(...chunk.map(cacheKey));
-        chunk.forEach((ip, j) => {
+        chunk.forEach((holder, j) => {
           const cached = cachedSchema.safeParse(values[j]);
-          if (cached.success) found.set(ip, cached.data);
+          if (cached.success) byHolder.set(holder, cached.data);
         });
       }
-      misses = wanted.filter((ip) => !found.has(ip)).slice(0, PER_LOAD);
-      if (misses.length === 0) return found;
+    } catch (err) {
+      logFailure(`redis ${reasonOf(err)}`);
+      return resolved();
+    }
+  }
+  let misses = [...holders]
+    .filter(([holder]) => !byHolder.has(holder))
+    .slice(0, PER_LOAD);
+  if (misses.length === 0) return resolved();
+  if (opts.allow && !(await opts.allow(misses.length))) return resolved();
+  if (store) {
+    try {
       const spentKey = `visitors:net:spent:${UTC_DAY()}`;
       const spent = await store.incrby(spentKey, misses.length);
       await store.expire(spentKey, SPENT_SECONDS);
@@ -269,20 +323,23 @@ export async function lookupNetworks(ips: string[]): Promise<Map<string, Network
       misses = misses.slice(0, fits);
     } catch (err) {
       logFailure(`redis ${reasonOf(err)}`);
-      return found;
+      return resolved();
     }
-  } else {
-    misses = misses.slice(0, PER_LOAD);
   }
 
   try {
     for (let i = 0; i < misses.length; i += PER_REQUEST) {
-      const asked = await ask(misses.slice(i, i + PER_REQUEST));
-      for (const [ip, network] of asked) found.set(ip, network);
+      const batch = misses.slice(i, i + PER_REQUEST);
+      const asked = await ask(batch.map(([, ip]) => ip));
+      const named = batch.flatMap(([holder, ip]) => {
+        const network = asked.get(ip);
+        return network ? [[holder, network] as const] : [];
+      });
+      for (const [holder, network] of named) byHolder.set(holder, network);
       if (store) {
         await Promise.all(
-          [...asked].map(([ip, network]) =>
-            store.set(cacheKey(ip), network, { ex: CACHE_SECONDS })
+          named.map(([holder, network]) =>
+            store.set(cacheKey(holder), network, { ex: CACHE_SECONDS })
           )
         );
       }
@@ -290,5 +347,5 @@ export async function lookupNetworks(ips: string[]): Promise<Map<string, Network
   } catch (err) {
     logFailure(err instanceof LookupError ? err.reason : reasonOf(err));
   }
-  return found;
+  return resolved();
 }

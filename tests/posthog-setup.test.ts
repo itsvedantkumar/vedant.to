@@ -464,6 +464,33 @@ test('--apply creates what is missing, wires the alert to the new insight and th
   assert.deepEqual(writes(ph.calls.slice(before)), []);
 });
 
+test('--apply prints the settings as they were before its first write, for a rollback', async () => {
+  const state = emptyState();
+  const ph = fakePostHog(state);
+  const out: string[] = [];
+  // What was printed when the first write went out.
+  const atFirstWrite: { lines?: string[] } = {};
+  const fetch = (async (input: string | URL | Request, init: RequestInit = {}) => {
+    if ((init.method ?? 'GET') !== 'GET') atFirstWrite.lines ??= [...out];
+    return ph.fetch(input, init);
+  }) as typeof globalThis.fetch;
+  const push = (line: string) => out.push(line);
+  const code = await main(['--project', PROJECT, '--apply'], {
+    fetch,
+    env: { POSTHOG_PERSONAL_API_KEY: KEY },
+    log: push,
+    error: push,
+  });
+  assert.equal(code, 0, out.join('\n'));
+  assert.ok(atFirstWrite.lines, 'nothing was written');
+  const line = atFirstWrite.lines.find((l) => l.startsWith('before: '));
+  assert.ok(line, out.join('\n'));
+  assert.deepEqual(JSON.parse(line.slice('before: '.length)), {
+    test_account_filters: [ORG_FILTER],
+    modifiers: null,
+  });
+});
+
 test('an insight left by an earlier run whose alert failed is reused, not made twice', async () => {
   const state = emptyState();
   state.insights.push({ id: 55, name: 'Page views per day (capture check)' });

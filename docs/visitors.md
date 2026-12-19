@@ -62,14 +62,19 @@ it. The first rule that matches wins:
 
 What the visitor did is a level, kept in the `vd` cookie and raised, never lowered:
 `c` clicked, `s` stayed 30 visible seconds, opened a second page or came back, `0` none
-reported. The page script reports a level when it rises (`lib/visitor-report.ts`); the proxy
-counts a return visit (a valid `vid` cookie) as `s`.
+reported. The page script reports a level when it rises (`lib/visitor-report.ts`), one
+report at a time, each with the WebRTC addresses its page load found. A return visit (a
+valid `vid` cookie) counts as `s`: the proxy raises `vd` when there is one and sets `vr=1`
+(HttpOnly), which `/api/seen` reads as `s`.
 
-The **recount rule** (what `scripts/visitor-labels.mjs` checks): owner: any event with
-`owner = true`, or the old person flag `$internal_or_test_user`. `c`: an `$autocapture`, or
-a `visitor_report` with `did = c`. `s`: two `$pageview`s, two `server_pageview`s, two
-distinct days, 30 seconds between first and last activity, or a `visitor_report` with
-`did = s`. Network: the stored `net_kind`.
+The **recount rule** (what `scripts/visitor-labels.mjs` checks): owner: the `owner` of the
+id's latest stamped event (a `server_pageview` or `visitor_report` carrying `kind`), as the
+visit reads the mark now; an id never stamped falls back to the old person flag
+`$internal_or_test_user`. `c`: an `$autocapture`, or a `visitor_report` with `did = c`. `s`:
+two `$pageview`s, two `server_pageview`s, two distinct days, a `visitor_report` with
+`did = s`, or, only for an id with no `visitor_report` at all (history from before reports),
+30 seconds between first and last activity: that span is wall clock, while a reporting
+browser's stay is 30 visible seconds. Network: the stored `net_kind`.
 
 - **Your wifi** (`your_wifi`): not the owner, on a home or office line, from an address the
   owner's marked browser visited from in the last 7 days. Mobile data, VPNs, relays and data
@@ -156,6 +161,13 @@ visitor id is the not-found page.
   passkey sign-in succeeds on the admin host and cleared at sign-out. It holds a token signed
   with `KEYSTATIC_SESSION_SECRET` (`signOwnerMark`) whose `sub` differs from a session's, so
   it opens nothing and a session token is not a mark. A forged or expired mark is ignored.
+  A mark is not revoked from the server: signing out clears it on that browser only, and
+  rotating the secret clears every mark.
+- **Self-labelling (accepted):** the public token in every browser can write any person
+  property on that browser's own person, so a visitor who uses the console can label
+  themselves, for example as `you`, and leave the counts. It touches no one else's record
+  (ids are random and never shown), and the old `own=1` cookie allowed the same. Decided
+  19 Dec 2026 not to sign labels.
 - **Owner addresses** (`lib/visitors/owner.ts`): the address the platform saw
   (`x-vercel-forwarded-for`, never a header the client sets) on each visit of a marked
   browser, at sign-in and on each signed-in load of the analytics pages. Kept in Redis 7
@@ -165,9 +177,11 @@ visitor id is the not-found page.
   JSON body of at most 512 bytes holding a level and up to four addresses, from a browser
   with a valid `vid` cookie and a browser user agent, under the page view's 120-an-hour cap
   per address. It names no visitor: it labels only its own cookie's person. Claimed
-  addresses are looked up only behind a VPN or data centre, two a report and 100 a day.
-- **Network lookups:** proxycheck.io, cached in Redis 30 days (`visitors:net:<ip>`) with
-  the place it reports. Only public, well-formed addresses are sent. At most 600 a UTC day (a
+  addresses are looked up only behind a VPN or data centre, two a report; uncached ones at
+  most 6 a day per sender and 100 a day in all.
+- **Network lookups:** proxycheck.io, cached in Redis 30 days (`visitors:net:<ip>`, an IPv6
+  address by its /64) with the place it reports. Only public, well-formed addresses are
+  sent. At most 600 a UTC day (a
   Redis counter), which leaves 400 of the free 1,000 a day for the whisper form. The key is
   `PROXYCHECK_API_KEY` ([ops.md](ops.md#secrets)).
 - **Keys:** the PostHog personal key (query), the public PostHog project token (label
@@ -233,8 +247,8 @@ It reads `POSTHOG_PERSONAL_API_KEY`, is safe to run again, and never deletes. It
 - the `No page views in a day` alert (and its insight), emailed to the PostHog account owner,
   so a silent capture is noticed.
 
-The dry run prints the project's current test-account filters and modifiers as one JSON
-line: keep it to undo. To undo: PATCH the project back to that line; set the transformation's
+Every run, `--apply` included, first prints the project's current test-account filters and
+modifiers as one JSON line: keep it to undo. To undo: PATCH the project back to that line; set the transformation's
 and the alert's `enabled` to `false` in PostHog. Person properties and cohorts are additive
 and can stay. Events the bot filter dropped are gone.
 
@@ -246,7 +260,9 @@ node scripts/visitor-labels.mjs --project <id> --range 90d --apply  # write the 
 ```
 
 It recounts every visitor's kind from raw events with the recount rule above and prints, per
-kind, the stored and the recounted count, the ids that differ (their last 8 characters), and
-the readers, quick looks, automated and yours the page should show for the range. With
+kind, the stored and the recounted count, the ids that differ (their last 8 characters), the
+stamped ids holding `net_ip` but no `net_kind` (a network lookup that never answered; count
+and up to 30 ids), and the readers, quick looks, automated and yours the page should show for
+the range. With
 `--apply` it writes the recounted `visitor_kind`, `scripted`, `your_wifi` and any missing
 facts from the latest events, and removes the old labels. Safe to run again.
