@@ -108,6 +108,7 @@ export const EVIDENCE_COLUMNS = [
   'id',
   'activity',
   'current',
+  'currentViews',
   'views',
   'clicks',
   'serverViews',
@@ -152,6 +153,7 @@ function evidenceSql(range) {
     'distinct_id',
     `countIf(${ACT})`,
     `toInt(${current})`,
+    range ? `countIf(event = '$pageview' AND timestamp >= ${RANGE_STARTS[range]})` : '0',
     "countIf(event = '$pageview')",
     "countIf(event = '$autocapture')",
     "countIf(event = 'server_pageview')",
@@ -181,6 +183,7 @@ const PERSONS_SQL = `SELECT distinct_id, ${PERSON_COLUMNS.slice(1)
  *   kind: VisitorKind,
  *   why: string,
  *   current: boolean,
+ *   currentViews: number,
  *   set: Record<string, unknown>,
  *   unset: string[],
  * }} Verdict
@@ -235,6 +238,7 @@ function verdictOf(e, p = {}) {
         : 'legacy flag'
       : (network ?? 'no network'),
     current: n('current') > 0,
+    currentViews: n('currentViews'),
     set,
     unset: OLD_LABELS.filter((key) => p[key] !== null && p[key] !== undefined),
   };
@@ -399,8 +403,13 @@ export async function main(args, io = {}) {
   if (range) {
     /** @param {VisitorKind} kind */
     const now = (kind) => verdicts.filter((v) => v.current && v.kind === kind).length;
+    // The overview's visitors count only readers with a script page view in
+    // the range, as PostHog's own unique-users trend does.
+    const viewed = verdicts.filter(
+      (v) => v.current && v.kind === 'reader' && v.currentViews > 0
+    ).length;
     log(
-      `${range}: ${now('reader')} readers · ${now('quick look')} quick looks · ${now('automated')} automated · ${now('you')} yours`
+      `${range}: ${now('reader')} readers (${viewed} with a page view) · ${now('quick look')} quick looks · ${now('automated')} automated · ${now('you')} yours`
     );
   }
 

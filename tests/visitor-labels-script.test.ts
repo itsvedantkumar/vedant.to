@@ -43,6 +43,7 @@ function seen(fields: Evidence = {}): Evidence {
   return {
     activity: 1,
     current: 1,
+    currentViews: 0,
     views: 0,
     clicks: 0,
     serverViews: 1,
@@ -197,7 +198,7 @@ test('each rule of the recount gives its kind, and --apply stores it', async () 
 test('a dry run prints stored against recounted and what the dashboard should show, sending nothing', async () => {
   const state = emptyState();
   state.persons.set(idOf(1), { visitor_kind: 'person', net_kind: 'line' });
-  state.evidence.set(idOf(1), seen({ views: 3 }));
+  state.evidence.set(idOf(1), seen({ views: 3, currentViews: 3 }));
   state.persons.set(idOf(2), { visitor_kind: 'person', net_kind: 'line' });
   state.evidence.set(idOf(2), seen({ views: 1 }));
   state.persons.set(idOf(3), { visitor_kind: 'automated', net_kind: 'data-centre' });
@@ -222,7 +223,11 @@ test('a dry run prints stored against recounted and what the dashboard should sh
   assert.match(text, /^\(none\)\s+2\s+0$/m);
   assert.match(text, /differ: 4 of 5 ids/);
   assert.match(text, /…00000004\s+\(none\) → you \(legacy flag\)/);
-  assert.match(text, /90d: 1 readers · 1 quick looks · 1 automated · 1 yours/);
+  // The overview's visitors: readers with a script page view in the range.
+  assert.match(
+    text,
+    /90d: 1 readers \(1 with a page view\) · 1 quick looks · 1 automated · 1 yours/
+  );
   assert.match(text, /dry run/i);
   // Ids are cut to 8 characters, the key never printed.
   assert.ok(!text.includes(idOf(1)));
