@@ -1,18 +1,20 @@
 // /dashboard/analytics/visitors/<id>: one visitor, all-time, everything known
-// about them (lib/visitors/detail.ts) in the order the owner asks it: who they
-// are and on what device, where each source puts their address, who owns it,
-// every address and TLS fingerprint seen, their browser fingerprint and the
-// other ids that are probably them, every other property they sent, then each
-// visit with the pages read, outbound clicks, copied text and the recording.
+// about them (lib/visitors/detail.ts) in the order the owner asks it: where
+// they are, on what device and network and how they first came, then where
+// each source puts their address (behind a tap), who owns it, every address
+// and TLS fingerprint seen, their browser fingerprint and the other ids that
+// are probably them, every other property they sent, then each visit with
+// the pages read, outbound clicks, copied text and the recording. What they
+// are (`visitor_kind`) was decided at the visit and is only shown here.
 import { Fragment } from 'react';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { requireDashboardSession } from '@/lib/dashboard/session';
-import { pageTitles, sitePages, titleOf } from '@/lib/dashboard/page-titles';
+import { pageTitles, titleOf } from '@/lib/dashboard/page-titles';
 import { posthogQueryEnv } from '@/lib/env';
 import { POSTHOG_APP_URL } from '@/lib/posthog/query';
 import { formatCount, formatDuration } from '@/lib/posthog/format';
-import type { Step, Visit, Visitor } from '@/lib/visitors/census';
+import type { Step, Visit, Visitor } from '@/lib/visitors/read';
 import {
   visitorDetail,
   type AddressSeen,
@@ -48,8 +50,8 @@ import {
 
 // Read fresh on every visit, and the nonce CSP needs a per-request render.
 export const dynamic = 'force-dynamic';
-// The visitor's queries and the range's census together (up to 10 s each),
-// network lookups (up to 8 s) and owner lookups (up to 6 s a batch).
+// The visitor's queries and the range's read together (up to 20 s), then
+// owner lookups (up to 6 s a batch).
 export const maxDuration = 60;
 
 export const metadata = { title: 'visitor' };
@@ -134,7 +136,11 @@ function placeWords(v: Visitor): string {
 
 type Fact = { term: string; words: string | null };
 
-/** What is known about a visitor at a glance; unknown facts are left out. */
+/**
+ * What is known about a visitor at a glance, the four a person is recognised
+ * by first (place, device, network, how they first came); unknown facts are
+ * left out.
+ */
 function factsOf(v: Visitor, now: string): Fact[] {
   const screen =
     v.screenWidth && v.screenHeight ? `${v.screenWidth} × ${v.screenHeight}` : null;
@@ -152,6 +158,7 @@ function factsOf(v: Visitor, now: string): Fact[] {
   const os = joined([v.os === 'Mac OS X' ? 'macOS' : v.os, osVersionOf(v)], ' ');
   const browser = joined([v.browser, v.browserVersion], ' ');
   const facts: Fact[] = [
+    { term: 'place', words: placeWords(v) },
     {
       term: 'device',
       // A part the device words already say (a blocked reader's `windows pc ·
@@ -161,6 +168,11 @@ function factsOf(v: Visitor, now: string): Fact[] {
           (part, i) => i === 0 || !device.includes(part)
         )
       ),
+    },
+    { term: 'network', words: network },
+    {
+      term: 'first seen',
+      words: `${dayWords(v.firstSeen, now)}, came in ${v.sourceSite}`,
     },
     {
       term: 'hardware',
@@ -174,15 +186,9 @@ function factsOf(v: Visitor, now: string): Fact[] {
     // realAddressWords says `real address <ip>`: the term, then the address.
     { term: 'real address', words: realAddressWords(v) && v.realIp },
     { term: 'address', words: v.ip },
-    { term: 'network', words: network },
-    { term: 'place', words: placeWords(v) },
     {
       term: 'language and clock',
       words: joined([v.facts.languages ?? v.language, v.zone]).toLowerCase(),
-    },
-    {
-      term: 'first seen',
-      words: `${dayWords(v.firstSeen, now)}, came in ${v.sourceSite}`,
     },
     {
       term: 'visits',
@@ -213,11 +219,46 @@ function Facts({ facts }: { facts: Fact[] }) {
   );
 }
 
-/** Each source's place for an address: what it names, its point and radius, and a map. */
+/**
+ * A group that opens on a tap: its name and how many it holds, then its
+ * content. Only `open` ones start open.
+ */
+function Disclosure({
+  label,
+  n,
+  open = false,
+  children,
+}: {
+  label: string;
+  n: number;
+  open?: boolean;
+  children: React.ReactNode;
+}) {
+  return (
+    <details open={open} className="group">
+      <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 text-sm text-gray-900 dark:text-zinc-100 [&::-webkit-details-marker]:hidden">
+        <span
+          aria-hidden
+          className={`w-3 text-xs transition-transform group-open:rotate-90 ${MUTED}`}
+        >
+          ▸
+        </span>
+        {label}
+        <span className={`text-xs ${MUTED}`}>{formatCount(n)}</span>
+      </summary>
+      {children}
+    </details>
+  );
+}
+
+/**
+ * Each source's place for an address, behind one tap (the place shown is
+ * `placeOf`'s, in what we know): what it names, its point and radius, and a map.
+ */
 function Places({ places }: { places: PlaceReport[] }) {
   return (
-    <>
-      <ol className="grid gap-3 text-sm">
+    <Disclosure label="each source" n={places.length}>
+      <ol className="grid gap-3 pb-3 text-sm">
         {places.map((p, i) => {
           const point = p.lat !== null && p.lon !== null ? `${p.lat}, ${p.lon}` : null;
           const radius =
@@ -250,8 +291,8 @@ function Places({ places }: { places: PlaceReport[] }) {
           );
         })}
       </ol>
-      <p className={`mt-3 text-[13px] ${MUTED}`}>{PLACE_NOTE}</p>
-    </>
+      <p className={`pb-3 text-[13px] ${MUTED}`}>{PLACE_NOTE}</p>
+    </Disclosure>
   );
 }
 
@@ -361,17 +402,12 @@ function Properties({ groups }: { groups: [PropertyGroup, Property[]][] }) {
   return (
     <div className="divide-y divide-gray-100 dark:divide-zinc-800">
       {groups.map(([group, properties]) => (
-        <details key={group} open={group === 'device'} className="group">
-          <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 text-sm text-gray-900 dark:text-zinc-100 [&::-webkit-details-marker]:hidden">
-            <span
-              aria-hidden
-              className={`w-3 text-xs transition-transform group-open:rotate-90 ${MUTED}`}
-            >
-              ▸
-            </span>
-            {GROUP_WORDS[group]}
-            <span className={`text-xs ${MUTED}`}>{formatCount(properties.length)}</span>
-          </summary>
+        <Disclosure
+          key={group}
+          label={GROUP_WORDS[group]}
+          n={properties.length}
+          open={group === 'device'}
+        >
           <dl className="grid gap-1 pb-3 text-[13px]">
             {properties.map(({ key, value }) => (
               <div key={key} className="flex flex-wrap gap-x-2">
@@ -380,7 +416,7 @@ function Properties({ groups }: { groups: [PropertyGroup, Property[]][] }) {
               </div>
             ))}
           </dl>
-        </details>
+        </Disclosure>
       ))}
     </div>
   );
@@ -495,17 +531,14 @@ export default async function VisitorPage({
     );
   }
   const query = await searchParams;
-  // The range picks the census the links come from; the page is all-time.
+  // The range picks the read the links come from; the page is all-time.
   const range = analyticsRangeSchema.parse(query.range);
   const me = includeMineSchema.parse(query.me) ? '&me=1' : '';
 
   let detail: VisitorDetail | null;
   let titles: Map<string, string>;
   try {
-    [detail, titles] = await Promise.all([
-      sitePages().then((pages) => visitorDetail(env, id, range, pages)),
-      pageTitles(),
-    ]);
+    [detail, titles] = await Promise.all([visitorDetail(env, id, range), pageTitles()]);
   } catch (err) {
     const why = err instanceof Error ? `${err.name}: ${err.message}` : 'unknown';
     console.error(`analytics: visitor failed (${why})`);
@@ -520,8 +553,7 @@ export default async function VisitorPage({
   }
   if (!detail) notFound();
   const { visitor, now } = detail;
-  const automated = visitor.verdict.kind === 'automated';
-  const tag = automated ? 'automated' : tagOf(visitor);
+  const tag = visitor.kind === 'automated' ? 'automated' : tagOf(visitor);
   const groups = (
     Object.entries(detail.properties) as [PropertyGroup, Property[]][]
   ).filter(([, properties]) => properties.length > 0);
@@ -533,15 +565,14 @@ export default async function VisitorPage({
         <h1 className={`min-w-0 break-words ${H1}`}>
           {visitorTitle(visitor, placeOf(visitor).countryCode)}
         </h1>
-        {tag && (
-          <span className={tagClass(tag === 'you' || tag === 'probably you')}>{tag}</span>
+        {tag && <span className={tagClass(tag)}>{tag}</span>}
+        {visitor.script === 'blocked' && (
+          <span className={tagClass('blocked')}>blocked</span>
         )}
-        {visitor.script === 'blocked' && <span className={tagClass(false)}>blocked</span>}
       </div>
       <p className={`mt-1 wrap-anywhere text-sm ${MUTED}`}>
         {`${detail.name} · ${visitor.id}`}
       </p>
-      {automated && <p className={`text-sm ${MUTED}`}>{visitor.verdict.why}</p>}
       <div className="mt-6 grid grid-cols-1 items-start gap-4 lg:grid-cols-12">
         <div className="flex min-w-0 flex-col gap-4 lg:col-span-4">
           <Card title="what we know" span={12}>

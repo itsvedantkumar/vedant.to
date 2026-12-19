@@ -1,33 +1,30 @@
 // /dashboard/analytics: who visited, what they read, where they came from and
 // how they moved through the site, as a dashboard of cards from PostHog's
-// numbers. The census of visitors says who is the owner and who is automated,
-// so every card can leave them out. The cards start beside it, leaving out
-// only what PostHog's stored labels say; when the census labels anyone the
-// stored copy does not know yet, the cards ask again without them. Each card
-// asks PostHog on its own, so one failed query costs one card. The heading
-// and range picker are sent at once; each card streams in as its answer lands.
+// numbers. Who counts was decided once at each visit (`visitor_kind`,
+// lib/visitors/stamp.ts): the cards count readers, the owner's own visitors
+// only with `?me=1`. One read of the visitors feeds ten cards; the right now,
+// flow and problems cards each ask PostHog on their own beside it, so one
+// failed query costs only the cards that need it. The heading and range picker
+// are sent at once; each card streams in as its answer lands.
 import { Suspense } from 'react';
 import { headers } from 'next/headers';
 import { requireDashboardSession } from '@/lib/dashboard/session';
-import { pageTitles, sitePages } from '@/lib/dashboard/page-titles';
+import { pageTitles } from '@/lib/dashboard/page-titles';
 import { posthogQueryEnv } from '@/lib/env';
 import { analyticsRangeSchema, includeMineSchema } from '@/lib/validation';
 import {
   POSTHOG_APP_URL,
-  type Audience,
   fetchFlow,
   fetchLive,
-  fetchOverview,
-  fetchPages,
   fetchProblems,
-  fetchSources,
 } from '@/lib/posthog/query';
-import { audienceOf, saveLabels, takeCensus } from '@/lib/visitors/census';
+import { saveGroups } from '@/lib/visitors/groups';
 import { recordOwnerAddress } from '@/lib/visitors/owner';
+import { readVisitors } from '@/lib/visitors/read';
 import {
   AnalyticsReport,
   NotConnected,
-  type CardAnswers,
+  type ReportData,
   type Settled,
 } from '@/components/dashboard/analytics/report';
 import { RangePicker } from '@/components/dashboard/analytics/range-picker';
@@ -35,9 +32,8 @@ import { RangePicker } from '@/components/dashboard/analytics/range-picker';
 // Numbers are read fresh on every visit, and the nonce CSP needs a per-request render.
 export const dynamic = 'force-dynamic';
 
-// The census (up to 40 s: two 20 s queries in a row), network lookups (up to
-// 8 s) and the cards asked again (up to 10 s) run one after another in the
-// worst case, before the stream ends.
+// The read of the visitors (up to 20 s), then the groups' save (up to 5 s),
+// before the stream ends.
 export const maxDuration = 60;
 
 export const metadata = { title: 'analytics' };
@@ -60,8 +56,8 @@ function settle<T>(promise: Promise<T>): Settled<T> {
 }
 
 /**
- * Renders nothing once the census's labels are saved: it keeps the response
- * open until then without holding back any card.
+ * Renders nothing once the groups are saved: it keeps the response open until
+ * then without holding back any card.
  */
 async function LabelsSaved({ saving }: { saving: Promise<unknown> }) {
   await saving;
@@ -74,8 +70,8 @@ export default async function AnalyticsPage({
   searchParams: Promise<{ range?: string | string[]; me?: string | string[] }>;
 }) {
   await requireDashboardSession('/dashboard/analytics');
-  // Before the census, so a line the owner is on for the first time counts
-  // on this very load.
+  // Another browser on this address, on a home or office line, is tagged
+  // `your wifi` at its visits.
   await recordOwnerAddress({ headers: await headers() });
   const params = await searchParams;
   const range = analyticsRangeSchema.parse(params.range);
@@ -91,40 +87,22 @@ export default async function AnalyticsPage({
     );
   }
 
-  const cards = (audience: Audience): CardAnswers => ({
-    overview: settle(fetchOverview(env, range, audience)),
+  const audience = { mine };
+  // Six PostHog queries in all: three for the read, one for each other card.
+  const data: ReportData = {
+    read: settle(readVisitors(env, range)),
     live: settle(fetchLive(env, audience)),
-    sources: settle(fetchSources(env, range, audience)),
-    pages: settle(fetchPages(env, range, audience)),
     flow: settle(fetchFlow(env, range, audience)),
     problems: settle(fetchProblems(env, range, audience)),
-  });
-  // Shown as each lands; left running when the census makes it stale.
-  const early = cards(audienceOf(null, mine));
-  // sitePages never rejects: null when the content cannot be read.
-  const census = settle(sitePages().then((paths) => takeCensus(env, range, paths)));
-  const standing = census.then((result) => {
-    const audience = audienceOf(
-      result.status === 'fulfilled' ? result.value : null,
-      mine
-    );
-    return audience.pending.length > 0 ? cards(audience) : early;
-  });
-  const final: CardAnswers = {
-    overview: standing.then((answers) => answers.overview),
-    live: standing.then((answers) => answers.live),
-    sources: standing.then((answers) => answers.sources),
-    pages: standing.then((answers) => answers.pages),
-    flow: standing.then((answers) => answers.flow),
-    problems: standing.then((answers) => answers.problems),
+    titles: pageTitles(),
   };
-  void census.then((result) => logFailure('visitors', result));
-  for (const [card, answer] of Object.entries(final)) {
+  const { read, live, flow, problems } = data;
+  for (const [card, answer] of Object.entries({ visitors: read, live, flow, problems })) {
     void answer.then((result) => logFailure(card, result));
   }
   // Beside the cards: the page is right without it, and it never throws.
-  const saving = census.then(
-    (result) => result.status === 'fulfilled' && saveLabels(result.value)
+  const saving = read.then(
+    (result) => result.status === 'fulfilled' && saveGroups(result.value)
   );
 
   // data-wide widens the dashboard layout's <main> to the card grid.
@@ -137,7 +115,7 @@ export default async function AnalyticsPage({
       <AnalyticsReport
         range={range}
         mine={mine}
-        data={{ early, final, census, titles: pageTitles() }}
+        data={data}
         posthogUrl={`${POSTHOG_APP_URL}/project/${env.projectId}/web`}
       />
       <Suspense fallback={null}>

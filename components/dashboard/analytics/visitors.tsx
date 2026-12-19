@@ -1,14 +1,15 @@
 // Visitor pieces the analytics page and the visitors pages share: the line that
 // says who was left out (with the switch that brings the owner's own visitors
-// back), the line that sets what the server saw against what the script
-// reported, and the rows of visitors. Server components: no hooks.
+// back and the link to the quick looks), the line that sets what the server
+// saw against what the script reported, and the rows of visitors. Server
+// components: no hooks.
 import { Fragment } from 'react';
 import Link from 'next/link';
 import { titleOf } from '@/lib/dashboard/page-titles';
 import { formatCount } from '@/lib/posthog/format';
 import { FOCUS_RING } from '@/lib/styles';
 import type { VisitorSeen } from '@/lib/validation';
-import type { ServerSince, Visitor } from '@/lib/visitors/census';
+import type { ServerSince, Visitor } from '@/lib/visitors/read';
 import {
   dayWords,
   depthOf,
@@ -20,6 +21,7 @@ import {
   tagOf,
   visitorName,
   whenWords,
+  type Tag,
   type View,
 } from '@/lib/visitors/labels';
 import { MUTED } from './ui';
@@ -32,39 +34,66 @@ export function counted(n: number, one: string, many = `${one}s`): string {
 /** An underlined muted link, 44 px tall so a thumb hits it. */
 export const LINE_LINK = `inline-flex min-h-11 items-center underline underline-offset-3 hover:text-blue-600 dark:hover:text-blue-400 transition-colors ${FOCUS_RING}`;
 
-/** A tag's outline: the accent for the owner's own, muted for the rest. */
-export function tagClass(accent: boolean): string {
-  const tone = accent
-    ? 'border-blue-600 text-blue-600 dark:border-blue-400 dark:text-blue-400'
-    : 'border-gray-200 text-gray-500 dark:border-zinc-800 dark:text-zinc-400';
+/** A tag's outline: the accent for the owner's own (`you`, `your wifi`), muted for the rest. */
+export function tagClass(tag: Tag | 'automated' | 'blocked'): string {
+  const tone =
+    tag === 'you' || tag === 'your wifi'
+      ? 'border-blue-600 text-blue-600 dark:border-blue-400 dark:text-blue-400'
+      : 'border-gray-200 text-gray-500 dark:border-zinc-800 dark:text-zinc-400';
   return `shrink-0 whitespace-nowrap rounded-full border px-2 text-xs leading-[18px] ${tone}`;
 }
 
 /**
- * Who the numbers leave out, under the range picker, and the switch that
- * brings the owner's own visitors in (`href` toggles `me`, keeping the range
- * and group). No switch when none of the visitors were his.
+ * Who the numbers leave out, under the range picker: the owner's own
+ * visitors, automated ones, quick looks (a link to their list, `quickHref`)
+ * and ids not labelled yet. Then the switch that brings the owner's own
+ * visitors in (`href` toggles `me`, keeping the range and group); no switch
+ * when none of the visitors were his.
  */
 export function LeftOut({
   left,
   mine,
   href,
+  quickHref,
 }: {
   left: View['left'];
   mine: boolean;
   href: string;
+  quickHref: string;
 }) {
   const yours =
     left.mine > 0
       ? counted(left.mine, 'visitor that was you', 'visitors that were you')
       : null;
-  const automated =
-    left.automated > 0 ? `${formatCount(left.automated)} automated` : null;
-  let words: string;
-  if (!yours && !automated) words = 'nothing left out.';
-  else if (mine && yours) {
-    words = `including ${yours}${automated ? ` · left out: ${automated}` : ''}`;
-  } else words = `left out: ${[yours, automated].filter(Boolean).join(' · ')}`;
+  const out: React.ReactNode[] = [];
+  if (yours && !mine) out.push(yours);
+  if (left.automated > 0) out.push(`${formatCount(left.automated)} automated`);
+  if (left.quick > 0) {
+    out.push(
+      <Link href={quickHref} prefetch={false} className={LINE_LINK}>
+        {counted(left.quick, 'quick look')}
+      </Link>
+    );
+  }
+  if (left.unlabelled > 0) out.push(`${formatCount(left.unlabelled)} not labelled yet`);
+  const list = out.map((part, i) => (
+    // By position: the parts never move within one render.
+    <Fragment key={i}>
+      {i > 0 && ' · '}
+      {part}
+    </Fragment>
+  ));
+  let words: React.ReactNode;
+  if (mine && yours) {
+    words = (
+      <>
+        {`including ${yours}`}
+        {out.length > 0 && ' · left out: '}
+        {list}
+      </>
+    );
+  } else if (out.length > 0) words = <>left out: {list}</>;
+  else words = 'nothing left out.';
   return (
     <p
       className={`mt-1 mb-1 flex flex-wrap items-center justify-between gap-x-4 text-[13px] ${MUTED}`}
@@ -231,13 +260,9 @@ export function VisitorRows({
                 <span className="min-w-0 truncate text-sm text-gray-900 group-hover:text-blue-600 dark:text-zinc-100 dark:group-hover:text-blue-400 transition-colors">
                   {visitorTitle(v, home)}
                 </span>
-                {tag && (
-                  <span className={tagClass(tag === 'you' || tag === 'probably you')}>
-                    {tag}
-                  </span>
-                )}
+                {tag && <span className={tagClass(tag)}>{tag}</span>}
                 {v.script === 'blocked' && (
-                  <span className={tagClass(false)}>blocked</span>
+                  <span className={tagClass('blocked')}>blocked</span>
                 )}
                 <span
                   className={`ml-auto shrink-0 whitespace-nowrap pl-1 text-xs tabular-nums ${MUTED}`}

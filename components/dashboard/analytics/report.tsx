@@ -15,7 +15,8 @@ import {
 } from '@/lib/posthog/query';
 import { FOCUS_RING } from '@/lib/styles';
 import type { AnalyticsRange } from '@/lib/validation';
-import type { Census, ServerSince, Visitor } from '@/lib/visitors/census';
+import { cardsOf } from '@/lib/visitors/cards';
+import type { ServerSince, Visitor, Visitors } from '@/lib/visitors/read';
 import {
   placeOf,
   viewOf,
@@ -36,31 +37,22 @@ const STANDALONE_LINK = `text-gray-500 dark:text-zinc-400 hover:text-blue-600 da
 /** A query's answer once it lands: a promise that never rejects. */
 export type Settled<T> = Promise<PromiseSettledResult<T>>;
 
-/** The six query cards' answers, one promise each, so each card lands on its own. */
-export type CardAnswers = {
-  overview: Settled<Overview>;
+/** The page's answers, one promise each, so each card lands on its own. */
+export type ReportData = {
+  /** Everyone seen in the range and the period before; it feeds the left-out line and ten cards. */
+  read: Settled<Visitors>;
   live: Settled<Live>;
-  sources: Settled<Sources>;
-  pages: Settled<PageRow[]>;
   flow: Settled<FlowRow[]>;
   problems: Settled<Problems>;
-};
-
-export type ReportData = {
-  /** The cards' first answers, asked beside the census. */
-  early: CardAnswers;
-  /** The answers that stand: `early`'s, or asked again with the ids the census labelled. */
-  final: CardAnswers;
-  /** Everyone seen, judged; it feeds the left-out line and seven cards. */
-  census: Settled<Census>;
   /** Page path -> what a person would call it (post title, daily date). */
   titles: Promise<Map<string, string>>;
 };
 
-/** What the census-fed parts show: the visitors as counted, and its clocks. */
+/** What the read-fed parts show: the visitors as counted, the cards' numbers, and the clocks. */
 type Seen = {
   view: View;
-  /** PostHog's clock from the census, for "2h ago". */
+  cards: { overview: Overview; sources: Sources; pages: PageRow[] };
+  /** PostHog's clock from the read, for "2h ago". */
   now: string;
   /** When the server began counting readers; null when it saw none of them. */
   serverSince: ServerSince | null;
@@ -149,26 +141,23 @@ function countedAgain(rows: readonly Visitor[]): number {
 }
 
 /**
- * A card's skeleton until its first answer lands, then that answer until the
- * one that stands replaces it (the same, unless the census labelled anyone new).
+ * What the read-fed parts show. The cards count every reader seen in the
+ * range or the period before it (the owner's own too with `mine`):
+ * `cardsOf` splits them by period. The rest count the range's own.
  */
-function Staged({
-  size,
-  early,
-  final,
-}: {
-  size: CardSize;
-  early: React.ReactNode;
-  final: React.ReactNode;
-}) {
-  return (
-    <Suspense fallback={<CardSkeleton size={size} />}>
-      <Suspense fallback={early}>{final}</Suspense>
-    </Suspense>
+function seenOf(range: AnalyticsRange, mine: boolean, read: Visitors): Seen {
+  const kept = read.visitors.filter(
+    (v) => v.kind === 'reader' || (mine && v.kind === 'you')
   );
+  return {
+    view: viewOf(read.visitors, { mine }),
+    cards: cardsOf(range, read, kept),
+    now: read.now,
+    serverSince: read.serverSince,
+  };
 }
 
-/** A census-fed card: its skeleton until the census lands. */
+/** A card: its skeleton until its answer lands. */
 function Streamed({ size, children }: { size: CardSize; children: React.ReactNode }) {
   return <Suspense fallback={<CardSkeleton size={size} />}>{children}</Suspense>;
 }
@@ -272,10 +261,10 @@ function LatestVisitors({
 }
 
 /**
- * Who was left out and what the server saw, under the range picker. Without a
- * census, a spacer keeps the cards 24 px under the picker.
+ * Who was left out and what the server saw, under the range picker. Without
+ * the read, a spacer keeps the cards 24 px under the picker.
  */
-async function CensusLines({
+async function ReadLines({
   seen,
   range,
   mine,
@@ -297,6 +286,7 @@ async function CensusLines({
         left={view.left}
         mine={mine}
         href={`/dashboard/analytics?range=${range}${mine ? '' : '&me=1'}`}
+        quickHref={`${VISITORS_PATH}${query}&kind=quick`}
       />
       <SeenLine rows={view.rows} since={serverSince} href={`${VISITORS_PATH}${query}`} />
     </div>
@@ -304,24 +294,22 @@ async function CensusLines({
 }
 
 /**
- * The headline numbers. With the census (`seen`), the readers a fingerprint
- * links to someone already counted are said under them.
+ * The headline numbers, and under them the readers a fingerprint links to
+ * someone already counted.
  */
 async function OverviewCard({
-  answer,
   seen,
   range,
 }: {
-  answer: Settled<Overview>;
-  seen?: Settled<Seen>;
+  seen: Settled<Seen>;
   range: AnalyticsRange;
 }) {
-  const [overview, people] = await Promise.all([answer, seen]);
-  const again = people?.status === 'fulfilled' ? countedAgain(people.value.view.rows) : 0;
+  const result = await seen;
+  const again = result.status === 'fulfilled' ? countedAgain(result.value.view.rows) : 0;
   return (
-    <Card title="people who visited" span={8} hideTitle={overview.status === 'fulfilled'}>
-      {settled(overview, (value) => (
-        <TrendCard overview={value} words={WORDS[range]} note={SCRIPT_ONLY} />
+    <Card title="people who visited" span={8} hideTitle={result.status === 'fulfilled'}>
+      {settled(result, ({ cards }) => (
+        <TrendCard overview={cards.overview} words={WORDS[range]} note={SCRIPT_ONLY} />
       ))}
       {again > 0 && (
         <p className={`mt-2 text-[13px] ${MUTED}`}>
@@ -412,34 +400,34 @@ async function LatestCard({
   );
 }
 
-async function SourcesCard({ answer }: { answer: Settled<Sources> }) {
-  const sources = await answer;
+async function SourcesCard({ seen }: { seen: Settled<Seen> }) {
+  const result = await seen;
   return (
     <Card title="where they came from" span={4}>
-      {settled(sources, (value) => (
-        <SourcesList sources={value} />
+      {settled(result, ({ cards }) => (
+        <SourcesList sources={cards.sources} />
       ))}
     </Card>
   );
 }
 
 async function PagesCard({
-  answer,
+  seen,
   titles,
 }: {
-  answer: Settled<PageRow[]>;
+  seen: Settled<Seen>;
   titles: Promise<Map<string, string>>;
 }) {
-  const [pages, names] = await Promise.all([answer, titles]);
+  const [result, names] = await Promise.all([seen, titles]);
   return (
     <Card title="what they read" span={4}>
-      {settled(pages, (value) =>
-        value.length === 0 ? (
+      {settled(result, ({ cards }) =>
+        cards.pages.length === 0 ? (
           <Empty />
         ) : (
           <BarList
             unit="visitors"
-            rows={value.map((page) => ({
+            rows={cards.pages.map((page) => ({
               label: titleOf(names, page.path),
               count: page.visitors,
               note: page.depth === null ? undefined : `read ${page.depth}%`,
@@ -534,10 +522,9 @@ function ProblemStats({ problems }: { problems: Problems }) {
 
 /**
  * The analytics dashboard: the left-out line, then thirteen cards, each
- * streamed in at its skeleton's size as its answer lands. Six come from their
- * own queries, shown on their first answer and replaced by the one that
- * stands; seven, the left-out line and the headline's second line wait for the
- * census of visitors.
+ * streamed in at its skeleton's size as its answer lands. Three come from
+ * their own queries; the left-out line and the other ten wait for the read of
+ * the visitors.
  */
 export function AnalyticsReport({
   range,
@@ -551,37 +538,26 @@ export function AnalyticsReport({
   data: ReportData;
   posthogUrl: string;
 }) {
-  const { early, final, titles } = data;
-  // Counted once, for every census-fed part.
-  const seen: Settled<Seen> = data.census.then((result) =>
+  const { titles } = data;
+  // Counted once, for every read-fed part.
+  const seen: Settled<Seen> = data.read.then((result) =>
     result.status === 'fulfilled'
-      ? {
-          status: 'fulfilled',
-          value: {
-            view: viewOf(result.value.visitors, { mine }),
-            now: result.value.now,
-            serverSince: result.value.serverSince,
-          },
-        }
+      ? { status: 'fulfilled', value: seenOf(range, mine, result.value) }
       : result
   );
   const query = `?range=${range}${mine ? '&me=1' : ''}`;
   return (
     <>
       <Suspense fallback={<LinesSkeleton />}>
-        <CensusLines seen={seen} range={range} mine={mine} query={query} />
+        <ReadLines seen={seen} range={range} mine={mine} query={query} />
       </Suspense>
       <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-12">
-        <Staged
-          size="overview"
-          early={<OverviewCard answer={early.overview} range={range} />}
-          final={<OverviewCard answer={final.overview} seen={seen} range={range} />}
-        />
-        <Staged
-          size="live"
-          early={<RightNowCard answer={early.live} titles={titles} mine={mine} />}
-          final={<RightNowCard answer={final.live} titles={titles} mine={mine} />}
-        />
+        <Streamed size="overview">
+          <OverviewCard seen={seen} range={range} />
+        </Streamed>
+        <Streamed size="live">
+          <RightNowCard answer={data.live} titles={titles} mine={mine} />
+        </Streamed>
         {GROUP_CARDS.map(({ dim, title }) => (
           <Streamed key={dim} size="group">
             <GroupCard dim={dim} title={title} seen={seen} query={query} />
@@ -590,32 +566,24 @@ export function AnalyticsReport({
         <Streamed size="latest">
           <LatestCard seen={seen} titles={titles} query={query} />
         </Streamed>
-        <Staged
-          size="sources"
-          early={<SourcesCard answer={early.sources} />}
-          final={<SourcesCard answer={final.sources} />}
-        />
-        <Staged
-          size="pages"
-          early={<PagesCard answer={early.pages} titles={titles} />}
-          final={<PagesCard answer={final.pages} titles={titles} />}
-        />
+        <Streamed size="sources">
+          <SourcesCard seen={seen} />
+        </Streamed>
+        <Streamed size="pages">
+          <PagesCard seen={seen} titles={titles} />
+        </Streamed>
         <Streamed size="tech">
           <TechCard seen={seen} />
         </Streamed>
         <Streamed size="places">
           <PlacesCard seen={seen} />
         </Streamed>
-        <Staged
-          size="flow"
-          early={<FlowCard answer={early.flow} titles={titles} />}
-          final={<FlowCard answer={final.flow} titles={titles} />}
-        />
-        <Staged
-          size="problems"
-          early={<ProblemsCard answer={early.problems} />}
-          final={<ProblemsCard answer={final.problems} />}
-        />
+        <Streamed size="flow">
+          <FlowCard answer={data.flow} titles={titles} />
+        </Streamed>
+        <Streamed size="problems">
+          <ProblemsCard answer={data.problems} />
+        </Streamed>
       </div>
       <p className="mt-12 text-sm">
         <a href={posthogUrl} className={STANDALONE_LINK}>
