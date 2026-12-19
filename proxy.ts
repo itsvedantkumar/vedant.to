@@ -1,14 +1,26 @@
 // Next 16 renamed the middleware.ts file convention to proxy.ts; this is that file.
 import { type NextFetchEvent, NextRequest, NextResponse } from 'next/server';
 import { isAdminHost } from '@/lib/admin/host';
-import { isTrackedPath, OWNER_COOKIE, shouldInitAnalytics } from '@/lib/analytics';
+import {
+  isTrackedPath,
+  OWNER_COOKIE,
+  ownerCookie,
+  shouldInitAnalytics,
+} from '@/lib/analytics';
 import { consentCookie, consentState } from '@/lib/consent';
-import { SESSION_COOKIE, verifySession } from '@/lib/auth/session';
+import { sessionStanding } from '@/lib/auth/guard';
+import {
+  SESSION_COOKIE,
+  signOwnerMark,
+  verifyOwnerMark,
+  verifySession,
+} from '@/lib/auth/session';
 import { ADMIN_URL } from '@/lib/constants';
 import { DIARY_REFERRER, DIARY_ROBOTS } from '@/lib/diary/headers.mjs';
 import { isDiaryHost } from '@/lib/diary/host';
 import { authEnv, isProduction, r2Env, runtimeEnv } from '@/lib/env';
 import { captureServerPageview } from '@/lib/posthog/capture';
+import { recordOwnerAddress } from '@/lib/visitors/owner';
 import {
   adoptedId,
   DID_COOKIE,
@@ -192,12 +204,35 @@ async function adminProxy(req: NextRequest, paths: RoutePaths): Promise<NextResp
   } else {
     res = new NextResponse('not found', { status: 404 });
   }
+  const page = req.nextUrl.pathname === '/' || gated !== undefined;
+  if (page && res.headers.get('x-middleware-next') === '1' && isNavigation(req)) {
+    await markOwner(req, res);
+  }
   if (!res.headers.has('Content-Security-Policy')) {
     res.headers.set('Content-Security-Policy', buildCSP());
   }
   res.headers.set('Cache-Control', 'no-store');
   res.headers.set('X-Robots-Tag', ADMIN_ROBOTS);
   return res;
+}
+
+/**
+ * Gives a browser signed in to admin the owner mark when it has none, so its
+ * visits are labelled `you` (lib/visitors/stamp.ts). The passkey sign-in sets
+ * the mark too; this covers a browser signed in before marks existed or one
+ * whose mark was lost. Only a current session earns one: a session revoked by
+ * a later sign-out, or one whose standing cannot be read, does not. The
+ * address is noted as the owner's, as at sign-in (lib/visitors/owner.ts).
+ */
+async function markOwner(req: NextRequest, res: NextResponse): Promise<void> {
+  const secret = authEnv().KEYSTATIC_SESSION_SECRET;
+  if (!secret || (await verifyOwnerMark(req.cookies.get(OWNER_COOKIE)?.value, secret))) {
+    return;
+  }
+  const session = await verifySession(req.cookies.get(SESSION_COOKIE)?.value, secret);
+  if (!session || (await sessionStanding(session)) !== 'current') return;
+  res.headers.append('Set-Cookie', ownerCookie(await signOwnerMark(secret)));
+  await recordOwnerAddress(req);
 }
 
 /**

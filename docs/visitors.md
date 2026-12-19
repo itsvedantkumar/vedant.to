@@ -158,11 +158,13 @@ visitor id is the not-found page.
   `owner`, `webrtc_ips`) for each report. A browser whose script has reported is labelled
   by its reports only, so a VPN reader's network does not flip between page view and report.
 - **Owner mark:** the cookie `own` on the site's domain, HttpOnly, 400 days, set when a
-  passkey sign-in succeeds on the admin host and cleared at sign-out. It holds a token signed
+  passkey sign-in succeeds on the admin host, or on any admin page load from a browser with a
+  current session but no mark (`markOwner` in `proxy.ts`), and cleared at sign-out. It holds a token signed
   with `KEYSTATIC_SESSION_SECRET` (`signOwnerMark`) whose `sub` differs from a session's, so
   it opens nothing and a session token is not a mark. A forged or expired mark is ignored.
   A mark is not revoked from the server: signing out clears it on that browser only, and
-  rotating the secret clears every mark.
+  rotating the secret clears every mark. So a page load racing a sign-out can leave a mark,
+  and a copied session cookie, used before it expires, earns one: both only label visits.
 - **Self-labelling (accepted):** the public token in every browser can write any person
   property on that browser's own person, so a visitor who uses the console can label
   themselves, for example as `you`, and leave the counts. It touches no one else's record
