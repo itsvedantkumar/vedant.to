@@ -19,13 +19,15 @@ stub('@upstash/ratelimit', '@/tests/fakes/ratelimit');
 stub('@/lib/redis', '@/tests/fakes/redis');
 /** The session epoch Redis holds; null reads as 0, 'down' fails the read. */
 let epoch: number | null | 'down' = null;
-/** Keys written with `set`, in order. */
+/** Keys written with `set`, and keys read with `get`, in order. */
 const written: string[] = [];
+const reads: string[] = [];
 setRedis({
   incr: async () => 1,
   incrby: async () => 1_000_000,
   expire: async () => 1,
   get: async (key: string) => {
+    reads.push(key);
     if (key !== 'ks:session:epoch') return null;
     if (epoch === 'down') throw new Error('redis down');
     return epoch;
@@ -594,10 +596,23 @@ test('admin host: no new owner mark for a browser that has one, an API call, or 
   for (const [label, req] of cases) {
     epoch = null;
     written.length = 0;
+    reads.length = 0;
     const res = await inProduction(() => proxy(req()));
     assert.equal(ownerMarkSet(res), null, label);
     assert.deepEqual(written, [], label);
+    // A marked browser costs an HMAC check, never a Redis read.
+    if (label === 'already marked') assert.deepEqual(reads, [], label);
   }
+  // A session token in the mark's cookie is not a mark: the browser gets a real one.
+  const swapped = await inProduction(() =>
+    proxy(
+      onAdmin('/dashboard', {
+        ...NAVIGATE,
+        cookie: `${SESSION_COOKIE}=${current}; ${OWNER_COOKIE}=${current}`,
+      })
+    )
+  );
+  assert.equal(await verifyOwnerMark(ownerMarkSet(swapped) ?? undefined, SECRET), true);
   // A production build, where an unreadable epoch refuses rather than passes.
   const nodeEnv = process.env.NODE_ENV;
   Object.assign(process.env, { NODE_ENV: 'production' });

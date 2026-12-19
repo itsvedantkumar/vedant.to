@@ -163,7 +163,8 @@ visitor id is the not-found page.
   with `KEYSTATIC_SESSION_SECRET` (`signOwnerMark`) whose `sub` differs from a session's, so
   it opens nothing and a session token is not a mark. A forged or expired mark is ignored.
   A mark is not revoked from the server: signing out clears it on that browser only, and
-  rotating the secret clears every mark.
+  rotating the secret clears every mark. So a page load racing a sign-out can leave a mark,
+  and a copied session cookie, used before it expires, earns one: both only label visits.
 - **Self-labelling (accepted):** the public token in every browser can write any person
   property on that browser's own person, so a visitor who uses the console can label
   themselves, for example as `you`, and leave the counts. It touches no one else's record
