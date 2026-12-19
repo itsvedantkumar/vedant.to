@@ -106,9 +106,10 @@ export default {
       ...contentRedirectsIn(new URL('./', import.meta.url), site.legacyUrl),
     ];
   },
-  // PostHog reverse proxy. instrumentation-client.ts sends to /ingest, which
-  // lands here and is forwarded server-side, so the browser only ever talks
-  // to this origin: connect-src 'self' covers it and ad blockers see nothing.
+  // PostHog reverse proxy. instrumentation-client.ts sends to /mx, which lands
+  // here and is forwarded server-side, so the browser only ever talks to this
+  // origin: connect-src 'self' covers it. A short prefix of our own, because
+  // tracker lists name PostHog's usual /ingest paths.
   skipTrailingSlashRedirect: true,
   async rewrites() {
     return {
@@ -126,15 +127,18 @@ export default {
       ],
       afterFiles: [
         {
-          source: '/ingest/static/:path*',
+          source: '/mx/static/:path*',
           destination: 'https://us-assets.i.posthog.com/static/:path*',
           // PostHog never loads on the diary or the admin host; its proxy
           // does not exist there.
           missing: OWN_HEADER_HOSTS,
         },
         {
-          source: '/ingest/:path*',
-          destination: 'https://us.i.posthog.com/:path*',
+          // All but the remote config, which app/mx/array/[token]/config
+          // serves: these rewrites are tried before dynamic routes, so the
+          // route is only reached when this one leaves its path alone.
+          source: '/mx/:path((?!array/[^/]+/config/?$).*)',
+          destination: 'https://us.i.posthog.com/:path',
           missing: OWN_HEADER_HOSTS,
         },
       ],

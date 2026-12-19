@@ -1,0 +1,51 @@
+{
+  "objectClassName": "ip network",
+  "handle": "1.1.1.0 - 1.1.1.255",
+  "startAddress": "1.1.1.0",
+  "endAddress": "1.1.1.255",
+  "ipVersion": "v4",
+  "name": "APNIC-LABS",
+  "type": "ASSIGNED PORTABLE",
+  "country": "AU",
+  "entities": [
+    {
+      "objectClassName": "entity",
+      "handle": "AIC3-AP",
+      "roles": ["technical", "administrative"],
+      "vcardArray": [
+        "vcard",
+        [
+          ["version", {}, "text", "4.0"],
+          ["fn", {}, "text", "APNICRANDNET Infrastructure Contact"],
+          ["kind", {}, "text", "group"]
+        ]
+      ]
+    },
+    {
+      "objectClassName": "entity",
+      "handle": "IRT-APNICRANDNET-AU",
+      "roles": ["abuse"],
+      "vcardArray": [
+        "vcard",
+        [
+          ["version", {}, "text", "4.0"],
+          ["fn", {}, "text", "IRT-APNICRANDNET-AU"],
+          ["kind", {}, "text", "group"]
+        ]
+      ]
+    },
+    {
+      "objectClassName": "entity",
+      "handle": "ORG-ARAD1-AP",
+      "roles": ["registrant"],
+      "vcardArray": [
+        "vcard",
+        [
+          ["version", {}, "text", "4.0"],
+          ["fn", {}, "text", "APNIC Research and Development"],
+          ["kind", {}, "text", "org"]
+        ]
+      ]
+    }
+  ]
+}

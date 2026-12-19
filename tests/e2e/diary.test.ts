@@ -473,7 +473,7 @@ async function diaryPage(
   await context.clock.resume();
   await context.route('**/*', (route) => {
     const url = new URL(route.request().url());
-    if (/\/ingest\/|posthog/.test(url.href)) analytics.push(url.href);
+    if (/\/mx\/|posthog/.test(url.href)) analytics.push(url.href);
     return url.origin === origin || url.origin === new URL(bucket.url).origin
       ? route.continue()
       : route.fulfill({ status: 204 });

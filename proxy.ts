@@ -1,11 +1,20 @@
 // Next 16 renamed the middleware.ts file convention to proxy.ts; this is that file.
-import { NextRequest, NextResponse } from 'next/server';
+import { type NextFetchEvent, NextRequest, NextResponse } from 'next/server';
 import { isAdminHost } from '@/lib/admin/host';
+import { isTrackedPath, shouldInitAnalytics } from '@/lib/analytics';
 import { SESSION_COOKIE, verifySession } from '@/lib/auth/session';
 import { ADMIN_URL } from '@/lib/constants';
 import { DIARY_REFERRER, DIARY_ROBOTS } from '@/lib/diary/headers.mjs';
 import { isDiaryHost } from '@/lib/diary/host';
 import { authEnv, isProduction, r2Env, runtimeEnv } from '@/lib/env';
+import { captureServerPageview } from '@/lib/posthog/capture';
+import {
+  adoptedId,
+  isVisitorId,
+  newVisitorId,
+  VISITOR_COOKIE,
+  visitorCookie,
+} from '@/lib/visitor-id';
 
 // The gate decides on the session cookie alone: an HMAC check, no network. A
 // request without a valid passkey session carries no credential the gate
@@ -275,7 +284,10 @@ function matching(rule: RegExp, paths: RoutePaths): string | undefined {
   return paths.find((path) => rule.test(path));
 }
 
-export async function proxy(req: NextRequest): Promise<NextResponse> {
+export async function proxy(
+  req: NextRequest,
+  event: NextFetchEvent
+): Promise<NextResponse> {
   const host = req.headers.get('host');
   if (isDiaryHost(host)) return diaryProxy(req);
   const paths = routePaths(req);
@@ -288,8 +300,70 @@ export async function proxy(req: NextRequest): Promise<NextResponse> {
   // The host matchers below name a host pattern, not the exact host, so a
   // look-alike host can land here on any path; the gate is for GATED_PATH only.
   const gated = matching(GATED_PATH, paths);
-  if (!gated) return NextResponse.next();
-  return canonical(req) ?? gate(req, gated);
+  if (gated) return canonical(req) ?? gate(req, gated);
+  if (isPageLoad(req, paths)) return visit(req, event);
+  return NextResponse.next();
+}
+
+/**
+ * A reader's browser loading a public page: a GET navigation that is no
+ * prefetch or prerender, on a path analytics may see in every reading.
+ */
+function isPageLoad(req: NextRequest, paths: RoutePaths): boolean {
+  return (
+    req.method === 'GET' &&
+    isNavigation(req) &&
+    !(req.headers.get('sec-purpose') ?? '').includes('prefetch') &&
+    paths.every(isTrackedPath)
+  );
+}
+
+/** The request's hostname, port dropped, from the Host header the host checks above read. */
+function hostnameOf(req: NextRequest): string {
+  const host = req.headers.get('host');
+  if (!host) return req.nextUrl.hostname;
+  try {
+    return new URL(`http://${host}`).hostname;
+  } catch {
+    return req.nextUrl.hostname;
+  }
+}
+
+/**
+ * The visitor id (lib/visitor-id.ts) on a public page load: the reader's own
+ * when valid, else the one posthog-js already stored, else a new one; renewed
+ * for 400 days on every load. Under the same rule the page script starts by
+ * (shouldInitAnalytics: production, never a preview), the server's own page
+ * view goes to PostHog after the response, so a reader whose browser blocks
+ * the script is still counted.
+ */
+function visit(req: NextRequest, event: NextFetchEvent): NextResponse {
+  const own = req.cookies.get(VISITOR_COOKIE)?.value;
+  const firstLoad = !isVisitorId(own);
+  const id = firstLoad
+    ? (adoptedId(req.headers.get('cookie') ?? '') ?? newVisitorId())
+    : own;
+  const hostname = hostnameOf(req);
+  const res = NextResponse.next();
+  res.headers.append('Set-Cookie', visitorCookie(id, hostname));
+  const env = runtimeEnv();
+  if (
+    shouldInitAnalytics({
+      key: process.env.NEXT_PUBLIC_POSTHOG_KEY,
+      deployEnv: env.VERCEL_ENV ?? env.NODE_ENV,
+      hostname,
+    })
+  ) {
+    event.waitUntil(
+      captureServerPageview({
+        id,
+        firstLoad,
+        url: req.nextUrl.href,
+        headers: req.headers,
+      })
+    );
+  }
+  return res;
 }
 
 /**
@@ -351,12 +425,11 @@ async function gate(req: NextRequest, nextPath: string): Promise<NextResponse> {
 }
 
 export const config = {
-  // Only the gated paths. This used to match every route so it could set the
-  // public CSP header, which put an invocation on every page view, image and
-  // feed fetch to emit a constant string; that header is static in
-  // next.config.mjs now. Matching by prefix rather than by file extension keeps
-  // /keystatic/*.png gated too — excluding assets by extension would drop auth
-  // on those requests.
+  // The gated paths, the hosts and paths production moves, and the public
+  // pages, for the visitor id. The public CSP header is static in
+  // next.config.mjs, not set here. The gated paths match by prefix rather than
+  // by file extension so /keystatic/*.png stays gated too — excluding assets
+  // by extension would drop auth on those requests.
   matcher: [
     '/keystatic',
     '/keystatic/:path*',
@@ -384,6 +457,16 @@ export const config = {
     {
       source: '/((?!_next/static|_next/image).*)',
       has: [{ type: 'host', value: 'admin\\..+' }],
+    },
+    // Public pages, for the visitor id (visit()): not build output, APIs,
+    // PostHog's /mx, images or /.well-known, nor any path with a dot, which
+    // is a file (no page route has one), nor a router or browser prefetch.
+    {
+      source: '/((?!_next/|api/|mx/|images/|\\.well-known/|.*\\..*).*)',
+      missing: [
+        { type: 'header', key: 'next-router-prefetch' },
+        { type: 'header', key: 'purpose', value: 'prefetch' },
+      ],
     },
   ],
 };

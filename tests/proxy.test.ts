@@ -1,24 +1,27 @@
-// Covers proxy.ts, the /keystatic gate: which paths it runs on, and what it
-// answers for each kind of caller. The only credential it accepts is a passkey
-// session cookie, and it decides without any network call.
-import { test } from 'node:test';
+// Covers proxy.ts: the /keystatic gate (which paths it runs on, and what it
+// answers for each kind of caller; the only credential it accepts is a passkey
+// session cookie, and it decides without any network call), and the visitor
+// id every public page load carries, with the server's own page view.
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import type { NextFetchEvent, NextRequest as Req } from 'next/server';
 import { stub } from '@/tests/alias-hook.mjs';
 import { limiter } from '@/tests/fakes/ratelimit';
 import { setRedis } from '@/tests/fakes/redis';
 
 // Redis is made truthy and the limiter counts its calls, so "no limiter work"
-// below is measured with a limiter that would have run.
+// below is measured with a limiter that would have run. It counts every
+// address's first page view of the hour, so the page-view cap never bites here.
 stub('@upstash/ratelimit', '@/tests/fakes/ratelimit');
 stub('@/lib/redis', '@/tests/fakes/redis');
-setRedis({});
+setRedis({ incr: async () => 1, expire: async () => 1 });
 
 const SECRET = 'test-session-secret-at-least-32-chars!!';
 process.env.KEYSTATIC_SESSION_SECRET = SECRET;
 
 // Dynamic, not static: the stubs above have to be in place before these
 // modules (and their imports) load, and static imports are hoisted above them.
-const { proxy, config } = await import('@/proxy');
+const { proxy: runProxy, config } = await import('@/proxy');
 const { NextRequest } = await import('next/server');
 const { unstable_doesMiddlewareMatch } = await import('next/experimental/testing/server');
 const { SESSION_COOKIE, bytesToB64Url, signSession } = await import('@/lib/auth/session');
@@ -46,9 +49,23 @@ function request(path: string, headers: Record<string, string> = {}, method = 'G
 
 const NAVIGATE = { 'sec-fetch-mode': 'navigate', accept: 'text/html' };
 
-test('matcher runs on the admin paths and nothing public', () => {
-  const matches = (url: string) =>
-    unstable_doesMiddlewareMatch({ config, nextConfig: {}, url });
+/** Work the proxy handed to waitUntil, not yet settled. */
+const waiting: Promise<unknown>[] = [];
+
+/** Runs the proxy with an event that keeps what it is asked to wait for. */
+function proxy(req: Req) {
+  const event = { waitUntil: (p: Promise<unknown>) => void waiting.push(p) };
+  return runProxy(req, event as unknown as NextFetchEvent);
+}
+
+/** Settles the proxy's background work, as the platform would after the response. */
+async function settled(): Promise<void> {
+  await Promise.all(waiting.splice(0));
+}
+
+test('matcher runs on the admin paths and on public pages, never on assets, APIs or tracking', () => {
+  const matches = (url: string, headers: Record<string, string> = {}) =>
+    unstable_doesMiddlewareMatch({ config, nextConfig: {}, url, headers });
   for (const url of [
     '/keystatic',
     '/keystatic/branch/main',
@@ -67,9 +84,29 @@ test('matcher runs on the admin paths and nothing public', () => {
   ]) {
     assert.equal(matches(url), true, url);
   }
-  for (const url of ['/', '/blog', '/whisper', '/api/whisper', '/ingest/e']) {
+  // Public pages, for the visitor id.
+  for (const url of ['/', '/blog', '/blog/some-post', '/quotes', '/whisper']) {
+    assert.equal(matches(url), true, url);
+  }
+  for (const url of [
+    '/api/whisper',
+    '/mx/e/',
+    '/mx/static/array.js',
+    '/mx/array/phc_x/config',
+    '/_next/static/chunks/a.js',
+    '/_next/image',
+    '/images/a.png',
+    '/.well-known/security.txt',
+    '/rss.xml',
+    '/robots.txt',
+    '/favicon.ico',
+    '/icon.png',
+  ]) {
     assert.equal(matches(url), false, url);
   }
+  // A router or browser prefetch is not a reader on the page.
+  assert.equal(matches('/blog', { 'next-router-prefetch': '1' }), false);
+  assert.equal(matches('/blog', { purpose: 'prefetch' }), false);
 });
 
 test('outside production the login pages and APIs pass through untouched', async () => {
@@ -223,13 +260,13 @@ test('matcher runs on every diary-host path except build output', () => {
   const matches = (url: string, host: string) =>
     unstable_doesMiddlewareMatch({ config, nextConfig: {}, url, headers: { host } });
   for (const host of [DIARY_HOST, 'diary.localhost:3000']) {
-    for (const url of ['/', '/robots.txt', '/api/diary/entries', '/ingest/e', '/blog']) {
+    for (const url of ['/', '/robots.txt', '/api/diary/entries', '/mx/e', '/blog']) {
       assert.equal(matches(url, host), true, `${host}${url}`);
     }
     assert.equal(matches('/_next/static/chunks/a.js', host), false, host);
   }
-  assert.equal(matches('/', SITE_HOST), false);
-  assert.equal(matches('/blog', SITE_HOST), false);
+  assert.equal(matches('/robots.txt', SITE_HOST), false);
+  assert.equal(matches('/api/diary/entries', SITE_HOST), false);
 });
 
 test('the diary pages get a nonce CSP that allows no third party', async () => {
@@ -303,8 +340,9 @@ test('with R2 set, the diary pages may also fetch from the storage API, and noth
 
 test('the diary host answers 404 for everything that is not the diary', async () => {
   for (const path of [
-    '/ingest/e',
-    '/ingest/static/array.js',
+    '/mx/e',
+    '/mx/static/array.js',
+    '/mx/array/phc_x/config',
     '/keystatic',
     '/blog',
     '/diary',
@@ -391,7 +429,7 @@ function assertAdminOffRecord(res: Response, label: string) {
 test('matcher runs on every admin-host path except build output', () => {
   const matches = (url: string, host: string) =>
     unstable_doesMiddlewareMatch({ config, nextConfig: {}, url, headers: { host } });
-  for (const url of ['/', '/robots.txt', '/blog', '/ingest/e', '/auth/keystatic']) {
+  for (const url of ['/', '/robots.txt', '/blog', '/mx/e', '/auth/keystatic']) {
     assert.equal(matches(url, ADMIN_HOST), true, url);
   }
   assert.equal(matches('/_next/static/chunks/a.js', ADMIN_HOST), false);
@@ -484,8 +522,9 @@ test('admin host: public pages, PostHog and other APIs are 404', async () => {
     '/blog',
     '/blog/x',
     '/whisper',
-    '/ingest/x',
-    '/ingest/static/array.js',
+    '/mx/x',
+    '/mx/static/array.js',
+    '/mx/array/phc_x/config',
     '/api/whisper',
     '/api/diary/entries',
     '/diary',
@@ -568,7 +607,7 @@ test('matcher runs on percent-encoded paths, not on build output', () => {
   ]) {
     assert.equal(matches(url), true, url);
   }
-  for (const url of ['/blog', '/_next/static/%61.js']) {
+  for (const url of ['/rss.xml', '/_next/static/%61.js']) {
     assert.equal(matches(url), false, url);
   }
 });
@@ -678,4 +717,252 @@ test('an encoded public path passes untouched; a malformed one is refused', asyn
   assert.equal(ok.headers.get('x-middleware-next'), '1');
   const bad = await inProduction(() => proxy(onSite('/%E0%A4%A', NAVIGATE)));
   assert.equal(bad.status, 400);
+});
+
+// --- the visitor id and the server's page view ----------------------------------
+
+const TOKEN = 'phc_proxy_test_token';
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const KNOWN = '0193f3a4-5b6c-7d8e-9f01-23456789abcd';
+const CHROME =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36';
+/** A reader's browser loading a page. */
+const PAGE = { ...NAVIGATE, 'user-agent': CHROME, 'sec-fetch-dest': 'document' };
+
+/** The ids the server page views carried, in the order they were sent. */
+function capturing(t: TestContext, respond?: () => Promise<Response>) {
+  const sent: { id: string; first: boolean; ip?: string; body: string }[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const body = String(init.body);
+    const [{ properties }] = JSON.parse(body).batch;
+    sent.push({
+      id: properties.distinct_id,
+      first: properties.first_load,
+      ip: properties.$ip,
+      body,
+    });
+    return respond ? respond() : Response.json({ status: 'Ok' });
+  });
+  return sent;
+}
+
+/** Runs `fn` as the production deploy with PostHog on, where page views are sent. */
+async function tracked<T>(fn: () => Promise<T>): Promise<T> {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
+  try {
+    return await inProduction(fn);
+  } finally {
+    delete process.env.NEXT_PUBLIC_POSTHOG_KEY;
+  }
+}
+
+/** The id a response's visitor cookie carries, after checking the cookie's shape on the site host. */
+function siteCookieId(res: Response): string {
+  const [cookie, ...rest] = res.headers
+    .getSetCookie()
+    .filter((c) => c.startsWith('vid='));
+  assert.equal(rest.length, 0);
+  const id = cookie?.match(/^vid=([^;]+);/)?.[1] ?? '';
+  assert.equal(
+    cookie,
+    `vid=${id}; Domain=${SITE_HOST}; Path=/; Max-Age=34560000; SameSite=Lax; Secure`
+  );
+  return id;
+}
+
+test('a first page load gets a new 400-day id and one server page view under it', async (t) => {
+  const sent = capturing(t);
+  const first = await tracked(() => proxy(onSite('/quotes', PAGE)));
+  const second = await tracked(() => proxy(onSite('/quotes', PAGE)));
+  assert.equal(first.headers.get('x-middleware-next'), '1');
+  const [a, b] = [siteCookieId(first), siteCookieId(second)];
+  assert.match(a, UUID);
+  assert.notEqual(a, b);
+  await settled();
+  assert.deepEqual(
+    sent.map(({ id, first: isFirst, ip }) => ({ id, isFirst, ip })),
+    [
+      { id: a, isFirst: true, ip: '1.2.3.4' },
+      { id: b, isFirst: true, ip: '1.2.3.4' },
+    ]
+  );
+});
+
+test('a valid visitor cookie is kept and renewed', async (t) => {
+  const sent = capturing(t);
+  const res = await tracked(() =>
+    proxy(onSite('/blog', { ...PAGE, cookie: `a=1; vid=${KNOWN}` }))
+  );
+  assert.equal(siteCookieId(res), KNOWN);
+  await settled();
+  assert.deepEqual(
+    sent.map(({ id, first }) => [id, first]),
+    [[KNOWN, false]]
+  );
+});
+
+test('a malformed visitor cookie is replaced', async (t) => {
+  capturing(t);
+  for (const bad of [KNOWN.toUpperCase(), 'x', `${KNOWN}0`, '%3Cscript%3E']) {
+    const res = await tracked(() =>
+      proxy(onSite('/', { ...PAGE, cookie: `vid=${bad}` }))
+    );
+    const id = siteCookieId(res);
+    assert.match(id, UUID, bad);
+  }
+  await settled();
+});
+
+test('a reader PostHog already knows keeps that id; a broken PostHog cookie is ignored', async (t) => {
+  const sent = capturing(t);
+  const ph = `ph_${TOKEN}_posthog`;
+  const known = await tracked(() =>
+    proxy(
+      onSite('/', {
+        ...PAGE,
+        cookie: `${ph}=${encodeURIComponent(JSON.stringify({ distinct_id: KNOWN }))}`,
+      })
+    )
+  );
+  assert.equal(siteCookieId(known), KNOWN);
+  for (const value of [
+    '%7Bnot-json',
+    encodeURIComponent(JSON.stringify({ distinct_id: KNOWN, pad: 'x'.repeat(4096) })),
+  ]) {
+    const res = await tracked(() =>
+      proxy(onSite('/', { ...PAGE, cookie: `${ph}=${value}` }))
+    );
+    assert.notEqual(siteCookieId(res), KNOWN);
+  }
+  await settled();
+  // Adopted on this request: the server cookie is new, so this is a first load.
+  assert.deepEqual(sent[0], { ...sent[0], id: KNOWN, first: true });
+});
+
+test('prefetches, router fetches, assets, APIs, untracked pages and other methods get no id and send nothing', async (t) => {
+  const sent = capturing(t);
+  const cases: [string, Req][] = [
+    [
+      'speculative prerender',
+      onSite('/blog', { ...PAGE, 'sec-purpose': 'prefetch;prerender' }),
+    ],
+    ['prefetch', onSite('/blog', { ...PAGE, 'sec-purpose': 'prefetch' })],
+    [
+      'router fetch',
+      onSite('/blog', {
+        'user-agent': CHROME,
+        rsc: '1',
+        'next-router-state-tree': '%5B%22%22%5D',
+        accept: '*/*',
+        'sec-fetch-mode': 'cors',
+      }),
+    ],
+    [
+      'asset',
+      onSite('/images/a.png', { 'user-agent': CHROME, accept: 'image/avif,*/*' }),
+    ],
+    ['api', onSite('/api/whisper', PAGE)],
+    ['encoded api', onSite('/%61pi/whisper', PAGE)],
+    ['whisper', onSite('/whisper', PAGE)],
+    ['head', onSite('/blog', PAGE, 'HEAD')],
+    ['post', onSite('/blog', PAGE, 'POST')],
+  ];
+  for (const [label, req] of cases) {
+    const res = await tracked(() => proxy(req));
+    assert.deepEqual(res.headers.getSetCookie(), [], label);
+  }
+  await settled();
+  assert.deepEqual(sent, []);
+});
+
+test('the dashboard, the diary host and the admin host never get an id', async (t) => {
+  const sent = capturing(t);
+  const cookie = await signSession({ m: 'passkey', cid: 'abc' }, SECRET);
+  const signedIn = { ...PAGE, cookie: `${SESSION_COOKIE}=${cookie}` };
+  const cases: [string, () => Promise<Response>][] = [
+    ['dashboard on the site', () => tracked(() => proxy(onSite('/dashboard', PAGE)))],
+    ['dashboard, local', () => proxy(request('/dashboard', signedIn))],
+    ['diary', () => tracked(() => proxy(onDiary('/', 'GET', PAGE)))],
+    ['admin home', () => tracked(() => proxy(onAdmin('/', signedIn)))],
+    ['admin login', () => tracked(() => proxy(onAdmin('/auth/keystatic', PAGE)))],
+  ];
+  for (const [label, run] of cases) {
+    const res = await run();
+    assert.equal(
+      res.headers.getSetCookie().filter((c) => c.startsWith('vid=')).length,
+      0,
+      label
+    );
+  }
+  await settled();
+  assert.deepEqual(sent, []);
+});
+
+test('a preview gets a host-only id and sends nothing; local http drops Secure', async (t) => {
+  const sent = capturing(t);
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
+  process.env.VERCEL_ENV = 'preview';
+  try {
+    const res = await proxy(onHost('my-branch-abc.vercel.app', '/quotes', PAGE));
+    assert.match(
+      res.headers.getSetCookie().join('\n'),
+      /^vid=[0-9a-f-]{36}; Path=\/; Max-Age=34560000; SameSite=Lax; Secure$/
+    );
+  } finally {
+    delete process.env.VERCEL_ENV;
+    delete process.env.NEXT_PUBLIC_POSTHOG_KEY;
+  }
+  const local = await proxy(request('/quotes', { ...PAGE, host: 'localhost:3000' }));
+  assert.match(
+    local.headers.getSetCookie().join('\n'),
+    /^vid=[0-9a-f-]{36}; Path=\/; Max-Age=34560000; SameSite=Lax$/
+  );
+  await settled();
+  assert.deepEqual(sent, []);
+});
+
+test('production without the project token sets the id but sends nothing', async (t) => {
+  const sent = capturing(t);
+  const res = await inProduction(() => proxy(onSite('/', PAGE)));
+  assert.match(siteCookieId(res), UUID);
+  await settled();
+  assert.deepEqual(sent, []);
+});
+
+test('a failed or hanging capture never holds or breaks the page', async (t) => {
+  const logged: string[] = [];
+  t.mock.method(console, 'error', (...args: unknown[]) => logged.push(args.join(' ')));
+  let respond = async (): Promise<Response> => {
+    throw new TypeError('fetch failed');
+  };
+  capturing(t, () => respond());
+  const failed = await tracked(() => proxy(onSite('/', PAGE)));
+  assert.equal(failed.headers.get('x-middleware-next'), '1');
+  assert.match(siteCookieId(failed), UUID);
+  await settled();
+
+  // The page is answered while the capture is still in flight; it then times out.
+  const hanging = Promise.withResolvers<Response>();
+  respond = () => hanging.promise;
+  const slow = await tracked(() => proxy(onSite('/', PAGE)));
+  assert.match(siteCookieId(slow), UUID);
+  assert.equal(waiting.length, 1);
+  hanging.reject(new DOMException('timed out', 'TimeoutError'));
+  await settled();
+  assert.deepEqual(logged, [
+    'analytics: server page view not sent (TypeError)',
+    'analytics: server page view not sent (TimeoutError)',
+  ]);
+});
+
+test('an address the client sent is never the reader’s', async (t) => {
+  const sent = capturing(t);
+  const req = new NextRequest(`https://${SITE_HOST}/`, {
+    headers: { host: SITE_HOST, ...PAGE, 'x-forwarded-for': '198.51.100.7' },
+  });
+  await tracked(() => proxy(req));
+  await settled();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].ip, undefined);
+  assert.doesNotMatch(sent[0].body, /198\.51\.100\.7/);
 });

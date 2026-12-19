@@ -18,7 +18,7 @@ are on it. Only a production deployment has an admin host. Previews, local dev a
 
 Every admin-host response carries `X-Robots-Tag: noindex, nofollow`, `Cache-Control:
 no-store` and the proxy's CSP (with a nonce on gated pages); `robots.txt` disallows
-everything. PostHog never loads there (`lib/analytics.ts`) and `/ingest` does not exist there.
+everything. PostHog never loads there (`lib/analytics.ts`) and `/mx` does not exist there.
 
 ## Decision
 

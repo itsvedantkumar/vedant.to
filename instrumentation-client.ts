@@ -2,12 +2,25 @@
 // Collects: pageviews, page leaves (with scroll depth), clicks and submits, copied
 // text, rage clicks (on by default), dead clicks, heatmaps, exceptions, web vitals,
 // session replay with inputs masked, a person profile for every visitor with the
-// device facts the browser gives without a prompt (lib/visitor-facts.ts), and the
-// owner mark on browsers that signed into admin (isOwnerBrowser).
+// device facts the browser gives without a prompt (hardware, display, network,
+// keyboard layout, storage quota and a private-window guess, media device counts,
+// ad blocker, in-app browser, clock format), its fingerprint, the public
+// addresses WebRTC's STUN servers see (also a `visitor_network` event on every
+// load), first-touch referrer and utm tags (lib/visitor-facts.ts), and the owner
+// mark on browsers that signed into admin (isOwnerBrowser). Do Not Track
+// visitors are collected too.
+// The person is the server's visitor id (the `vid` cookie proxy.ts sets,
+// lib/visitor-id.ts), so the script's events and the server's page views share it.
+// Copies of the id live in localStorage, IndexedDB and Cache Storage
+// (lib/visitor-backup.ts): when the cookie is lost and a copy is not, the copy
+// wins, the cookie is set back to it, and a `vid_restored` event names the id
+// it replaced, which links the page view the server just recorded under that id.
+// PostHog starts after the copies are read, at most 300 ms late.
 // Excluded: /keystatic, /dashboard, /auth, /api, /whisper
-// (lib/analytics.ts), surveys, network timing, Do Not Track visitors. Never
-// starts on the diary or admin host (shouldInitAnalytics).
-// Sent via /ingest (next.config.mjs rewrites): CSP stays same-origin, no third-party host.
+// (lib/analytics.ts), surveys, network timing. Never starts on the diary or
+// admin host (shouldInitAnalytics).
+// Sent via /mx (next.config.mjs rewrites, app/mx/array/[token]/config): CSP
+// stays same-origin, no third-party host.
 import posthog from 'posthog-js';
 import {
   isOwnerBrowser,
@@ -16,7 +29,22 @@ import {
   shouldInitAnalytics,
   syncSessionRecording,
 } from '@/lib/analytics';
-import { basicFacts, changedSince, gpuFact, hintFacts } from '@/lib/visitor-facts';
+import { browserStores, resolveVisitorId } from '@/lib/visitor-backup';
+import {
+  adblockFact,
+  arrivalFacts,
+  basicFacts,
+  changedSince,
+  fingerprintFacts,
+  gpuFact,
+  hintFacts,
+  keyboardFact,
+  mediaFacts,
+  moreFacts,
+  storageFacts,
+  webrtcFacts,
+} from '@/lib/visitor-facts';
+import { visitorBootstrap, visitorCookie } from '@/lib/visitor-id';
 
 const key = process.env.NEXT_PUBLIC_POSTHOG_KEY;
 // Vercel builds previews with NODE_ENV=production too; NEXT_PUBLIC_VERCEL_ENV
@@ -29,13 +57,27 @@ const enabled = shouldInitAnalytics({
   hostname: window.location.hostname,
 });
 
-if (key && enabled) {
+if (key && enabled) void start(key);
+
+/** Settles the reader's id from the cookie and its stored copies, then starts PostHog. */
+async function start(key: string): Promise<void> {
+  const visitor = await resolveVisitorId({
+    cookieId: visitorBootstrap(document.cookie)?.distinctID ?? null,
+    stores: browserStores(window),
+    setCookie: (id) => {
+      // Safari caps a script-set cookie at 7 days; the server renews it on the next load.
+      document.cookie = visitorCookie(id, window.location.hostname);
+    },
+  });
   posthog.init(key, {
-    api_host: '/ingest',
+    api_host: '/mx',
     ui_host: 'https://us.posthog.com',
     defaults: '2026-05-30',
+    ...(visitor.id
+      ? { bootstrap: { distinctID: visitor.id, isIdentifiedID: false } }
+      : {}),
     person_profiles: 'always',
-    respect_dnt: true,
+    respect_dnt: false,
     capture_pageleave: true,
     capture_exceptions: true,
     capture_performance: { web_vitals: true, network_timing: false },
@@ -57,6 +99,9 @@ if (key && enabled) {
     },
     loaded: (client) => {
       syncSessionRecording(client, window.location.pathname);
+      if (visitor.replaced) {
+        client.capture('vid_restored', { vid_replaced: visitor.replaced });
+      }
       void describeVisitor(client);
     },
   });
@@ -65,13 +110,23 @@ if (key && enabled) {
   window.posthog = posthog;
 }
 
+const nextFrame = () =>
+  new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+
 /**
  * Marks the owner's browser as internal and stores the device facts on the
- * visitor's person. Each is sent only when it changed since this browser last
- * sent it (changedSince). Never throws: analytics must not break a page.
+ * visitor's person, with the first visit's referrer and utm tags set once.
+ * The facts are sent only when they changed since this browser last sent them
+ * (changedSince); the WebRTC addresses also go out on every load as a
+ * `visitor_network` event, so each visit's address is kept. The in-app
+ * browser rides on every event of the session. Never throws: analytics must
+ * not break a page.
  */
 async function describeVisitor(
-  client: Pick<typeof posthog, 'setInternalOrTestUser' | 'setPersonProperties'>
+  client: Pick<
+    typeof posthog,
+    'capture' | 'register_for_session' | 'setInternalOrTestUser' | 'setPersonProperties'
+  >
 ): Promise<void> {
   // before_send would drop the person update on an untracked path anyway.
   if (!isTrackedPath(window.location.pathname)) return;
@@ -84,16 +139,32 @@ async function describeVisitor(
     if (isOwnerBrowser(document.cookie) && changedSince(storage, 'ph-own', '1')) {
       client.setInternalOrTestUser();
     }
-    const facts = {
-      ...basicFacts(window),
-      ...gpuFact(document),
-      ...(await hintFacts(navigator)),
-    };
+    const facts = { ...basicFacts(window), ...moreFacts(window), ...gpuFact(document) };
+    if (typeof facts.in_app === 'string') {
+      client.register_for_session({ in_app: facts.in_app });
+    }
+    // Each is bounded; the slowest is WebRTC's gathering, at most 2 seconds.
+    const found = await Promise.all([
+      hintFacts(navigator),
+      keyboardFact(navigator),
+      storageFacts(navigator),
+      mediaFacts(navigator),
+      adblockFact(document, nextFrame),
+      webrtcFacts(window),
+      fingerprintFacts(),
+    ]);
+    Object.assign(facts, ...found);
+    if (typeof facts.webrtc_ips === 'string') {
+      client.capture('visitor_network', { webrtc_ips: facts.webrtc_ips });
+    }
     if (
       Object.keys(facts).length &&
       changedSince(storage, 'ph-facts', JSON.stringify(facts))
     ) {
-      client.setPersonProperties(facts);
+      client.setPersonProperties(
+        facts,
+        arrivalFacts(document.referrer, window.location.search)
+      );
     }
   } catch {
     // Swallowed on purpose: the facts are sent on a later visit.
@@ -108,6 +179,7 @@ declare global {
 
 /** Next calls this on every App Router transition (Next 15.3+). */
 export function onRouterTransitionStart(url: string): void {
-  if (!enabled) return;
+  // Before PostHog has started (start() waits on the stored ids) there is nothing to sync.
+  if (!enabled || !posthog.__loaded) return;
   syncSessionRecording(posthog, new URL(url, window.location.origin).pathname);
 }

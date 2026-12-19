@@ -188,13 +188,60 @@ test('on the admin host, and only there, `/` is the dashboard before any file ro
 
 test('the PostHog proxy does not exist on the admin host', async () => {
   const { rewrites } = await loadCustomRoutes({ ...nextConfig });
-  const ingest = [...rewrites.beforeFiles, ...rewrites.afterFiles, ...rewrites.fallback]
+  const tracking = [...rewrites.beforeFiles, ...rewrites.afterFiles, ...rewrites.fallback]
     .map((r: object) => buildCustomRoute('rewrite', r, '', false) as CustomRoute)
-    .filter((r) => r.source.startsWith('/ingest'));
-  for (const path of ['/ingest/e', '/ingest/static/array.js']) {
+    .filter((r) => r.source.startsWith('/mx'));
+  assert.equal(tracking.length, 2);
+  for (const path of ['/mx/e', '/mx/static/array.js']) {
     assert.equal(
-      ingest.some((r) => applies(r, path, ADMIN_HOST)),
+      tracking.some((r) => applies(r, path, ADMIN_HOST)),
       false,
+      path
+    );
+  }
+});
+
+test('PostHog is proxied under /mx, assets first, and the old /ingest is gone', async () => {
+  const { rewrites } = await loadCustomRoutes({ ...nextConfig });
+  const after: RewriteRoute[] = rewrites.afterFiles.map((r: object) =>
+    buildCustomRoute('rewrite', r, '', false)
+  );
+  const first = (path: string) => after.find((r) => applies(r, path, SITE_HOST));
+  assert.equal(
+    first('/mx/static/recorder.js')?.destination,
+    'https://us-assets.i.posthog.com/static/:path*'
+  );
+  for (const path of ['/mx/e/', '/mx/flags/', '/mx/s/', '/mx/i/v0/e/', '/mx/decide/']) {
+    assert.equal(first(path)?.destination, 'https://us.i.posthog.com/:path', path);
+  }
+  for (const path of ['/ingest/e/', '/ingest/static/array.js']) {
+    assert.equal(first(path), undefined, path);
+  }
+});
+
+test('the remote config is left to its own route, which no rewrite shadows', async () => {
+  // afterFiles rewrites are tried before dynamic routes, so a catch-all over
+  // /mx/array/<token>/config would send it straight to PostHog.
+  const { rewrites } = await loadCustomRoutes({ ...nextConfig });
+  const all: CustomRoute[] = [
+    ...rewrites.beforeFiles,
+    ...rewrites.afterFiles,
+    ...rewrites.fallback,
+  ].map((r: object) => buildCustomRoute('rewrite', r, '', false));
+  for (const path of ['/mx/array/phc_abc123/config', '/mx/array/phc_abc123/config/']) {
+    assert.equal(
+      all.some((r) => applies(r, path, SITE_HOST)),
+      false,
+      path
+    );
+  }
+  // Only that exact path: the script version and anything deeper still go out.
+  for (const path of [
+    '/mx/array/phc_abc123/config.js',
+    '/mx/array/phc_abc123/config/x',
+  ]) {
+    assert.ok(
+      all.some((r) => applies(r, path, SITE_HOST)),
       path
     );
   }
@@ -205,16 +252,16 @@ test('the PostHog proxy does not exist on the diary host', async () => {
   const all = [...rewrites.beforeFiles, ...rewrites.afterFiles, ...rewrites.fallback].map(
     (r: object) => buildCustomRoute('rewrite', r, '', false) as CustomRoute
   );
-  const ingest = all.filter((r) => r.source.startsWith('/ingest'));
-  assert.equal(ingest.length, 2);
-  for (const path of ['/ingest/e', '/ingest/static/array.js']) {
+  const tracking = all.filter((r) => r.source.startsWith('/mx'));
+  assert.equal(tracking.length, 2);
+  for (const path of ['/mx/e', '/mx/static/array.js']) {
     assert.ok(
-      ingest.some((r) => applies(r, path, SITE_HOST)),
+      tracking.some((r) => applies(r, path, SITE_HOST)),
       `${path} proxied on the site`
     );
     for (const host of [DIARY_HOST, 'diary.localhost:3000']) {
       assert.equal(
-        ingest.some((r) => applies(r, path, host)),
+        tracking.some((r) => applies(r, path, host)),
         false,
         `${path} on ${host}`
       );
