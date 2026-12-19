@@ -112,7 +112,20 @@ test('asks for an IPv6 host by its nibbles under ip6.arpa', async (t) => {
 
 test('never looks up a private, local or malformed address', async (t) => {
   const calls = answer(t, ARIN, PTR);
-  for (const ip of ['10.0.0.1', '192.168.1.20', '127.0.0.1', '::1', 'fe80::1', 'nope']) {
+  for (const ip of [
+    '10.0.0.1',
+    '192.168.1.20',
+    '127.0.0.1',
+    '::1',
+    'fe80::1',
+    'nope',
+    // Reserved ranges, and text that would travel into the lookup URL.
+    '203.0.113.9',
+    '2001:db8::1',
+    '2001:db8::1%2F..',
+    '8.8.8.8/../x',
+    '8.8.8.8?x',
+  ]) {
     assert.deepEqual(await lookupOwner(ip), NOTHING);
   }
   assert.equal(calls.length, 0);
@@ -156,14 +169,14 @@ test('caps every string at 120 characters and drops fields of the wrong type', a
     {
       name: long,
       country: 7,
-      startAddress: '203.0.113.0',
+      startAddress: '1.1.1.0',
       entities: [
         { roles: ['registrant'], vcardArray: ['vcard', [['fn', {}, 'text', long]]] },
       ],
     },
     { Status: 0, Answer: [{ type: 12, data: `${'h'.repeat(300)}.` }] }
   );
-  assert.deepEqual(await lookupOwner('203.0.113.9'), {
+  assert.deepEqual(await lookupOwner('1.1.1.9'), {
     org: 'n'.repeat(120),
     netName: 'n'.repeat(120),
     range: null,

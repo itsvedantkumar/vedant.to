@@ -1,6 +1,7 @@
 // lib/visitors/detail.ts: everything known about one visitor for its page.
 // PostHog, proxycheck, RDAP and DNS-over-HTTPS are a stubbed fetch; ids,
-// addresses and names are invented (documentation ranges only).
+// addresses and names are invented (public addresses: documentation ranges are
+// refused as not public).
 import { afterEach, beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { stub } from '@/tests/alias-hook.mjs';
@@ -32,8 +33,8 @@ const NOW = '2026-12-19T02:00:00.000000+05:30';
 const ID = '01a28d09-0000-7000-8000-00000000d001';
 const TWIN = '01a28d09-0000-7000-8000-00000000d002';
 
-const RELAY = '203.0.113.3';
-const HOME = '203.0.113.1';
+const RELAY = '1.1.1.3';
+const HOME = '1.1.1.1';
 
 /** proxycheck v3 entries, in its real shape. */
 const NETS: Record<string, unknown> = {
@@ -119,12 +120,14 @@ function seenRow(id: string, ip: string, dayList: string[]): unknown[] {
     dayList,
     '1012',
     'NL',
+    // It also sent its facts.
+    1,
     NOW,
   ];
 }
 
 /** One `profiles` row in the query's order. */
-function profileRow(id: string): unknown[] {
+function profileRow(id: string, webrtc = `${RELAY}, ${HOME}`): unknown[] {
   return [
     id,
     null,
@@ -141,7 +144,7 @@ function profileRow(id: string): unknown[] {
     2,
     'fp-shared',
     0.4,
-    `${RELAY}, ${HOME}`,
+    webrtc,
     null,
   ];
 }
@@ -246,8 +249,8 @@ function answers(): Map<string, unknown[][] | number> {
 const RDAP_HOME = {
   name: 'EXAMPLE-BB-NET',
   country: 'IN',
-  startAddress: '203.0.113.0',
-  endAddress: '203.0.113.255',
+  startAddress: '1.1.1.0',
+  endAddress: '1.1.1.255',
   entities: [
     {
       roles: ['registrant'],
@@ -256,7 +259,7 @@ const RDAP_HOME = {
   ],
 };
 
-type Calls = { sql: string[]; values: unknown[]; rdap: string[] };
+type Calls = { sql: string[]; values: unknown[]; rdap: string[]; ptr: string[] };
 
 function mockServices(
   t: TestContext,
@@ -264,7 +267,7 @@ function mockServices(
   rdap: (ip: string) => Response = (ip) =>
     ip === HOME ? Response.json(RDAP_HOME) : new Response('busy', { status: 503 })
 ): Calls {
-  const calls: Calls = { sql: [], values: [], rdap: [] };
+  const calls: Calls = { sql: [], values: [], rdap: [], ptr: [] };
   t.mock.method(globalThis, 'fetch', async (input: string, init: RequestInit = {}) => {
     const url = new URL(String(input));
     if (url.hostname === 'proxycheck.io') {
@@ -280,7 +283,8 @@ function mockServices(
       return rdap(ip);
     }
     if (url.hostname === 'cloudflare-dns.com') {
-      const home = url.searchParams.get('name') === '1.113.0.203.in-addr.arpa';
+      calls.ptr.push(url.searchParams.get('name') ?? '');
+      const home = url.searchParams.get('name') === '1.1.1.1.in-addr.arpa';
       return Response.json(
         home
           ? { Status: 0, Answer: [{ type: 12, data: 'host-1.example.net.' }] }
@@ -385,7 +389,7 @@ test('visitorDetail: who they are, every property, each source’s place and eac
       owner: {
         org: 'Example Broadband Ltd',
         netName: 'EXAMPLE-BB-NET',
-        range: '203.0.113.0–203.0.113.255',
+        range: '1.1.1.0–1.1.1.255',
         country: 'IN',
         hostname: 'host-1.example.net',
       },
@@ -472,6 +476,21 @@ test('visitorDetail: a failed census costs only the links; a failed owner lookup
     lines.join('\n')
   );
   assert.ok(lines.every((line) => !line.includes(ID) && !line.includes(HOME)));
+});
+
+test('visitorDetail: a forged list of 700 WebRTC addresses costs at most four owner lookups', async (t) => {
+  const forged = Array.from(
+    { length: 700 },
+    (_, i) => `1.2.${Math.floor(i / 250)}.${(i % 250) + 1}`
+  ).join(', ');
+  const map = answers();
+  map.set(profilesSql('one'), [profileRow(ID, forged)]);
+  const calls = mockServices(t, map);
+  const got = await visitorDetail(ENV, ID, '30d');
+  assert.ok(got);
+  assert.equal(calls.rdap.length, 4);
+  assert.equal(calls.ptr.length, 4);
+  assert.equal(calls.rdap[0], RELAY);
 });
 
 test('visitorDetail: a failed visitor query rejects, as the page’s error line expects', async (t) => {

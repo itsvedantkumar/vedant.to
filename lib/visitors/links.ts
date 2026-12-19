@@ -82,76 +82,89 @@ export function foldRestores(
   return into;
 }
 
-/** Strongest first: a visitor reached by a shared address is listed as such. */
-const STRENGTH: Record<LinkWhy, number> = {
-  'fingerprint+address': 0,
-  'fingerprint+line': 1,
-};
+/** Indexes of visitors that all link to each other by one shared address, or one line. */
+type Hub = number[];
 
-function probable(a: LinkNode, b: LinkNode): LinkWhy | null {
-  if (a.mine !== b.mine) return null;
-  const seen = new Set(a.addresses);
-  if (b.addresses.some((ip) => seen.has(ip))) return 'fingerprint+address';
-  if (a.apple || b.apple) return null;
-  return a.line !== null && a.line === b.line ? 'fingerprint+line' : null;
-}
+/** Shared addresses before shared lines: a visitor reached by both is listed by its address. */
+const KINDS = [
+  ['address', 'fingerprint+address'],
+  ['line', 'fingerprint+line'],
+] as const;
 
 /**
  * Links every pair the rules allow, then walks each id's linked set
- * breadth-first, shared addresses before shared lines, so each other id
- * carries the link that reached it.
+ * breadth-first, shared addresses before shared lines (and in the order of
+ * `nodes` within each), so each other id carries the link that reached it.
+ * Pairs are never listed: visitors with one fingerprint and owner mark share a
+ * hub per address and per home line (never on an iPhone or iPad), and a walk
+ * opens each hub once, so k ids on one address cost k per walk, not k².
  */
 export function linkVisitors(nodes: readonly LinkNode[]): Links {
-  const byId = new Map(nodes.map((n) => [n.id, n]));
-  const edges = new Map<string, Map<string, LinkWhy>>();
-  const link = (a: string, b: string, why: LinkWhy) => {
-    if (a === b) return;
-    for (const [from, to] of [
-      [a, b],
-      [b, a],
-    ]) {
-      const out = edges.get(from) ?? new Map<string, LinkWhy>();
-      const had = out.get(to);
-      if (had === undefined || STRENGTH[why] < STRENGTH[had]) out.set(to, why);
-      edges.set(from, out);
+  const hubs = new Map<string, Hub>();
+  const hubsOf = nodes.map(() => ({ address: [] as Hub[], line: [] as Hub[] }));
+  const join = (i: number, kind: 'address' | 'line', value: string) => {
+    const key = JSON.stringify([nodes[i].fpId, nodes[i].mine, kind, value]);
+    let hub = hubs.get(key);
+    if (!hub) {
+      hub = [];
+      hubs.set(key, hub);
     }
+    hub.push(i);
+    hubsOf[i][kind].push(hub);
   };
+  nodes.forEach((n, i) => {
+    if (n.fpId === null) return;
+    for (const ip of new Set(n.addresses)) join(i, 'address', ip);
+    if (!n.apple && n.line !== null) join(i, 'line', n.line);
+  });
 
-  const byFingerprint = new Map<string, LinkNode[]>();
-  for (const n of nodes) {
-    if (n.fpId === null) continue;
-    const group = byFingerprint.get(n.fpId) ?? [];
-    group.push(n);
-    byFingerprint.set(n.fpId, group);
-  }
-  for (const group of byFingerprint.values()) {
-    for (let i = 0; i < group.length; i++) {
-      for (let j = i + 1; j < group.length; j++) {
-        const why = probable(group[i], group[j]);
-        if (why) link(group[i].id, group[j].id, why);
-      }
+  // Union-find over the hubs: one linked set per root, its days counted once.
+  const parent = nodes.map((_, i) => i);
+  const root = (i: number): number => {
+    while (parent[i] !== i) {
+      parent[i] = parent[parent[i]];
+      i = parent[i];
     }
+    return i;
+  };
+  for (const hub of hubs.values()) {
+    for (const m of hub) parent[root(m)] = root(hub[0]);
   }
+  const daysByRoot = new Map<number, Set<string>>();
+  nodes.forEach((n, i) => {
+    const r = root(i);
+    const days = daysByRoot.get(r) ?? new Set<string>();
+    for (const day of n.days) days.add(day);
+    daysByRoot.set(r, days);
+  });
 
   const links: Links = new Map();
-  for (const n of nodes) {
+  nodes.forEach((n, i) => {
+    const days = daysByRoot.get(root(i))!.size;
     const sameAs: SameAs[] = [];
-    const days = new Set(n.days);
-    const reached = new Set([n.id]);
-    const queue = [n.id];
+    const opened = new Set<Hub>();
+    const reached = new Set([i]);
+    const queue = [i];
     for (let at = 0; at < queue.length; at++) {
-      const next = [...(edges.get(queue[at]) ?? [])].sort(
-        (a, b) => STRENGTH[a[1]] - STRENGTH[b[1]]
-      );
-      for (const [id, why] of next) {
-        if (reached.has(id)) continue;
-        reached.add(id);
-        queue.push(id);
-        sameAs.push({ id, why });
-        for (const day of byId.get(id)!.days) days.add(day);
+      for (const [kind, why] of KINDS) {
+        const found: number[] = [];
+        for (const hub of hubsOf[queue[at]][kind]) {
+          if (opened.has(hub)) continue;
+          opened.add(hub);
+          for (const m of hub) {
+            if (reached.has(m)) continue;
+            reached.add(m);
+            found.push(m);
+          }
+        }
+        found.sort((a, b) => a - b);
+        for (const m of found) {
+          queue.push(m);
+          sameAs.push({ id: nodes[m].id, why });
+        }
       }
     }
-    links.set(n.id, { sameAs, days: days.size });
-  }
+    links.set(n.id, { sameAs, days });
+  });
   return links;
 }

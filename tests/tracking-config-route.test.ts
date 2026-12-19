@@ -6,6 +6,7 @@ import { afterEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { NextRequest } from 'next/server';
 import { GET } from '@/app/mx/array/[token]/config/route';
+import { SITE_URL } from '@/lib/constants';
 
 const TOKEN = 'phc_config_route_test_token';
 
@@ -62,6 +63,25 @@ test('the site’s own project gets PostHog’s config without the events endpoi
   assert.equal(calls[0].url, `https://us.i.posthog.com/array/${TOKEN}/config`);
   assert.equal(calls[0].init.cache, 'no-store');
   assert.ok(calls[0].init.signal instanceof AbortSignal);
+  assert.equal(new Headers(calls[0].init.headers).get('origin'), SITE_URL);
+});
+
+test('replay settings, which PostHog gives only the site’s own origin, reach the page', async (t) => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
+  const replay = {
+    endpoint: '/s/',
+    scriptConfig: { script: 'posthog-recorder' },
+    masking: { maskAllInputs: true },
+  };
+  // As PostHog answers: a request from any other origin, or none, gets
+  // `sessionRecording: false`, and the page script never starts recording.
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const origin = new Headers(init.headers).get('origin');
+    return Response.json({ sessionRecording: origin === SITE_URL ? replay : false });
+  });
+  const res = await ask(TOKEN);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { sessionRecording: replay });
 });
 
 test('any other token, or none configured, is 404 and asks PostHog nothing', async (t) => {

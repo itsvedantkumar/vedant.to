@@ -30,7 +30,7 @@ const OWNER =
   " AND distinct_id IN (SELECT distinct_id FROM person_distinct_ids WHERE toString(person.properties.$internal_or_test_user) = 'true')";
 
 const COLUMNS =
-  "uniq($session_id), uniq(toDate(timestamp)), countIf(event = '$pageview'), countIf(event = '$autocapture'), argMax(properties.$ip, timestamp), argMax(properties.$geoip_city_name, timestamp), argMax(properties.$geoip_subdivision_1_name, timestamp), argMax(properties.$geoip_country_code, timestamp), argMax(properties.$geoip_country_name, timestamp), argMax(properties.$geoip_time_zone, timestamp), argMax(properties.$timezone, timestamp), argMax(properties.$device_type, timestamp), argMax(properties.$device, timestamp), argMax(properties.$os, timestamp), argMax(properties.$os_version, timestamp), argMax(properties.$browser, timestamp), argMax(toInt(properties.$browser_version), timestamp), argMax(properties.$browser_language, timestamp), argMax(properties.$screen_width, timestamp), argMax(properties.$screen_height, timestamp), argMax(properties.$webview_app, timestamp), argMax(properties.$virt_traffic_type, timestamp), argMax(properties.$virt_bot_name, timestamp), groupUniqArrayIf(40)(properties.$pathname, event = '$pageview'), " +
+  "uniqIf($session_id, $session_id != ''), uniq(toDate(timestamp)), countIf(event = '$pageview'), countIf(event = '$autocapture'), argMax(properties.$ip, timestamp), argMax(properties.$geoip_city_name, timestamp), argMax(properties.$geoip_subdivision_1_name, timestamp), argMax(properties.$geoip_country_code, timestamp), argMax(properties.$geoip_country_name, timestamp), argMax(properties.$geoip_time_zone, timestamp), argMax(properties.$timezone, timestamp), argMax(properties.$device_type, timestamp), argMax(properties.$device, timestamp), argMax(properties.$os, timestamp), argMax(properties.$os_version, timestamp), argMax(properties.$browser, timestamp), argMax(toInt(properties.$browser_version), timestamp), argMax(properties.$browser_language, timestamp), argMax(properties.$screen_width, timestamp), argMax(properties.$screen_height, timestamp), argMax(properties.$webview_app, timestamp), argMax(properties.$virt_traffic_type, timestamp), argMax(properties.$virt_bot_name, timestamp), groupUniqArrayIf(40)(properties.$pathname, event = '$pageview'), " +
   `groupUniqArrayIf(5)(properties.$ip, (properties.$ip, toDate(timestamp)) IN (${OWNER})), ` +
   'argMax(toFloat(properties.$geoip_accuracy_radius), timestamp), ' +
   "countIf(event = 'server_pageview'), countIf(event != 'server_pageview'), " +
@@ -44,7 +44,11 @@ const COLUMNS =
   "argMaxIf(toString(properties.sec_fetch_user), timestamp, event = 'server_pageview'), " +
   'groupUniqArray(400)(toString(toDate(timestamp))), ' +
   'argMax(properties.$geoip_postal_code, timestamp), ' +
-  'argMax(properties.edge_country, timestamp), now()';
+  'argMax(properties.edge_country, timestamp), ' +
+  // Anything else the script sent, outside the activity filter: its facts.
+  "toInt(distinct_id IN (SELECT distinct_id FROM events WHERE properties.$lib = 'web' AND event NOT IN ('$pageview', '$pageleave', '$autocapture') AND " +
+  REAL +
+  ')), now()';
 
 const ACTIVITY = `event IN ('$pageview', '$pageleave', '$autocapture', 'server_pageview') AND ${REAL}`;
 

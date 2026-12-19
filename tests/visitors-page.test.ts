@@ -3,7 +3,8 @@
 // visitors left out unless asked for), a group at a time, and what is known
 // about one visitor with each of their visits. PostHog and proxycheck are a
 // mocked fetch answering by SQL text and address; the Keystatic reader is
-// tests/fakes/reader.ts. Fixtures use example.com and documentation addresses.
+// tests/fakes/reader.ts. Fixtures use example.com and invented public addresses
+// (documentation ranges are refused as not public).
 import { afterEach, beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -46,11 +47,11 @@ const SECTION_ERROR = 'PostHog didn’t answer, try again in a minute.';
 const NOT_FOUND = 'NEXT_HTTP_ERROR_FALLBACK;404';
 const NOW = '2026-12-19T02:00:00.000000+05:30';
 
-const HOME = '203.0.113.1';
-const PHONE = '203.0.113.2';
-const RELAY = '203.0.113.3';
-const FAR = '203.0.113.5';
-const TOWN = '203.0.113.6';
+const HOME = '1.1.1.1';
+const PHONE = '1.1.1.2';
+const RELAY = '1.1.1.3';
+const FAR = '1.1.1.5';
+const TOWN = '1.1.1.6';
 
 const entry = (
   asn: string,
@@ -131,7 +132,7 @@ type Seen = {
   ua?: string | null;
 };
 
-/** One `seen` row, 46 columns, in the query's order (lib/visitors/query.ts). */
+/** One `seen` row, 47 columns, in the query's order (lib/visitors/query.ts). */
 function seenRow(s: Seen): unknown[] {
   const or = <T>(v: T | undefined, d: T) => (v === undefined ? d : v);
   return [
@@ -180,6 +181,8 @@ function seenRow(s: Seen): unknown[] {
     ['2026-12-18'],
     or(s.postal, null),
     null,
+    // The script sent nothing but its page views, leaves and clicks.
+    0,
     NOW,
   ];
 }
@@ -535,7 +538,7 @@ test('list: a signed-in load records the owner’s address the platform saw; sig
   connect();
   const redis = new VisitorRedis();
   setRedis(redis);
-  request.headers = new Headers({ 'x-vercel-forwarded-for': '2001:db8::7' });
+  request.headers = new Headers({ 'x-vercel-forwarded-for': '2606:4700::7' });
   mockServices(t, listAnswers());
 
   session.signedIn = false;
@@ -546,7 +549,7 @@ test('list: a signed-in load records the owner’s address the platform saw; sig
   await renderList({ range: '30d' });
   assert.deepEqual(
     redis.sets.filter((s) => s.key.startsWith('visitors:owner-ip:')),
-    [{ key: 'visitors:owner-ip:2001:db8::7', ex: 400 * 86_400 }]
+    [{ key: 'visitors:owner-ip:2606:4700::7', ex: 400 * 86_400 }]
   );
 });
 
@@ -555,7 +558,7 @@ test('list: a forged platform address is never written into a key', async (t) =>
   const redis = new VisitorRedis();
   setRedis(redis);
   mockServices(t, listAnswers());
-  for (const forged of ['2001:db8::1%2F..', '10.0.0.1', 'unknown', 'a:b:c:*']) {
+  for (const forged of ['2606:4700::1%2F..', '10.0.0.1', 'unknown', 'a:b:c:*']) {
     request.headers = new Headers({ 'x-vercel-forwarded-for': forged });
     await renderList({ range: '30d' });
   }
@@ -913,8 +916,8 @@ const LONG_ORG =
 const PHONE_RDAP = {
   name: 'EXAMPLE-MOBILE-NET',
   country: 'IN',
-  startAddress: '203.0.113.0',
-  endAddress: '203.0.113.127',
+  startAddress: '1.1.1.0',
+  endAddress: '1.1.1.127',
   entities: [
     {
       roles: ['registrant'],
@@ -1007,7 +1010,7 @@ test('visitor: who they are, then where, who owns the address, what else, and ea
     PHONE,
     `organisation${LONG_ORG}`,
     'network nameEXAMPLE-MOBILE-NET',
-    'range203.0.113.0–203.0.113.127',
+    'range1.1.1.0–1.1.1.127',
     'countryIN',
     'hostnamehost-2.mobile.example.net',
   ]) {
@@ -1089,8 +1092,8 @@ test('visitor: behind a VPN the real address shows, and its owner is marked real
   RDAP[HOME] = {
     name: 'EXAMPLE-BB-NET',
     country: 'IN',
-    startAddress: '203.0.113.0',
-    endAddress: '203.0.113.255',
+    startAddress: '1.1.1.0',
+    endAddress: '1.1.1.255',
     entities: [
       {
         roles: ['registrant'],

@@ -3,16 +3,21 @@
 // the EEA, Britain and Switzerland first. proxy.ts decides by the reader's
 // country and sets `consent=ask` for those it must ask; the page script
 // (instrumentation-client.ts) never knows the country and reads that cookie
-// instead; the banner (components/consent-banner.tsx) stores the answer.
-// No imports: the page script loads this too.
+// instead (pageConsentState); the banner (components/consent-banner.tsx)
+// stores the answer. Imports only lib/visitor-id: the page script loads this too.
+import { visitorBootstrap } from '@/lib/visitor-id';
 
 export const CONSENT_COOKIE = 'consent';
 
 /** Fired on `window` when the reader answers, so the page script can start without a reload. */
 export const CONSENT_EVENT = 'consent:answered';
 
-/** `collect`: count the reader; `ask`: nothing until they agree; `declined`: they said no. */
-export type ConsentState = 'collect' | 'ask' | 'declined';
+/**
+ * `collect`: count the reader; `ask`: nothing until they agree; `declined`:
+ * they said no; `unknown`: the page script cannot tell (the proxy never saw
+ * this load), so nothing, and no banner either.
+ */
+export type ConsentState = 'collect' | 'ask' | 'declined' | 'unknown';
 
 export type ConsentAnswer = 'ask' | 'yes' | 'no';
 
@@ -66,6 +71,26 @@ export function consentState(opts: {
 }
 
 /**
+ * Whether the page script counts this reader, from `document.cookie` alone.
+ * Under `eu` it counts only on what the proxy left: a yes, or a visitor id
+ * with no question pending (the proxy counted the reader and set it). A load
+ * the proxy never handled (a prerender or prefetch, a landing on an untracked
+ * path followed by in-app navigation, a browser that keeps no cookies) left
+ * neither, and its reader may be one the proxy would ask: `unknown`.
+ */
+export function pageConsentState(opts: {
+  mode: string | undefined;
+  cookieHeader: string;
+}): ConsentState {
+  if (opts.mode !== 'eu') return 'collect';
+  const answer = answerIn(opts.cookieHeader);
+  if (answer === 'yes') return 'collect';
+  if (answer === 'no') return 'declined';
+  if (answer === 'ask') return 'ask';
+  return visitorBootstrap(opts.cookieHeader) ? 'collect' : 'unknown';
+}
+
+/**
  * Set-Cookie value (or `document.cookie` line) for an answer. Host-only:
  * analytics run on the site host alone. Only local hosts drop Secure, since
  * they are served over http (the same rule as the visitor id).
@@ -77,7 +102,7 @@ export function consentCookie(answer: ConsentAnswer, hostname: string): string {
 
 /**
  * Runs `run` once the reader is counted: at once when they already are, on
- * the reader's yes when they are being asked, never after a no.
+ * the reader's yes when they are asked or unknown, never after a no.
  */
 export function whenConsented(
   read: () => ConsentState,
@@ -89,7 +114,7 @@ export function whenConsented(
   if (state === 'declined') return;
   const answered = () => {
     const now = read();
-    if (now === 'ask') return;
+    if (now === 'ask' || now === 'unknown') return;
     target.removeEventListener(CONSENT_EVENT, answered);
     if (now === 'collect') run();
   };
