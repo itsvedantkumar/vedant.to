@@ -602,10 +602,10 @@ test('takeCensus: a reader whose blocker stopped the script is counted from the 
       ua: IPHONE_UA,
       navigated: 'true',
     }),
-    // Its blocker let one unload beacon through: still no page view from the
-    // script, so still blocked.
+    // Opened in a background tab: posthog-js holds `$pageview` until the tab is
+    // seen, but the script ran and sent its facts, so it is not blocked.
     seenRow({
-      id: 'leaky',
+      id: 'hidden-tab',
       views: 0,
       clicks: 0,
       browserEvents: 1,
@@ -644,8 +644,7 @@ test('takeCensus: a reader whose blocker stopped the script is counted from the 
   assert.equal(blocked.userAgent, IPHONE_UA);
   assert.deepEqual(blocked.verdict, { kind: 'person', why: '' });
 
-  assert.equal(by.get('leaky')?.script, 'blocked');
-  assert.deepEqual(by.get('leaky')?.paths, ['/quotes']);
+  assert.equal(by.get('hidden-tab')?.script, 'ran');
 
   const script = by.get('script')!;
   assert.equal(script.script, 'ran');

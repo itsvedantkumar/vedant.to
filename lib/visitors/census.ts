@@ -282,13 +282,14 @@ const nowOf = (row: unknown[] | undefined): string =>
 
 /**
  * A `seen` row (see `seenSql` for the column order). A reader with server page
- * views and no page view from the script is `blocked`: its views and paths are
- * the server's, and its device comes from the user agent.
+ * views and no event at all from the script is `blocked`: its views and paths
+ * are the server's, and its device comes from the user agent. Any script event
+ * counts, not only `$pageview`: posthog-js holds that until a background tab is
+ * seen, while its facts go out at once.
  */
 function baseOf(row: unknown[]): Base {
   const serverViews = count(row[30]);
-  const scriptViews = count(row[6]);
-  const blocked = serverViews > 0 && scriptViews === 0;
+  const blocked = serverViews > 0 && count(row[31]) === 0;
   const userAgent = text(row[40]);
   const ua = blocked && userAgent ? uaParts(userAgent) : null;
   const navigated = text(row[41]);
@@ -300,7 +301,7 @@ function baseOf(row: unknown[]): Base {
     // The server knows no sessions: at least one visit a day.
     sessions: blocked ? Math.max(count(row[4]), count(row[5])) : count(row[4]),
     days: count(row[5]),
-    views: blocked ? serverViews : scriptViews,
+    views: blocked ? serverViews : count(row[6]),
     clicks: count(row[7]),
     ip: text(row[8]),
     city: text(row[9]),
