@@ -12,8 +12,12 @@ import type { AnalyticsRange } from '@/lib/validation';
 const REAL =
   "properties.$lib != 'site-server' AND NOT (properties.$host LIKE 'localhost%' OR properties.$host LIKE '127.0.0.1%')";
 
-/** Every address and day of a page view, by the script or the server, of a browser marked as the owner's. */
-export const OWNER_DAYS = `SELECT properties.$ip, toDate(timestamp) FROM events WHERE event IN ('$pageview', 'server_pageview') AND ${REAL} AND distinct_id IN (SELECT distinct_id FROM person_distinct_ids WHERE toString(person.properties.$internal_or_test_user) = 'true')`;
+/**
+ * Every address and day of a page view, by the script or the server, of a
+ * browser marked as the owner's, over the last 400 days: an address shared
+ * with him longer ago says nothing about who a visitor is now.
+ */
+export const OWNER_DAYS = `SELECT properties.$ip, toDate(timestamp) FROM events WHERE event IN ('$pageview', 'server_pageview') AND timestamp >= now() - INTERVAL 400 DAY AND ${REAL} AND distinct_id IN (SELECT distinct_id FROM person_distinct_ids WHERE toString(person.properties.$internal_or_test_user) = 'true')`;
 
 // What counts as a visit: the script's page views, leaves and clicks, and the
 // server's page views (a reader whose blocker stops the script has only
@@ -22,13 +26,13 @@ export const OWNER_DAYS = `SELECT properties.$ip, toDate(timestamp) FROM events 
 // blocker that lets an unload beacon through would make them look like one.
 const ACTIVITY = `event IN ('$pageview', '$pageleave', '$autocapture', 'server_pageview') AND ${REAL}`;
 
-// Everything else the script sent: its facts (`$set`, `visitor_network`), a
-// restore, vitals, errors. A background tab sends its facts at once and holds
-// its page view until the tab is seen, so these alone prove the script ran.
-const SCRIPT_ELSE = `SELECT distinct_id FROM events WHERE properties.$lib = 'web' AND event NOT IN ('$pageview', '$pageleave', '$autocapture') AND ${REAL}`;
-
-// A server page view has no session: an empty one is not a visit.
-const SEEN_COLUMNS =
+// A server page view has no session: an empty one is not a visit. The
+// `scriptElse` column reads what else the script sends: its facts (`$set`,
+// `visitor_network`), a restore, vitals, errors. A background tab sends its
+// facts at once and holds its page view until the tab is seen, so these alone
+// prove the script ran. Read only `within` the census window: all-time, it
+// scans every script event the project ever stored.
+const seenColumns = (within: string) =>
   "uniqIf($session_id, $session_id != ''), uniq(toDate(timestamp)), " +
   "countIf(event = '$pageview'), countIf(event = '$autocapture'), " +
   'argMax(properties.$ip, timestamp), argMax(properties.$geoip_city_name, timestamp), ' +
@@ -60,7 +64,9 @@ const SEEN_COLUMNS =
   'groupUniqArray(400)(toString(toDate(timestamp))), ' +
   'argMax(properties.$geoip_postal_code, timestamp), ' +
   'argMax(properties.edge_country, timestamp), ' +
-  `toInt(distinct_id IN (${SCRIPT_ELSE})), now()`;
+  "toInt(distinct_id IN (SELECT distinct_id FROM events WHERE properties.$lib = 'web' AND event IN ('$set', 'visitor_network', 'vid_restored', '$web_vitals', '$exception') AND " +
+  `${within} AND ${REAL})), ` +
+  "minIf(timestamp, event = 'server_pageview'), now()";
 
 /**
  * One row per visitor seen in the range or the period before it, newest first:
@@ -69,11 +75,14 @@ const SEEN_COLUMNS =
  * browser, browserVersion, language, screenWidth, screenHeight, webviewApp,
  * traffic, botName, paths, shared, radiusKm, serverViews, browserEvents,
  * edgeCity, edgeRegion, edgePostal, edgeLat, edgeLon, lat, lon, serverPaths,
- * userAgent, secFetchUser, dayList, postal, edgeCountry, scriptElse, now]`.
+ * userAgent, secFetchUser, dayList, postal, edgeCountry, scriptElse,
+ * firstServerView, now]`.
  * `views` and `paths` are the script's page views, `serverViews` and
  * `serverPaths` the server's; `browserEvents` the script's page views, leaves
- * and clicks, and `scriptElse` 1 when it sent anything else, ever (its facts
- * from a background tab never seen); `shared` holds up to five addresses the
+ * and clicks, and `scriptElse` 1 when it sent anything else in the range or the
+ * period before it (its facts from a background tab never seen);
+ * `firstServerView` is the earliest server page view (meaningless when
+ * `serverViews` is 0); `shared` holds up to five addresses the
  * visitor used on a day the owner's browsers used them; `radiusKm` is GeoIP's
  * own accuracy radius for the latest place; `edge*` is where Vercel put the
  * latest server page view;
@@ -84,10 +93,12 @@ const SEEN_COLUMNS =
  */
 export function seenSql(range: AnalyticsRange | 'one'): string {
   if (range === 'one') {
-    return `SELECT distinct_id, min(timestamp), max(timestamp), 1 AS current, ${SEEN_COLUMNS} FROM events WHERE ${ACTIVITY} AND distinct_id = {id} GROUP BY distinct_id LIMIT 1`;
+    return `SELECT distinct_id, min(timestamp), max(timestamp), 1 AS current, ${seenColumns('distinct_id = {id}')} FROM events WHERE ${ACTIVITY} AND distinct_id = {id} GROUP BY distinct_id LIMIT 1`;
   }
   const { start, length } = windowOf(range);
-  return `SELECT distinct_id, min(timestamp), max(timestamp), max(timestamp) >= ${start} AS current, ${SEEN_COLUMNS} FROM events WHERE ${ACTIVITY} GROUP BY distinct_id HAVING max(timestamp) >= ${start} - ${length} ORDER BY max(timestamp) DESC LIMIT 5000`;
+  const since = `timestamp >= ${start} - ${length}`;
+  // Only visitors active in the window are aggregated, over all their events.
+  return `SELECT distinct_id, min(timestamp), max(timestamp), max(timestamp) >= ${start} AS current, ${seenColumns(since)} FROM events WHERE ${ACTIVITY} AND distinct_id IN (SELECT distinct_id FROM events WHERE ${since} AND ${ACTIVITY}) GROUP BY distinct_id ORDER BY max(timestamp) DESC LIMIT 5000`;
 }
 
 /**

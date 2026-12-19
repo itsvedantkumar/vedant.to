@@ -10,7 +10,12 @@
 // lib/visitors/links.ts) are linked, and behind a VPN the address WebRTC saw
 // names where they are.
 import { createHash } from 'node:crypto';
-import { runHogQL, type Audience, type PostHogQueryEnv } from '@/lib/posthog/query';
+import {
+  runHogQL,
+  windowOf,
+  type Audience,
+  type PostHogQueryEnv,
+} from '@/lib/posthog/query';
 import { setPersonProperties, type PersonUpdate } from '@/lib/posthog/capture';
 import { redis } from '@/lib/redis';
 import type { AnalyticsRange } from '@/lib/validation';
@@ -137,8 +142,6 @@ export type Visitor = Head & {
   serverViews: number;
   /** The script's events (page views, leaves, clicks), all-time. */
   browserEvents: number;
-  /** The latest server page view's user agent. */
-  userAgent: string | null;
   /** Up to 400 calendar days seen (`YYYY-MM-DD`). */
   dayList: string[];
   device: string | null;
@@ -201,11 +204,21 @@ export type Visit = {
   steps: Step[];
 };
 
+/**
+ * When the server began counting readers: its earliest page view among the
+ * census's visitors (`at`, PostHog's own timestamp), and whether the range
+ * starts before it (`clips`), so the server's and the script's counts compare
+ * only from `at` on.
+ */
+export type ServerSince = { at: string; clips: boolean };
+
 export type Census = {
   /** PostHog's clock, with the project's offset. */
   now: string;
   /** Newest first. */
   visitors: Visitor[];
+  /** Null when the server saw none of the visitors. */
+  serverSince: ServerSince | null;
   /**
    * Ids the cards must leave out though PostHog's stored labels do not say so:
    * labelled on this load and not stored yet, or folded into another visitor
@@ -261,6 +274,7 @@ const strings = (v: unknown): string[] =>
 type Base = Omit<
   Visitor,
   | 'stored'
+  | 'sitePage'
   | 'network'
   | 'realIps'
   | 'realIp'
@@ -281,6 +295,32 @@ type Base = Omit<
 /** The `now()` column, last in every `seen` row. */
 const nowOf = (row: unknown[] | undefined): string =>
   text(row?.at(-1)) ?? new Date().toISOString();
+
+/**
+ * Where a range starts, in ms, from PostHog's `now` (see `WINDOWS` in
+ * lib/posthog/query.ts): today from midnight in the project's zone (the
+ * offset `now` carries), the others that many days back.
+ */
+function rangeStartMs(range: AnalyticsRange, now: string): number {
+  if (range !== 'today') return Date.parse(now) - windowOf(range).days * 86_400_000;
+  const offset = now.match(/(?:Z|[+-]\d{2}:\d{2})$/)?.[0] ?? 'Z';
+  return Date.parse(`${now.slice(0, 10)}T00:00:00${offset}`);
+}
+
+/** The earliest `firstServerView` of the `seen` rows with a server page view. */
+function serverSinceOf(
+  seen: unknown[][],
+  range: AnalyticsRange,
+  now: string
+): ServerSince | null {
+  let at: string | null = null;
+  for (const row of seen) {
+    const first = text(row[46]);
+    if (count(row[30]) === 0 || first === null) continue;
+    if (at === null || Date.parse(first) < Date.parse(at)) at = first;
+  }
+  return at === null ? null : { at, clips: rangeStartMs(range, now) < Date.parse(at) };
+}
 
 /**
  * A `seen` row (see `seenSql` for the column order). A reader with server page
@@ -579,7 +619,8 @@ type Addresses = {
 /**
  * Fills in everything the census works out about one visitor. Behind a VPN or
  * data centre, the first real address with a known network that hides
- * nothing replaces the latest address's network.
+ * nothing replaces the latest address's network. `pages` are the site's own
+ * (lib/dashboard/page-titles.ts `sitePages`), null when unread this load.
  */
 function complete(
   base: Base,
@@ -587,8 +628,13 @@ function complete(
   reading: Reading[],
   arrival: Arrival | undefined,
   { networks, owned }: Addresses,
-  newestChrome: number | null
+  newestChrome: number | null,
+  pages: ReadonlySet<string> | null
 ): Visitor {
+  const head = {
+    ...base,
+    sitePage: pages ? base.paths.some((path) => pages.has(path)) : null,
+  };
   const stored = storedOf(profile);
   const facts = factsOf(profile);
   const seen = (base.ip && networks.get(base.ip)) || storedNetwork(stored);
@@ -615,7 +661,7 @@ function complete(
       ? 'probably you'
       : null;
   return {
-    ...base,
+    ...head,
     osVersion: osVersionOf({ ...base, facts }),
     stored,
     network,
@@ -623,7 +669,7 @@ function complete(
     realIp,
     via: realIp ? seen : null,
     sameAs: [],
-    verdict: judge(base, network, newestChrome),
+    verdict: judge(head, network, newestChrome),
     mine,
     reading,
     source: sourceOf(text(arrival?.[0])),
@@ -717,11 +763,13 @@ function linkPeople(
  * people. Four queries run together; the small Chrome one follows the
  * profiles and the links one follows the reading, so no more than four are
  * open at once. One lookup call covers every latest and shared address, and a
- * second the real addresses behind VPNs. A failed query rejects.
+ * second the real addresses behind VPNs. A failed query rejects. `pages` are
+ * the site's own (`sitePages`), null when they could not be read.
  */
 export async function takeCensus(
   env: PostHogQueryEnv,
-  range: AnalyticsRange
+  range: AnalyticsRange,
+  pages: ReadonlySet<string> | null
 ): Promise<Census> {
   const [seen, [profiles, chrome], [reading, linkRows], arrivals] = await Promise.all([
     runHogQL(env, seenSql(range)),
@@ -761,12 +809,14 @@ export async function takeCensus(
         readings.get(b.id) ?? [],
         arrivalById.get(b.id),
         known,
-        newest(b.lastSeen)
+        newest(b.lastSeen),
+        pages
       )
     ),
     linkRows,
     into
   );
+  const now = nowOf(seen[0]);
   // A folded id never gets labels of its own: it is pending for as long as
   // the id it folds into is left out.
   const pendingIds = (v: Visitor, stored: boolean) => [
@@ -774,8 +824,9 @@ export async function takeCensus(
     ...(folded.get(v.id) ?? []),
   ];
   return {
-    now: nowOf(seen[0]),
+    now,
     visitors,
+    serverSince: serverSinceOf(seen, range, now),
     pending: {
       automated: visitors
         .filter((v) => v.verdict.kind === 'automated')
@@ -1039,11 +1090,13 @@ function visitsOf(
 
 /**
  * One visitor, all-time, with each visit's steps; null when PostHog has no
- * events for the id. The id travels only as a query value.
+ * events for the id. The id travels only as a query value. `pages` as for
+ * `takeCensus`.
  */
 export async function fetchVisitor(
   env: PostHogQueryEnv,
-  id: string
+  id: string,
+  pages: ReadonlySet<string> | null
 ): Promise<{ visitor: Visitor; visits: Visit[]; now: string } | null> {
   const values = { id };
   const [seen, reading, profiles, timeline, sessions, [recordings, chrome]] =
@@ -1074,7 +1127,8 @@ export async function fetchVisitor(
     readingById(reading).get(base.id) ?? [],
     arrival,
     await addressesOf([base], profileById),
-    newestChromeByMonth(chromeMonths(chrome))(base.lastSeen)
+    newestChromeByMonth(chromeMonths(chrome))(base.lastSeen),
+    pages
   );
   return {
     visitor,

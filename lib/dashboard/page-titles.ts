@@ -4,6 +4,7 @@ import { getPublishedPosts } from '@/lib/posts';
 import { getPublishedDailyEntries } from '@/lib/daily';
 import { formatDate } from '@/lib/date';
 import type { Live } from '@/lib/posthog/query';
+import { ogCards } from '@/app/og/cards';
 
 /** Post and daily titles by path. A reader failure leaves the paths. */
 export async function pageTitles(): Promise<Map<string, string>> {
@@ -21,6 +22,20 @@ export async function pageTitles(): Promise<Map<string, string>> {
     console.error('analytics: post titles unavailable:', err);
   }
   return titles;
+}
+
+/**
+ * Every public page's path: the home page, the four sections, each published
+ * post and daily entry (the pages with a social card, app/og/cards.ts). Null
+ * when the content cannot be read, so the census judges nobody by it.
+ */
+export async function sitePages(): Promise<ReadonlySet<string> | null> {
+  try {
+    return new Set((await ogCards()).map((card) => card.path));
+  } catch (err) {
+    console.error('analytics: site pages unavailable:', err);
+    return null;
+  }
 }
 
 /** The page's title, else its path. */

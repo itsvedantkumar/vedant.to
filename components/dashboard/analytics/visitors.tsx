@@ -8,8 +8,9 @@ import { titleOf } from '@/lib/dashboard/page-titles';
 import { formatCount } from '@/lib/posthog/format';
 import { FOCUS_RING } from '@/lib/styles';
 import type { VisitorSeen } from '@/lib/validation';
-import type { Visitor } from '@/lib/visitors/census';
+import type { ServerSince, Visitor } from '@/lib/visitors/census';
 import {
+  dayWords,
   depthOf,
   deviceWords,
   homeCountryOf,
@@ -98,12 +99,42 @@ export const SEEN_LISTS: Record<
 };
 
 /**
- * `server saw N readers · script reported M · K blocked it` over the counted
- * readers, each part opening its list (`href` gets `&seen=<list>`). Nothing
- * before the server counted anyone: a script-only count says nothing new.
+ * The readers the `?seen=` lists and their counts compare: those seen since
+ * the server began counting, so a range that starts before it never sets a
+ * month of the script's readers against a day of the server's. All of them
+ * when the server saw none.
  */
-export function SeenLine({ rows, href }: { rows: readonly Visitor[]; href: string }) {
-  const n = (seen: VisitorSeen) => rows.filter(SEEN_LISTS[seen].has).length;
+export function seenSince(
+  rows: readonly Visitor[],
+  since: ServerSince | null
+): readonly Visitor[] {
+  if (!since) return rows;
+  const at = Date.parse(since.at);
+  return rows.filter((v) => Date.parse(v.lastSeen) >= at);
+}
+
+/** `since 19 dec` when the range starts before the server counted, else null. */
+export function sinceWords(since: ServerSince | null): string | null {
+  return since?.clips ? `since ${dayWords(since.at)}` : null;
+}
+
+/**
+ * `server saw N readers · script reported M · K blocked it` over the counted
+ * readers seen since the server began counting (`since: ` first when the range
+ * starts earlier), each part opening its list (`href` gets `&seen=<list>`).
+ * Nothing before the server counted anyone: a script-only count says nothing new.
+ */
+export function SeenLine({
+  rows,
+  since,
+  href,
+}: {
+  rows: readonly Visitor[];
+  since: ServerSince | null;
+  href: string;
+}) {
+  const compared = seenSince(rows, since);
+  const n = (seen: VisitorSeen) => compared.filter(SEEN_LISTS[seen].has).length;
   const server = n('server');
   if (server === 0) return null;
   const parts: [VisitorSeen, string][] = [
@@ -111,8 +142,10 @@ export function SeenLine({ rows, href }: { rows: readonly Visitor[]; href: strin
     ['script', `script reported ${formatCount(n('script'))}`],
     ['blocked', `${formatCount(n('blocked'))} blocked it`],
   ];
+  const from = sinceWords(since);
   return (
     <p className={`-mt-1 mb-1 text-[13px] ${MUTED}`}>
+      {from && `${from}: `}
       {parts.map(([seen, words], i) => (
         <Fragment key={seen}>
           {i > 0 && ' · '}

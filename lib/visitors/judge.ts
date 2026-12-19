@@ -11,8 +11,19 @@ export type Verdict = {
     | 'clock does not match address'
     | 'outdated browser'
     | 'no script, data centre'
-    | 'no script, one request';
+    | 'no script, unknown pages'
+    | 'no script, one request'
+    | 'scanner or crawler';
 };
+
+/**
+ * User agents that are not a person reading: crawlers, previews, scripts,
+ * scanners and monitors. Each word is checked against real browsers' user
+ * agents in tests/visitor-judge.test.ts. The server sends no page view for
+ * them (lib/posthog/capture.ts); one already recorded is judged automated.
+ */
+export const NOT_A_READER =
+  /bot|crawl|spider|headless|curl|wget|python|scrapy|httpclient|preview|facebookexternalhit|whatsapp|observatory|lighthouse|pagespeed|gtmetrix|pingdom|uptime|monitor|scan/i;
 
 /** The part of a visitor the rules read. Timestamps are PostHog's own, with an offset. */
 export type Head = {
@@ -31,6 +42,13 @@ export type Head = {
    * a person asked for the page; null when no server page view said.
    */
   userNavigated: boolean | null;
+  /** The latest server page view's user agent. */
+  userAgent: string | null;
+  /**
+   * Some page viewed is a page of the site; null when the site's pages could
+   * not be read this load.
+   */
+  sitePage: boolean | null;
   firstSeen: string;
   lastSeen: string;
   deviceType: string | null;
@@ -91,12 +109,16 @@ function quickSingleView(head: Head): boolean {
 
 /**
  * Without the script only the server's view is known: automated from a data
- * centre, or for a single page view the browser did not say a person asked
- * for; else a person.
+ * centre, when not one page asked for is a page of the site (a probe for
+ * `/wp-admin`), or for a single page view the browser did not say a person
+ * asked for; else a person.
  */
 function judgeBlocked(head: Head, network: Network | null): Verdict {
   if (network?.kind === 'data-centre') {
     return { kind: 'automated', why: 'no script, data centre' };
+  }
+  if (head.sitePage === false) {
+    return { kind: 'automated', why: 'no script, unknown pages' };
   }
   if (head.views === 1 && head.userNavigated === false) {
     return { kind: 'automated', why: 'no script, one request' };
@@ -108,13 +130,17 @@ function judgeBlocked(head: Head, network: Network | null): Verdict {
  * Automated only without a single click; the first matching rule names why.
  * `newestChrome` is the newest believable Chrome major clicked around this
  * visitor's month (`newestChromeByMonth`); null skips the outdated-browser rule.
- * A visitor whose script was blocked has its own rules (`judgeBlocked`).
+ * A scanner's user agent is automated whatever it did; past that, a visitor
+ * whose script was blocked has its own rules (`judgeBlocked`).
  */
 export function judge(
   head: Head,
   network: Network | null,
   newestChrome: number | null
 ): Verdict {
+  if (head.userAgent && NOT_A_READER.test(head.userAgent)) {
+    return { kind: 'automated', why: 'scanner or crawler' };
+  }
   if (head.script === 'blocked') return judgeBlocked(head, network);
   if (head.clicks !== 0) return PERSON;
   if (head.traffic && head.traffic !== 'Regular') {

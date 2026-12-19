@@ -7,7 +7,7 @@
 // asks PostHog on its own, so one failed query costs one card.
 import { headers } from 'next/headers';
 import { requireDashboardSession } from '@/lib/dashboard/session';
-import { pageTitles } from '@/lib/dashboard/page-titles';
+import { pageTitles, sitePages } from '@/lib/dashboard/page-titles';
 import { posthogQueryEnv } from '@/lib/env';
 import { analyticsRangeSchema, includeMineSchema } from '@/lib/validation';
 import {
@@ -89,11 +89,13 @@ export default async function AnalyticsPage({
     ]);
   // Never rejects (allSettled): left running when the census makes it stale.
   const early = cards(audienceOf(null, mine));
+  // Never rejects: null when the content cannot be read.
+  const sitePaths = sitePages();
 
   let census: Census | null = null;
   let visitors: PromiseSettledResult<Visitor[]>;
   try {
-    census = await takeCensus(env, range);
+    census = await takeCensus(env, range, await sitePaths);
     visitors = { status: 'fulfilled', value: census.visitors };
   } catch (reason) {
     visitors = { status: 'rejected', reason };
@@ -121,6 +123,7 @@ export default async function AnalyticsPage({
         mine={mine}
         data={data}
         now={census?.now ?? new Date().toISOString()}
+        serverSince={census?.serverSince ?? null}
         titles={titles}
         posthogUrl={`${POSTHOG_APP_URL}/project/${env.projectId}/web`}
       />

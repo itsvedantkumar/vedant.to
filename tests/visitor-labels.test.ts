@@ -58,6 +58,7 @@ function visitor(over: Partial<Visitor> = {}): Visitor {
     traffic: 'Regular',
     script: 'ran',
     userNavigated: null,
+    sitePage: true,
     serverViews: 0,
     browserEvents: 4,
     postal: null,

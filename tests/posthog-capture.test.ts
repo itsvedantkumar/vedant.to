@@ -250,7 +250,7 @@ test('an address the client sent is never used', async (t) => {
   assert.equal(properties.$geoip_disable, true);
 });
 
-test('bots, scripts and a missing user agent send nothing', async (t) => {
+test('bots, scripts, scanners and a missing user agent send nothing', async (t) => {
   process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
   const calls = mockFetch(t, () => Response.json({ status: 'Ok' }));
   for (const ua of [
@@ -261,6 +261,10 @@ test('bots, scripts and a missing user agent send nothing', async (t) => {
     'python-requests/2.32',
     'facebookexternalhit/1.1',
     'WhatsApp/2.23',
+    // MDN Observatory, Lighthouse and uptime monitors load the page like a browser.
+    'Mozilla/5.0 (X11; Linux x86_64; rv:129.0) Gecko/20100101 Firefox/129.0 Observatory/129.0',
+    'Mozilla/5.0 (Linux; Android 11; moto g power (2022)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Chrome-Lighthouse',
+    'Mozilla/5.0 (compatible; UptimeRobot/2.0; http://www.uptimerobot.com/)',
   ]) {
     await pageview({ ...VERCEL, 'user-agent': ua });
   }

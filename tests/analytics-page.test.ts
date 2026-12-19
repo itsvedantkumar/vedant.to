@@ -159,6 +159,8 @@ type Seen = {
   os?: string;
   browser?: string;
   paths?: string[];
+  /** The earliest server page view; by default 1 Nov when the server saw any. */
+  serverFirst?: string;
 };
 
 /** One `seen` row in the query's column order (see `seenSql`). */
@@ -203,7 +205,8 @@ function seenRow(s: Seen): unknown[] {
     null,
     null,
     null,
-    [],
+    // The server saw the same pages the script did.
+    s.server ? (s.paths ?? ['/']) : [],
     null,
     null,
     ['2026-12-18'],
@@ -211,6 +214,9 @@ function seenRow(s: Seen): unknown[] {
     null,
     // The script sent nothing but its page views, leaves and clicks.
     0,
+    // `minIf` over no server page view is the epoch.
+    s.serverFirst ??
+      (s.server ? '2026-11-01T10:00:00.000000+05:30' : '1970-01-01T05:30:00+05:30'),
     NOW,
   ];
 }
@@ -561,6 +567,8 @@ test('the reconciliation line: what the server saw, what the script reported, wh
     text.includes('server saw 2 readers · script reported 2 · 1 blocked it'),
     text.slice(0, 400)
   );
+  // The server counted before the range began: the whole range compares.
+  assert.doesNotMatch(text, /since \d+ [a-z]{3}/);
   // Under the range picker, before the first card.
   assert.ok(text.indexOf('server saw') < text.indexOf('how often they come'));
   for (const seen of ['server', 'script', 'blocked']) {
@@ -580,6 +588,27 @@ test('the reconciliation line: what the server saw, what the script reported, wh
     mine.includes(
       'href="/dashboard/analytics/visitors?range=30d&amp;me=1&amp;seen=blocked"'
     )
+  );
+});
+
+test('a range that starts before the server counted compares only readers since then, and says so', async (t) => {
+  connect();
+  // NOW is 19 Dec 12:00 in India; the server's first page view 5 hours before.
+  const people: Seen[] = [
+    { id: 'p1', last: ago(1), server: 2, serverFirst: ago(5) },
+    { id: 'p2', last: ago(2), server: 2, views: 0, clicks: 0, serverFirst: ago(4) },
+    { id: 'p3', last: ago(3) },
+    // Gone before the server counted anyone: neither count can see it.
+    { id: 'p4', last: ago(30) },
+    { id: 'p5', last: ago(48) },
+  ];
+  mockPostHog(t, new Map(censusAnswers('30d', { people })), NETS);
+  const text = textOf(await render('30d'));
+  assert.ok(
+    text.includes(
+      'since 19 dec: server saw 2 readers · script reported 2 · 1 blocked it'
+    ),
+    text.slice(0, 600)
   );
 });
 

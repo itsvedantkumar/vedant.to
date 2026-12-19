@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  NOT_A_READER,
   chromeCeiling,
   judge,
   newestChromeByMonth,
@@ -25,6 +26,8 @@ function head(over: Partial<Head> = {}): Head {
     traffic: null,
     script: 'ran',
     userNavigated: null,
+    userAgent: null,
+    sitePage: true,
     ...over,
   };
 }
@@ -230,6 +233,91 @@ test('no script, one page view the browser did not say a person asked for, is au
   assert.deepEqual(judge(blocked({ userNavigated: false }), LINE, 159), {
     kind: 'automated',
     why: 'no script, one request',
+  });
+});
+
+test('no script and none of its pages a page of the site is automated: a probe for /wp-admin', () => {
+  assert.deepEqual(
+    judge(blocked({ views: 3, userNavigated: true, sitePage: false }), LINE, 159),
+    { kind: 'automated', why: 'no script, unknown pages' }
+  );
+  // One real page among them is enough to be a reader.
+  assert.deepEqual(judge(blocked({ views: 3, userNavigated: true }), LINE, 159), {
+    kind: 'person',
+    why: '',
+  });
+  // The site's pages unread this load: the rule does not apply.
+  assert.deepEqual(
+    judge(blocked({ views: 3, userNavigated: true, sitePage: null }), LINE, 159),
+    { kind: 'person', why: '' }
+  );
+  // A reader whose script ran is judged by what it did, not by the paths.
+  assert.deepEqual(judge(head({ clicks: 2, sitePage: false }), LINE, 159), {
+    kind: 'person',
+    why: '',
+  });
+});
+
+/** User agents of real browsers, as they send them. */
+const BROWSERS = [
+  // Chrome on a Mac, Windows and Linux
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36',
+  // Edge
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.3650.66',
+  // Safari on a Mac, an iPhone and an iPad
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Safari/605.1.15',
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1',
+  'Mozilla/5.0 (iPad; CPU OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1',
+  // Chrome and Firefox on an iPhone
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/143.0.7499.92 Mobile/15E148 Safari/604.1',
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/146.0 Mobile/15E148 Safari/605.1.15',
+  // Firefox on a Mac, Windows and Linux
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:146.0) Gecko/20100101 Firefox/146.0',
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:146.0) Gecko/20100101 Firefox/146.0',
+  'Mozilla/5.0 (X11; Linux x86_64; rv:146.0) Gecko/20100101 Firefox/146.0',
+  // Android: Chrome, Samsung Internet, Firefox
+  'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36',
+  'Mozilla/5.0 (Linux; Android 14; SAMSUNG SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/29.0 Chrome/136.0.0.0 Mobile Safari/537.36',
+  'Mozilla/5.0 (Android 15; Mobile; rv:146.0) Gecko/146.0 Firefox/146.0',
+  // In-app browsers: Instagram, Facebook, LinkedIn
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/22H20 Instagram 400.0.0.27.81 (iPhone16,2; iOS 18_7; en_US; en; scale=3.00; 1290x2796; 812345678)',
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/22H20 [FBAN/FBIOS;FBAV/520.0.0.38.101;FBBV/712345678;FBDV/iPhone16,2;FBMD/iPhone;FBSN/iOS;FBSV/18.7;FBSS/3;FBCR/;FBID/phone;FBLC/en_US;FBOP/5]',
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36 [LinkedInApp]/9.31.1234',
+];
+
+/** Scanners and monitors, as they send their user agents. */
+const SCANNERS = [
+  'Mozilla/5.0 (X11; Linux x86_64; rv:129.0) Gecko/20100101 Firefox/129.0 Observatory/129.0',
+  'Mozilla/5.0 (Linux; Android 11; moto g power (2022)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Chrome-Lighthouse',
+  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 PageSpeed',
+  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 GTmetrix',
+  'Pingdom.com_bot_version_1.4_(http://www.pingdom.com/)',
+  'Mozilla/5.0 (compatible; UptimeRobot/2.0; http://www.uptimerobot.com/)',
+  'Mozilla/5.0 (compatible; Site Monitor/1.0)',
+  'Mozilla/5.0 (compatible; SecurityScanner/1.0)',
+];
+
+test('the user agents that are not a person reading: every scanner, never a real browser', () => {
+  for (const ua of BROWSERS) assert.equal(NOT_A_READER.test(ua), false, ua);
+  for (const ua of SCANNERS) assert.equal(NOT_A_READER.test(ua), true, ua);
+});
+
+test('a scanner’s user agent is automated, script or not, clicks or not', () => {
+  const observatory = SCANNERS[0];
+  for (const visitor of [
+    blocked({ userAgent: observatory, views: 3, userNavigated: true }),
+    head({ userAgent: observatory, clicks: 1 }),
+  ]) {
+    assert.deepEqual(judge(visitor, LINE, 159), {
+      kind: 'automated',
+      why: 'scanner or crawler',
+    });
+  }
+  assert.deepEqual(judge(head({ userAgent: BROWSERS[0], clicks: 1 }), LINE, 159), {
+    kind: 'person',
+    why: '',
   });
 });
 

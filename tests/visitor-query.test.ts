@@ -25,11 +25,11 @@ const REAL =
   "properties.$lib != 'site-server' AND NOT (properties.$host LIKE 'localhost%' OR properties.$host LIKE '127.0.0.1%')";
 
 const OWNER =
-  "SELECT properties.$ip, toDate(timestamp) FROM events WHERE event IN ('$pageview', 'server_pageview') AND " +
+  "SELECT properties.$ip, toDate(timestamp) FROM events WHERE event IN ('$pageview', 'server_pageview') AND timestamp >= now() - INTERVAL 400 DAY AND " +
   REAL +
   " AND distinct_id IN (SELECT distinct_id FROM person_distinct_ids WHERE toString(person.properties.$internal_or_test_user) = 'true')";
 
-const COLUMNS =
+const columns = (within: string) =>
   "uniqIf($session_id, $session_id != ''), uniq(toDate(timestamp)), countIf(event = '$pageview'), countIf(event = '$autocapture'), argMax(properties.$ip, timestamp), argMax(properties.$geoip_city_name, timestamp), argMax(properties.$geoip_subdivision_1_name, timestamp), argMax(properties.$geoip_country_code, timestamp), argMax(properties.$geoip_country_name, timestamp), argMax(properties.$geoip_time_zone, timestamp), argMax(properties.$timezone, timestamp), argMax(properties.$device_type, timestamp), argMax(properties.$device, timestamp), argMax(properties.$os, timestamp), argMax(properties.$os_version, timestamp), argMax(properties.$browser, timestamp), argMax(toInt(properties.$browser_version), timestamp), argMax(properties.$browser_language, timestamp), argMax(properties.$screen_width, timestamp), argMax(properties.$screen_height, timestamp), argMax(properties.$webview_app, timestamp), argMax(properties.$virt_traffic_type, timestamp), argMax(properties.$virt_bot_name, timestamp), groupUniqArrayIf(40)(properties.$pathname, event = '$pageview'), " +
   `groupUniqArrayIf(5)(properties.$ip, (properties.$ip, toDate(timestamp)) IN (${OWNER})), ` +
   'argMax(toFloat(properties.$geoip_accuracy_radius), timestamp), ' +
@@ -45,28 +45,34 @@ const COLUMNS =
   'groupUniqArray(400)(toString(toDate(timestamp))), ' +
   'argMax(properties.$geoip_postal_code, timestamp), ' +
   'argMax(properties.edge_country, timestamp), ' +
-  // Anything else the script sent, outside the activity filter: its facts.
-  "toInt(distinct_id IN (SELECT distinct_id FROM events WHERE properties.$lib = 'web' AND event NOT IN ('$pageview', '$pageleave', '$autocapture') AND " +
+  // What else the script sent, outside the activity filter (its facts), read
+  // only over the census window: never a scan of every script event ever.
+  "toInt(distinct_id IN (SELECT distinct_id FROM events WHERE properties.$lib = 'web' AND event IN ('$set', 'visitor_network', 'vid_restored', '$web_vitals', '$exception') AND " +
+  within +
+  ' AND ' +
   REAL +
-  ')), now()';
+  ')), ' +
+  "minIf(timestamp, event = 'server_pageview'), now()";
 
 const ACTIVITY = `event IN ('$pageview', '$pageleave', '$autocapture', 'server_pageview') AND ${REAL}`;
 
 const PROFILE =
   'toString(person.properties.$internal_or_test_user), person.properties.visitor_kind, person.properties.visitor_why, person.properties.visitor_mine, person.properties.visitor_loyalty, person.properties.visitor_reads, person.properties.visitor_depth, person.properties.visitor_source, person.properties.net_name, person.properties.net_kind, person.properties.net_asn, person.properties.net_org, person.properties.device_model, person.properties.device_platform_version, person.properties.device_arch, person.properties.device_gpu, person.properties.device_memory_gb, person.properties.device_cores, person.properties.languages, person.properties.connection, person.properties.device_touch_points, person.properties.device_pixel_ratio, person.properties.fp_id, person.properties.fp_confidence, person.properties.webrtc_ips, person.properties.visitor_script';
 
-test('OWNER_DAYS: page views of browsers marked as the owner’s, never a label save or a local build', () => {
+test('OWNER_DAYS: page views of browsers marked as the owner’s in 400 days, never a label save or a local build', () => {
   assert.equal(OWNER_DAYS, OWNER);
 });
 
-test('seenSql: one row per visitor of the range and the period before, newest first', () => {
+test('seenSql: one row per visitor of the range and the period before, all their events, newest first', () => {
+  const since = 'timestamp >= now() - INTERVAL 30 DAY - INTERVAL 30 DAY';
+  // Only visitors active in the window are aggregated: never every visitor ever.
   assert.equal(
     seenSql('30d'),
-    `SELECT distinct_id, min(timestamp), max(timestamp), max(timestamp) >= now() - INTERVAL 30 DAY AS current, ${COLUMNS} FROM events WHERE ${ACTIVITY} GROUP BY distinct_id HAVING max(timestamp) >= now() - INTERVAL 30 DAY - INTERVAL 30 DAY ORDER BY max(timestamp) DESC LIMIT 5000`
+    `SELECT distinct_id, min(timestamp), max(timestamp), max(timestamp) >= now() - INTERVAL 30 DAY AS current, ${columns(since)} FROM events WHERE ${ACTIVITY} AND distinct_id IN (SELECT distinct_id FROM events WHERE ${since} AND ${ACTIVITY}) GROUP BY distinct_id ORDER BY max(timestamp) DESC LIMIT 5000`
   );
   assert.equal(
     seenSql('one'),
-    `SELECT distinct_id, min(timestamp), max(timestamp), 1 AS current, ${COLUMNS} FROM events WHERE ${ACTIVITY} AND distinct_id = {id} GROUP BY distinct_id LIMIT 1`
+    `SELECT distinct_id, min(timestamp), max(timestamp), 1 AS current, ${columns('distinct_id = {id}')} FROM events WHERE ${ACTIVITY} AND distinct_id = {id} GROUP BY distinct_id LIMIT 1`
   );
 });
 

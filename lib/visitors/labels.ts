@@ -580,6 +580,11 @@ export function whenWords(iso: string, now: string): string {
   if (ago < HOUR_MS) return `${Math.max(1, Math.floor(ago / MINUTE_MS))}m ago`;
   if (ago < DAY_MS) return `${Math.floor(ago / HOUR_MS)}h ago`;
   if (dayNumber(now) - dayNumber(iso) === 1) return 'yesterday';
+  return dayWords(iso);
+}
+
+/** `19 dec`: a PostHog timestamp's wall-clock date, read from its own text. */
+export function dayWords(iso: string): string {
   return `${Number(iso.slice(8, 10))} ${MONTHS[Number(iso.slice(5, 7)) - 1]}`;
 }
 
