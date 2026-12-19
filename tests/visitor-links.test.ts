@@ -107,9 +107,13 @@ test('800 ids on one fingerprint and one address link in under a second', () => 
       days: [`2026-12-${String((i % 28) + 1).padStart(2, '0')}`],
     })
   );
-  const started = performance.now();
+  // CPU time of this process, not the wall clock: the full suite runs test
+  // files side by side, and their start-up stretched the wall clock past a
+  // second on runs where the linking itself took a tenth of that.
+  const started = process.cpuUsage();
   const links = linkVisitors(nodes);
-  const ms = performance.now() - started;
+  const used = process.cpuUsage(started);
+  const ms = (used.user + used.system) / 1000;
   assert.ok(ms < 1000, `took ${Math.round(ms)} ms`);
   assert.equal(links.size, 800);
   for (const id of ['id-0', 'id-799']) {
