@@ -289,6 +289,18 @@ export const visitorGroupSchema = z
   .optional()
   .catch(undefined);
 
+/**
+ * `?seen=` on the visitors list: readers the server saw page views of
+ * (`server`), readers the page script reported (`script`), or readers the
+ * server saw while the script sent nothing (`blocked`). Anything else reads as
+ * everyone.
+ */
+export const visitorSeenSchema = z
+  .enum(['server', 'script', 'blocked'])
+  .optional()
+  .catch(undefined);
+export type VisitorSeen = NonNullable<z.output<typeof visitorSeenSchema>>;
+
 /** A PostHog distinct id in a visitor page's path; a failed parse is a 404. */
 export const visitorIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 

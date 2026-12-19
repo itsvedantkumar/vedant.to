@@ -29,6 +29,7 @@ import {
 import {
   CHROME_SQL,
   arrivalsSql,
+  linksSql,
   profilesSql,
   readingSql,
   seenSql,
@@ -107,6 +108,21 @@ function mockPostHog(
   return calls;
 }
 
+/**
+ * Wraps a mocked fetch so the problems query answers 7 page errors with
+ * nobody pending and 4 with ids pending; every other request goes to `inner`.
+ */
+function wrapProblems(inner: typeof fetch, problems: string) {
+  return async (input: string, init: RequestInit) => {
+    const res = await inner(input, init);
+    if (new URL(String(input)).hostname !== 'us.posthog.com') return res;
+    const { query } = JSON.parse(String(init.body));
+    if (query.query !== problems) return res;
+    const errors = query.values.pending.length === 0 ? 7 : 4;
+    return Response.json({ results: [[errors, 0, 0]] });
+  };
+}
+
 // --- the census's answers --------------------------------------------------------
 
 const LINE = '203.0.113.10';
@@ -130,6 +146,10 @@ type Seen = {
   last?: string;
   days?: number;
   clicks?: number;
+  /** The script's page views; 0 with `server` above 0 is a reader who blocked it. */
+  views?: number;
+  /** Page views the server counted. */
+  server?: number;
   traffic?: string;
   ip?: string | null;
   city?: string;
@@ -149,7 +169,7 @@ function seenRow(s: Seen): unknown[] {
     1,
     1,
     s.days ?? 1,
-    3,
+    s.views ?? 3,
     s.clicks ?? 2,
     s.ip ?? null,
     s.city ?? 'New Delhi',
@@ -173,13 +193,33 @@ function seenRow(s: Seen): unknown[] {
     s.paths ?? ['/'],
     [],
     s.radius === undefined ? 20 : s.radius,
+    s.server ?? 0,
+    (s.views ?? 3) + (s.clicks ?? 2),
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    [],
+    null,
+    null,
+    ['2026-12-18'],
+    null,
+    null,
     NOW,
   ];
 }
 
-/** One `profiles` row (see `profilesSql`): the owner flag, then the stored kind. */
-function profileRow(id: string, owner: string | null, kind: string | null = null) {
-  return [id, owner, kind, ...Array<null>(18).fill(null)];
+/** One `profiles` row (see `profilesSql`): the owner flag, the stored kind, the fingerprint. */
+function profileRow(
+  id: string,
+  owner: string | null,
+  kind: string | null = null,
+  fp: string | null = null
+) {
+  return [id, owner, kind, ...Array<null>(20).fill(null), fp, null, null, null];
 }
 
 /** Hours before NOW, as PostHog writes a timestamp. */
@@ -210,12 +250,18 @@ const BOTS: Seen[] = [
   { id: 'bot-old', clicks: 0, traffic: 'Automation' },
 ];
 
-type Cast = { people?: Seen[]; owners?: Seen[]; bots?: Seen[] };
+type Cast = {
+  people?: Seen[];
+  owners?: Seen[];
+  bots?: Seen[];
+  /** Browser fingerprints (`fp_id`) by visitor id. */
+  fps?: Record<string, string>;
+};
 
 /** The census's four answers for a cast of visitors. */
 function censusAnswers(
   range: AnalyticsRange,
-  { people = PEOPLE, owners = [OWNER], bots = BOTS }: Cast = {}
+  { people = PEOPLE, owners = [OWNER], bots = BOTS, fps = {} }: Cast = {}
 ): [string, unknown[][]][] {
   return [
     [seenSql(range), [...owners, ...people, ...bots].map(seenRow)],
@@ -225,11 +271,13 @@ function censusAnswers(
         ...owners.map((o) => profileRow(o.id, 'true')),
         // Already stored as automated: no need to leave it out by id.
         profileRow('bot-old', null, 'automated'),
+        ...Object.entries(fps).map(([id, fp]) => profileRow(id, null, null, fp)),
       ],
     ],
     [readingSql(range), [['p1', '/blog/hello', 95, 0.95]]],
     [arrivalsSql(), [['p1', 'Organic Search', 'www.example.com', 300]]],
     [CHROME_SQL, [['2026-12-01', 159]]],
+    [linksSql(range), []],
   ];
 }
 
@@ -259,6 +307,7 @@ function everySql(range: AnalyticsRange, audience = leaveMine): string[] {
     readingSql(range),
     arrivalsSql(),
     CHROME_SQL,
+    linksSql(range),
     ...cardSql(range, audience),
   ];
 }
@@ -366,6 +415,7 @@ test('the census’s labels are saved to PostHog in one batch beside the cards',
     visitor_reads: 'home',
     visitor_depth: 'glance',
     visitor_source: 'other',
+    visitor_script: 'ran',
   });
 });
 
@@ -485,6 +535,105 @@ test('the left-out line in each of its shapes, and its switch', async (t) => {
   }
 });
 
+/** One card's words, from its heading to the end of its section. */
+function cardText(html: string, title: string): string {
+  const at = html.indexOf(`${title}</h2>`);
+  assert.ok(at > 0, title);
+  return textOf(html.slice(at, html.indexOf('</section>', at)));
+}
+
+test('the reconciliation line: what the server saw, what the script reported, who blocked it, each opening its list', async (t) => {
+  connect();
+  const people: Seen[] = [
+    { id: 'p1', last: ago(1), server: 2 },
+    // The server saw two pages; the script sent nothing.
+    { id: 'p2', last: ago(2), server: 2, views: 0, clicks: 0 },
+    { id: 'p3', last: ago(3) },
+  ];
+  const cast = { people, owners: [{ ...OWNER, server: 1 }] };
+  mockPostHog(t, new Map(censusAnswers('30d', cast)), NETS);
+  const html = await render('30d');
+  const text = textOf(html);
+  assert.ok(
+    text.includes('server saw 2 readers · script reported 2 · 1 blocked it'),
+    text.slice(0, 400)
+  );
+  // Under the range picker, before the first card.
+  assert.ok(text.indexOf('server saw') < text.indexOf('how often they come'));
+  for (const seen of ['server', 'script', 'blocked']) {
+    assert.ok(
+      html.includes(`href="/dashboard/analytics/visitors?range=30d&amp;seen=${seen}"`),
+      seen
+    );
+  }
+
+  // With the owner's visitors counted, the owner's server page view counts too.
+  mockPostHog(t, new Map(censusAnswers('30d', cast)), NETS);
+  const mine = await render('30d', '1');
+  assert.ok(
+    textOf(mine).includes('server saw 3 readers · script reported 3 · 1 blocked it')
+  );
+  assert.ok(
+    mine.includes(
+      'href="/dashboard/analytics/visitors?range=30d&amp;me=1&amp;seen=blocked"'
+    )
+  );
+});
+
+test('without a server page view among the readers, the reconciliation line is hidden', async (t) => {
+  connect();
+  // Only the owner's browser has one, and it is left out.
+  const cast = { owners: [{ ...OWNER, server: 1 }] };
+  mockPostHog(t, new Map(censusAnswers('30d', cast)), NETS);
+  const html = await render('30d');
+  assert.ok(!textOf(html).includes('server saw'));
+  assert.ok(!html.includes('seen='));
+});
+
+test('readers one fingerprint links to someone already counted are said under the headline', async (t) => {
+  connect();
+  const shapes: [Record<string, string>, string | null][] = [
+    [{ p1: 'fp-a', p2: 'fp-a' }, '1 is probably a person already counted'],
+    // The iPhone shares the fingerprint and the address: three ids, one person.
+    [{ p1: 'fp-a', p2: 'fp-a', p3: 'fp-a' }, '2 are probably people already counted'],
+    // A shared fingerprint on different networks links nobody.
+    [{ p1: 'fp-a', p4: 'fp-a' }, null],
+  ];
+  for (const [fps, line] of shapes) {
+    mockPostHog(t, new Map(censusAnswers('30d', { fps })), NETS);
+    const html = await render('30d');
+    const headline = cardText(html, 'people who visited');
+    if (line === null) assert.ok(!headline.includes('already counted'), headline);
+    else assert.ok(headline.includes(line), headline);
+  }
+});
+
+test('the cards that only the script feeds say so', async (t) => {
+  connect();
+  mockPostHog(
+    t,
+    new Map<string, unknown[][]>([
+      ...censusAnswers('30d'),
+      [totalsSql('30d', leaveMine), [[15, 40, 10, 22]]],
+      [trendSql('30d', leaveMine), [[0, 5, 4, 8, '2026-12-05', 14]]],
+      [visitsSql('30d', leaveMine), [[1, 5, 7, 700, '2026-12-05', 14]]],
+      [flowSql('30d', leaveMine), [['$direct', '/blog/hello', null, null, 6]]],
+    ]),
+    NETS
+  );
+  const html = await render('30d');
+  for (const title of [
+    'people who visited',
+    'how well they read',
+    'how they moved through the site',
+  ]) {
+    assert.ok(cardText(html, title).includes('script readers only'), title);
+  }
+  for (const title of ['how often they come', 'what network they’re on']) {
+    assert.ok(!cardText(html, title).includes('script readers only'), title);
+  }
+});
+
 test('four group cards count people and open their group; the latest five link on', async (t) => {
   connect();
   mockPostHog(t, new Map(censusAnswers('30d')), NETS);
@@ -492,12 +641,7 @@ test('four group cards count people and open their group; the latest five link o
   const text = textOf(html);
   const group = (dim: string, value: string) =>
     `href="/dashboard/analytics/visitors?range=30d&amp;group=${dim}:${value}"`;
-
-  const card = (title: string) => {
-    const at = html.indexOf(`${title}</h2>`);
-    assert.ok(at > 0, title);
-    return textOf(html.slice(at, html.indexOf('</section>', at)));
-  };
+  const card = (title: string) => cardText(html, title);
   // Seven people: one regular, one who came back, five first-timers.
   assert.match(
     card('how often they come'),
@@ -574,6 +718,34 @@ test('ids the census labelled on this load reach every card query as values, nev
   }
   for (const sql of calls.sql) {
     assert.ok(!sql.includes('bot-new') && !sql.includes('owner-a'), sql);
+  }
+});
+
+test('the cards start beside the census, and run again with the ids it labelled', async (t) => {
+  connect();
+  const calls = mockPostHog(t, new Map(censusAnswers('30d')), NETS);
+  const problems = problemsSql('30d', leaveMine);
+  t.mock.method(globalThis, 'fetch', wrapProblems(globalThis.fetch, problems));
+  const text = textOf(await render('30d'));
+  // Asked twice: at once with nothing pending, then with the census's ids.
+  assert.equal(calls.sql.filter((sql) => sql === problems).length, 2);
+  assert.ok(text.includes('times a page broke4'), text);
+  assert.ok(!text.includes('times a page broke7'), 'the first answer is dropped');
+  // The first ask goes out before the census's last query does.
+  assert.ok(calls.sql.indexOf(problems) < calls.sql.indexOf(CHROME_SQL));
+});
+
+test('with nothing pending, the cards’ first answers stand: each query asked once', async (t) => {
+  connect();
+  const calls = mockPostHog(
+    t,
+    new Map(censusAnswers('30d', { owners: [], bots: [BOTS[1]] })),
+    NETS
+  );
+  await render('30d');
+  for (const sql of cardSql('30d')) {
+    assert.equal(calls.sql.filter((s) => s === sql).length, 1, sql);
+    assert.deepEqual(calls.values.get(sql), { pending: [] }, sql);
   }
 });
 

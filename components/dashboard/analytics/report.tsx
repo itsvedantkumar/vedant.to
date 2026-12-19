@@ -26,7 +26,7 @@ import { Donut, FlowChart, WorldMap } from './charts';
 import { LiveCard } from './live-card';
 import { TrendCard, type PeriodWords } from './trend-card';
 import { BarList, Empty, Failed, H2, H3, MUTED } from './ui';
-import { LeftOut, VisitorRows, counted } from './visitors';
+import { LeftOut, SeenLine, VisitorRows, counted } from './visitors';
 
 const BODY = 'leading-relaxed text-gray-800 dark:text-zinc-300';
 const STANDALONE_LINK = `text-gray-500 dark:text-zinc-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors ${FOCUS_RING}`;
@@ -68,6 +68,9 @@ const GROUP_CARDS: { dim: GroupDim; title: string }[] = [
 
 const VISITORS_PATH = '/dashboard/analytics/visitors';
 
+/** On the cards whose numbers come from the page script's events alone. */
+const SCRIPT_ONLY = 'script readers only';
+
 export function NotConnected() {
   return (
     <div className="mt-6 space-y-2">
@@ -83,12 +86,15 @@ export function Card({
   title,
   span,
   hideTitle = false,
+  note,
   children,
 }: {
   title: React.ReactNode;
   span: keyof typeof SPAN;
   /** For a card whose content heads itself (the headline numbers). */
   hideTitle?: boolean;
+  /** A small muted line under the content, on who the card counts. */
+  note?: string;
   children: React.ReactNode;
 }) {
   return (
@@ -99,8 +105,23 @@ export function Card({
         {title}
       </h2>
       {children}
+      {note && <p className={`mt-3 text-right text-xs ${MUTED}`}>{note}</p>}
     </section>
   );
+}
+
+/**
+ * Readers a fingerprint links to someone counted before them (newest first):
+ * people the counts hold twice. Links only reach ids in `rows`.
+ */
+function countedAgain(rows: readonly Visitor[]): number {
+  const seen = new Set<string>();
+  let again = 0;
+  for (const v of rows) {
+    if (v.sameAs.some((s) => seen.has(s.id))) again++;
+    seen.add(v.id);
+  }
+  return again;
 }
 
 /** A card's content, or its error line when its query failed. */
@@ -251,6 +272,7 @@ export function AnalyticsReport({
       ? { status: 'fulfilled', value: viewOf(visitors.value, { mine }) }
       : visitors;
   const query = `?range=${range}${mine ? '&me=1' : ''}`;
+  const again = view.status === 'fulfilled' ? countedAgain(view.value.rows) : 0;
   return (
     <>
       {view.status === 'fulfilled' && (
@@ -262,6 +284,7 @@ export function AnalyticsReport({
             mine={mine}
             href={`/dashboard/analytics?range=${range}${mine ? '' : '&me=1'}`}
           />
+          <SeenLine rows={view.value.rows} href={`${VISITORS_PATH}${query}`} />
         </div>
       )}
       <div
@@ -273,8 +296,15 @@ export function AnalyticsReport({
           hideTitle={overview.status === 'fulfilled'}
         >
           {settled(overview, (value) => (
-            <TrendCard overview={value} words={WORDS[range]} />
+            <TrendCard overview={value} words={WORDS[range]} note={SCRIPT_ONLY} />
           ))}
+          {again > 0 && (
+            <p className={`mt-2 text-[13px] ${MUTED}`}>
+              {again === 1
+                ? '1 is probably a person already counted'
+                : `${formatCount(again)} are probably people already counted`}
+            </p>
+          )}
         </Card>
         <Card
           span={4}
@@ -297,7 +327,12 @@ export function AnalyticsReport({
           />
         </Card>
         {GROUP_CARDS.map(({ dim, title }) => (
-          <Card key={dim} title={title} span={3}>
+          <Card
+            key={dim}
+            title={title}
+            span={3}
+            note={dim === 'depth' ? SCRIPT_ONLY : undefined}
+          >
             {settled(view, (value) =>
               dim === 'network' ? (
                 <NetworkList view={value} query={query} />
@@ -356,7 +391,7 @@ export function AnalyticsReport({
             );
           })}
         </Card>
-        <Card title="how they moved through the site" span={12}>
+        <Card title="how they moved through the site" span={12} note={SCRIPT_ONLY}>
           {settled(flow, (value) => (
             <FlowChart rows={value} titles={titles} />
           ))}

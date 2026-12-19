@@ -1,10 +1,13 @@
 // Visitor pieces the analytics page and the visitors pages share: the line that
 // says who was left out (with the switch that brings the owner's own visitors
-// back) and the rows of visitors. Server components: no hooks.
+// back), the line that sets what the server saw against what the script
+// reported, and the rows of visitors. Server components: no hooks.
+import { Fragment } from 'react';
 import Link from 'next/link';
 import { titleOf } from '@/lib/dashboard/page-titles';
 import { formatCount } from '@/lib/posthog/format';
 import { FOCUS_RING } from '@/lib/styles';
+import type { VisitorSeen } from '@/lib/validation';
 import type { Visitor } from '@/lib/visitors/census';
 import {
   depthOf,
@@ -77,6 +80,47 @@ export function LeftOut({
           {mine ? 'leave mine out' : 'include mine'}
         </Link>
       )}
+    </p>
+  );
+}
+
+/** The visitors list's `?seen=` lists: who is on each, and what the list is called. */
+export const SEEN_LISTS: Record<
+  VisitorSeen,
+  { label: string; has: (v: Visitor) => boolean }
+> = {
+  server: { label: 'readers the server saw', has: (v) => v.serverViews > 0 },
+  script: { label: 'readers the script reported', has: (v) => v.script === 'ran' },
+  blocked: {
+    label: 'readers who blocked the script',
+    has: (v) => v.script === 'blocked',
+  },
+};
+
+/**
+ * `server saw N readers · script reported M · K blocked it` over the counted
+ * readers, each part opening its list (`href` gets `&seen=<list>`). Nothing
+ * before the server counted anyone: a script-only count says nothing new.
+ */
+export function SeenLine({ rows, href }: { rows: readonly Visitor[]; href: string }) {
+  const n = (seen: VisitorSeen) => rows.filter(SEEN_LISTS[seen].has).length;
+  const server = n('server');
+  if (server === 0) return null;
+  const parts: [VisitorSeen, string][] = [
+    ['server', `server saw ${counted(server, 'reader')}`],
+    ['script', `script reported ${formatCount(n('script'))}`],
+    ['blocked', `${formatCount(n('blocked'))} blocked it`],
+  ];
+  return (
+    <p className={`-mt-1 mb-1 text-[13px] ${MUTED}`}>
+      {parts.map(([seen, words], i) => (
+        <Fragment key={seen}>
+          {i > 0 && ' · '}
+          <Link href={`${href}&seen=${seen}`} prefetch={false} className={LINE_LINK}>
+            {words}
+          </Link>
+        </Fragment>
+      ))}
     </p>
   );
 }
@@ -158,6 +202,9 @@ export function VisitorRows({
                   <span className={tagClass(tag === 'you' || tag === 'probably you')}>
                     {tag}
                   </span>
+                )}
+                {v.script === 'blocked' && (
+                  <span className={tagClass(false)}>blocked</span>
                 )}
                 <span
                   className={`ml-auto shrink-0 whitespace-nowrap pl-1 text-xs tabular-nums ${MUTED}`}

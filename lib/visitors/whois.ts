@@ -87,7 +87,8 @@ function logFailure(source: string, err: unknown): void {
 
 async function getJson(url: string, accept: string): Promise<unknown> {
   const res = await fetch(url, {
-    headers: { accept },
+    // rdap.org answers 403 to Node fetch's default user agent.
+    headers: { accept, 'user-agent': 'site-dashboard' },
     cache: 'no-store',
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });

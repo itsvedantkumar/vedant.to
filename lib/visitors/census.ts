@@ -4,6 +4,11 @@
 // PostHog's events (the source of truth) and written back to PostHog as person
 // properties, so its own screens and the cards' SQL can leave the same people
 // out. Labels the stored copy does not know yet travel as `pending` ids.
+// An id a restore replaced is the same browser, so it is folded into the id
+// that survives before anything is counted or judged; ids that are probably one
+// person (a shared fingerprint with a shared address or line:
+// lib/visitors/links.ts) are linked, and behind a VPN the address WebRTC saw
+// names where they are.
 import { createHash } from 'node:crypto';
 import { runHogQL, type Audience, type PostHogQueryEnv } from '@/lib/posthog/query';
 import { setPersonProperties, type PersonUpdate } from '@/lib/posthog/capture';
@@ -18,12 +23,26 @@ import {
 } from '@/lib/visitors/judge';
 import {
   depthOf,
+  deviceWords,
   loyaltyOf,
+  osVersionOf,
   readsOf,
   sourceOf,
   sourceSiteOf,
+  uaParts,
 } from '@/lib/visitors/labels';
-import { lookupNetworks, type Network, type NetworkKind } from '@/lib/visitors/network';
+import {
+  foldRestores,
+  linkVisitors,
+  type LinkNode,
+  type SameAs,
+} from '@/lib/visitors/links';
+import {
+  isPublicAddress,
+  lookupNetworks,
+  type Network,
+  type NetworkKind,
+} from '@/lib/visitors/network';
 import { ownerAddresses } from '@/lib/visitors/owner';
 import {
   CHROME_SQL,
@@ -31,6 +50,7 @@ import {
   SESSIONS_SQL,
   TIMELINE_SQL,
   arrivalsSql,
+  linksSql,
   profilesSql,
   readingSql,
   seenSql,
@@ -58,6 +78,7 @@ export type Stored = {
   netKind: string | null;
   netAsn: string | null;
   netOrg: string | null;
+  script: string | null;
 };
 
 /** Device facts the visitor's browser sent; null when it did not. */
@@ -73,7 +94,24 @@ export type Facts = {
   /** `navigator.maxTouchPoints`: above 1 on an iPad that says it is a Mac. */
   touchPoints: string | null;
   pixelRatio: string | null;
+  /** The browser fingerprint (`fp_id`) and the library's confidence in it, 0 to 1. */
+  fpId: string | null;
+  fpConfidence: string | null;
+  /** The public addresses WebRTC saw on the latest load, comma-separated. */
+  webrtcIps: string | null;
 };
+
+/** Where Vercel's edge put the latest server page view; null parts it did not say. */
+export type Edge = {
+  city: string | null;
+  region: string | null;
+  country: string | null;
+  postal: string | null;
+  lat: number | null;
+  lon: number | null;
+};
+
+export type { SameAs } from '@/lib/visitors/links';
 
 /** One row of the `seen` query, its stored properties, and what the census made of them. */
 export type Visitor = Head & {
@@ -90,6 +128,19 @@ export type Visitor = Head & {
   country: string | null;
   /** How far off GeoIP says its guess may be, in km; null when it did not say. */
   placeRadiusKm: number | null;
+  /** GeoIP's postal code and point for the latest address. */
+  postal: string | null;
+  lat: number | null;
+  lon: number | null;
+  edge: Edge;
+  /** Page views the server counted, all-time, whether or not the script ran. */
+  serverViews: number;
+  /** The script's events (page views, leaves, clicks), all-time. */
+  browserEvents: number;
+  /** The latest server page view's user agent. */
+  userAgent: string | null;
+  /** Up to 400 calendar days seen (`YYYY-MM-DD`). */
+  dayList: string[];
   device: string | null;
   os: string | null;
   osVersion: string | null;
@@ -98,12 +149,24 @@ export type Visitor = Head & {
   screenHeight: number | null;
   webviewApp: string | null;
   botName: string | null;
-  /** Up to 40 paths viewed. */
+  /** Up to 40 paths viewed: by the script, or by the server when it was blocked. */
   paths: string[];
   /** Up to five addresses used on a day the owner's browsers used them. */
   shared: string[];
   stored: Stored;
+  /**
+   * The network the census goes by: the latest address's, or behind a VPN or
+   * data centre the network of the real address WebRTC saw (`realIp`).
+   */
   network: Network | null;
+  /** WebRTC's public addresses that are not the latest address. */
+  realIps: string[];
+  /** The real address used for the network and place; null when none was. */
+  realIp: string | null;
+  /** The VPN or data centre network the latest address is on, when `realIp` was used. */
+  via: Network | null;
+  /** Other ids of the same person among the census's visitors. */
+  sameAs: SameAs[];
   verdict: Verdict;
   mine: Mine;
   reading: Reading[];
@@ -113,6 +176,7 @@ export type Visitor = Head & {
   sourceSite: string;
   /** All their visits' length summed. */
   seconds: number;
+  /** By distinct days across every id of the same person. */
   loyalty: Loyalty;
   reads: string;
   depth: Depth;
@@ -132,6 +196,8 @@ export type Visit = {
   /** In `CHANNELS` words; `''` when PostHog has no session row for it. */
   source: string;
   recording: boolean;
+  /** Public addresses WebRTC saw during the visit. */
+  webrtcIps: string[];
   steps: Step[];
 };
 
@@ -140,7 +206,11 @@ export type Census = {
   now: string;
   /** Newest first. */
   visitors: Visitor[];
-  /** Ids the cards must leave out though PostHog's stored labels do not say so yet. */
+  /**
+   * Ids the cards must leave out though PostHog's stored labels do not say so:
+   * labelled on this load and not stored yet, or folded into another visitor
+   * (labels are written to the surviving id only).
+   */
   pending: { automated: string[]; mine: string[] };
 };
 
@@ -151,6 +221,10 @@ const SAVE_MAX = 500;
 const SENT_SECONDS = 7 * 86_400;
 const SENT_WRITES_AT_ONCE = 50;
 const COPY_MAX = 80;
+/** Server page views this far apart start another visit, for a reader without the script. */
+const VISIT_GAP_MS = 30 * 60_000;
+/** Networks that hide the person's own address. */
+const HIDING: readonly string[] = ['vpn', 'data-centre'];
 const NETWORK_KINDS: readonly string[] = [
   'mobile',
   'line',
@@ -186,6 +260,10 @@ type Base = Omit<
   Visitor,
   | 'stored'
   | 'network'
+  | 'realIps'
+  | 'realIp'
+  | 'via'
+  | 'sameAs'
   | 'verdict'
   | 'mine'
   | 'reading'
@@ -198,16 +276,32 @@ type Base = Omit<
   | 'facts'
 >;
 
-/** A `seen` row (see `seenSql` for the column order). */
+/** The `now()` column, last in every `seen` row. */
+const nowOf = (row: unknown[] | undefined): string =>
+  text(row?.at(-1)) ?? new Date().toISOString();
+
+/**
+ * A `seen` row (see `seenSql` for the column order). A reader with server page
+ * views and no event at all from the script is `blocked`: its views and paths
+ * are the server's, and its device comes from the user agent. Any script event
+ * counts, not only `$pageview`: posthog-js holds that until a background tab is
+ * seen, while its facts go out at once.
+ */
 function baseOf(row: unknown[]): Base {
+  const serverViews = count(row[30]);
+  const blocked = serverViews > 0 && count(row[31]) === 0;
+  const userAgent = text(row[40]);
+  const ua = blocked && userAgent ? uaParts(userAgent) : null;
+  const navigated = text(row[41]);
   return {
     id: String(row[0]),
     firstSeen: String(row[1]),
     lastSeen: String(row[2]),
     current: row[3] === true || Number(row[3]) === 1,
-    sessions: count(row[4]),
+    // The server knows no sessions: at least one visit a day.
+    sessions: blocked ? Math.max(count(row[4]), count(row[5])) : count(row[4]),
     days: count(row[5]),
-    views: count(row[6]),
+    views: blocked ? serverViews : count(row[6]),
     clicks: count(row[7]),
     ip: text(row[8]),
     city: text(row[9]),
@@ -216,11 +310,11 @@ function baseOf(row: unknown[]): Base {
     country: text(row[12]),
     geoZone: text(row[13]),
     zone: text(row[14]),
-    deviceType: text(row[15]),
+    deviceType: text(row[15]) ?? ua?.deviceType ?? null,
     device: text(row[16]),
-    os: text(row[17]),
+    os: text(row[17]) ?? ua?.os ?? null,
     osVersion: text(row[18]),
-    browser: text(row[19]),
+    browser: text(row[19]) ?? ua?.browser ?? null,
     browserVersion: numberOrNull(row[20]),
     language: text(row[21]),
     screenWidth: numberOrNull(row[22]),
@@ -228,9 +322,26 @@ function baseOf(row: unknown[]): Base {
     webviewApp: text(row[24]),
     traffic: text(row[25]),
     botName: text(row[26]),
-    paths: strings(row[27]),
+    paths: strings(blocked ? row[39] : row[27]),
     shared: strings(row[28]),
     placeRadiusKm: numberOrNull(row[29]),
+    serverViews,
+    browserEvents: count(row[31]),
+    edge: {
+      city: text(row[32]),
+      region: text(row[33]),
+      country: text(row[44]),
+      postal: text(row[34]),
+      lat: numberOrNull(row[35]),
+      lon: numberOrNull(row[36]),
+    },
+    lat: numberOrNull(row[37]),
+    lon: numberOrNull(row[38]),
+    postal: text(row[43]),
+    userAgent,
+    userNavigated: navigated === null ? null : navigated === 'true',
+    script: blocked ? 'blocked' : 'ran',
+    dayList: strings(row[42]),
   };
 }
 
@@ -250,6 +361,7 @@ function storedOf(row: unknown[] | undefined): Stored {
     netKind: raw(r[10]),
     netAsn: raw(r[11]),
     netOrg: raw(r[12]),
+    script: raw(r[26]),
   };
 }
 
@@ -266,7 +378,16 @@ function factsOf(row: unknown[] | undefined): Facts {
     connection: text(r[20]),
     touchPoints: text(r[21]),
     pixelRatio: text(r[22]),
+    fpId: text(r[23]),
+    fpConfidence: text(r[24]),
+    webrtcIps: text(r[25]),
   };
+}
+
+/** The public addresses in a `webrtc_ips` value other than `ip`. */
+function realIpsOf(webrtcIps: string | null, ip: string | null): string[] {
+  const ips = (webrtcIps ?? '').split(',').map((s) => s.trim());
+  return [...new Set(ips)].filter((a) => a !== ip && isPublicAddress(a));
 }
 
 function storedNetwork(stored: Stored): Network | null {
@@ -280,17 +401,34 @@ function storedNetwork(stored: Stored): Network | null {
   };
 }
 
-/** `reading` rows `[id, path, seconds, depth]` per visitor. */
-function readingById(rows: unknown[][]): Map<string, Reading[]> {
-  const by = new Map<string, Reading[]>();
+/**
+ * `reading` rows `[id, path, seconds, depth]` per visitor; a folded id's rows
+ * count for the id it folds into (`into`), seconds summed and the furthest
+ * scroll kept per page.
+ */
+function readingById(
+  rows: unknown[][],
+  into?: ReadonlyMap<string, string>
+): Map<string, Reading[]> {
+  const by = new Map<string, Map<string, Reading>>();
   for (const [id, path, seconds, depth] of rows) {
     const p = text(path);
     if (p === null) continue;
-    const list = by.get(String(id)) ?? [];
-    list.push({ path: p, seconds: count(seconds), depth: numberOrNull(depth) });
-    by.set(String(id), list);
+    const key = into?.get(String(id)) ?? String(id);
+    const pages = by.get(key) ?? new Map<string, Reading>();
+    const had = pages.get(p);
+    const d = numberOrNull(depth);
+    pages.set(p, {
+      path: p,
+      seconds: count(seconds) + (had?.seconds ?? 0),
+      depth:
+        had === undefined || had.depth === null || d === null
+          ? (d ?? had?.depth ?? null)
+          : Math.max(had.depth, d),
+    });
+    by.set(key, pages);
   }
-  return by;
+  return new Map([...by].map(([id, pages]) => [id, [...pages.values()]]));
 }
 
 /** `CHROME_SQL` rows `[month, newest]`. */
@@ -305,6 +443,118 @@ const chromeMonths = (rows: unknown[][]): ChromeMonth[] =>
 /** How a visitor first arrived: `[channel, domain, seconds]`. */
 type Arrival = [unknown, unknown, unknown];
 
+/**
+ * `arrivalsSql` rows per visitor. A folded id's sessions count for the id it
+ * folds into (`into`): seconds summed, and the arrival is that of the id
+ * first seen earliest (`firstSeen`, epoch ms).
+ */
+function arrivalsById(
+  rows: unknown[][],
+  into: ReadonlyMap<string, string>,
+  firstSeen: ReadonlyMap<string, number>
+): Map<string, Arrival> {
+  const by = new Map<string, { arrival: Arrival; first: number }>();
+  for (const [id, channel, domain, seconds] of rows) {
+    const key = into.get(String(id)) ?? String(id);
+    const first = firstSeen.get(String(id)) ?? Infinity;
+    const had = by.get(key);
+    if (!had) {
+      by.set(key, { arrival: [channel, domain, seconds], first });
+      continue;
+    }
+    const earlier = first < had.first;
+    by.set(key, {
+      arrival: [
+        earlier ? channel : had.arrival[0],
+        earlier ? domain : had.arrival[1],
+        count(had.arrival[2]) + count(seconds),
+      ],
+      first: Math.min(first, had.first),
+    });
+  }
+  return new Map([...by].map(([id, { arrival }]) => [id, arrival]));
+}
+
+/**
+ * One visitor out of an id and the ids folded into it, `group` newest first:
+ * counts summed, lists joined, earliest first seen, and the latest of each
+ * kind of fact. The script ran when it ran for any of them, and then the page
+ * views and visits are the script's, as for any reader the script counted
+ * (the server's page view of a restored load is the script's first one under
+ * the surviving id). Device facts come from the newest id the script ran for,
+ * the place from the newest id with an address, and the user agent from the
+ * newest with a server page view.
+ */
+function mergeBases(id: string, group: Base[]): Base {
+  const ran = group.filter((b) => b.script === 'ran');
+  const counted = ran.length > 0 ? ran : group;
+  const place = group.find((b) => b.ip !== null) ?? group[0];
+  const server = group.find((b) => b.userAgent !== null) ?? group[0];
+  const dayList = [...new Set(group.flatMap((b) => b.dayList))];
+  return {
+    ...counted[0],
+    id,
+    firstSeen: group.reduce(
+      (first, b) => (Date.parse(b.firstSeen) < Date.parse(first) ? b.firstSeen : first),
+      group[0].firstSeen
+    ),
+    lastSeen: group[0].lastSeen,
+    current: group.some((b) => b.current),
+    sessions: counted.reduce((n, b) => n + b.sessions, 0),
+    days: Math.max(dayList.length, ...group.map((b) => b.days)),
+    views: counted.reduce((n, b) => n + b.views, 0),
+    clicks: group.reduce((n, b) => n + b.clicks, 0),
+    ip: place.ip,
+    city: place.city,
+    region: place.region,
+    countryCode: place.countryCode,
+    country: place.country,
+    geoZone: place.geoZone,
+    placeRadiusKm: place.placeRadiusKm,
+    lat: place.lat,
+    lon: place.lon,
+    postal: place.postal,
+    edge: (group.find((b) => Object.values(b.edge).some((v) => v !== null)) ?? group[0])
+      .edge,
+    paths: [...new Set(group.flatMap((b) => b.paths))],
+    shared: [...new Set(group.flatMap((b) => b.shared))],
+    serverViews: group.reduce((n, b) => n + b.serverViews, 0),
+    browserEvents: group.reduce((n, b) => n + b.browserEvents, 0),
+    userAgent: server.userAgent,
+    userNavigated: server.userNavigated,
+    script: ran.length > 0 ? 'ran' : 'blocked',
+    dayList,
+  };
+}
+
+/**
+ * Folds every id a restore replaced into the id it folds into (`into`), so one
+ * browser is one visitor. `bases` and the result are newest first; `folded`
+ * holds, per surviving id, the ids folded into it.
+ */
+function foldBases(
+  bases: Base[],
+  into: ReadonlyMap<string, string>
+): { bases: Base[]; folded: Map<string, string[]> } {
+  const groups = new Map<string, Base[]>();
+  for (const b of bases) {
+    const id = into.get(b.id) ?? b.id;
+    const group = groups.get(id);
+    if (group) group.push(b);
+    else groups.set(id, [b]);
+  }
+  const folded = new Map<string, string[]>();
+  const merged = [...groups].map(([id, group]) => {
+    if (group.length === 1) return group[0];
+    folded.set(
+      id,
+      group.flatMap((b) => (b.id === id ? [] : [b.id]))
+    );
+    return mergeBases(id, group);
+  });
+  return { bases: merged, folded };
+}
+
 /** What the census knows about addresses this load. */
 type Addresses = {
   networks: Map<string, Network>;
@@ -312,7 +562,11 @@ type Addresses = {
   owned: Set<string>;
 };
 
-/** Fills in everything the census works out about one visitor. */
+/**
+ * Fills in everything the census works out about one visitor. Behind a VPN or
+ * data centre, the first real address with a known network that hides
+ * nothing replaces the latest address's network.
+ */
 function complete(
   base: Base,
   profile: unknown[] | undefined,
@@ -322,7 +576,17 @@ function complete(
   newestChrome: number | null
 ): Visitor {
   const stored = storedOf(profile);
-  const network = (base.ip && networks.get(base.ip)) || storedNetwork(stored);
+  const facts = factsOf(profile);
+  const seen = (base.ip && networks.get(base.ip)) || storedNetwork(stored);
+  const realIps = realIpsOf(facts.webrtcIps, base.ip);
+  const realIp =
+    seen && HIDING.includes(seen.kind)
+      ? (realIps.find((ip) => {
+          const kind = networks.get(ip)?.kind;
+          return kind !== undefined && !HIDING.includes(kind);
+        }) ?? null)
+      : null;
+  const network = realIp ? networks.get(realIp)! : seen;
   // Only addresses the server saw the owner on: a browser's owner mark can be
   // forged, and would otherwise hide everyone on the forger's line.
   const sharedKinds = base.shared
@@ -338,8 +602,13 @@ function complete(
       : null;
   return {
     ...base,
+    osVersion: osVersionOf({ ...base, facts }),
     stored,
     network,
+    realIps,
+    realIp,
+    via: realIp ? seen : null,
+    sameAs: [],
     verdict: judge(base, network, newestChrome),
     mine,
     reading,
@@ -349,65 +618,157 @@ function complete(
     loyalty: loyaltyOf(base.days),
     reads: readsOf(reading, base.paths),
     depth: depthOf(reading),
-    facts: factsOf(profile),
+    facts,
   };
 }
 
-/** Networks of every latest and shared address, and which shared ones are the owner's. */
-async function addressesOf(bases: Base[]): Promise<Addresses> {
+/**
+ * Networks of every latest and shared address, and which shared ones are the
+ * owner's; then, for visitors whose latest address hides them (a VPN or data
+ * centre), the networks of the real addresses WebRTC saw.
+ */
+async function addressesOf(
+  bases: Base[],
+  profileById: Map<string, unknown[]>
+): Promise<Addresses> {
   const [networks, owned] = await Promise.all([
     lookupNetworks(bases.flatMap((b) => (b.ip ? [b.ip, ...b.shared] : b.shared))),
     ownerAddresses(bases.flatMap((b) => b.shared)),
   ]);
+  const real = bases.flatMap((b) => {
+    const profile = profileById.get(b.id);
+    const kind =
+      (b.ip && networks.get(b.ip)?.kind) || storedNetwork(storedOf(profile))?.kind;
+    return kind && HIDING.includes(kind)
+      ? realIpsOf(factsOf(profile).webrtcIps, b.ip)
+      : [];
+  });
+  if (real.length > 0) {
+    for (const [ip, network] of await lookupNetworks(real)) networks.set(ip, network);
+  }
   return { networks, owned };
+}
+
+/**
+ * Links the census's visitors into people (lib/visitors/links.ts) from the
+ * `linksSql` rows `[id, ip, webrtcIps, replaced]`, a folded id's addresses
+ * counting for the id it folds into (`into`): each gets its other ids, and
+ * its loyalty by the days of the whole set.
+ */
+function linkPeople(
+  visitors: Visitor[],
+  rows: unknown[][],
+  into: ReadonlyMap<string, string>
+): Visitor[] {
+  const addresses = new Map<string, Set<string>>();
+  for (const [id, ip, webrtc] of rows) {
+    const key = into.get(String(id)) ?? String(id);
+    const set = addresses.get(key) ?? new Set<string>();
+    const ipText = text(ip);
+    if (ipText) set.add(ipText);
+    for (const a of realIpsOf(text(webrtc), null)) set.add(a);
+    addresses.set(key, set);
+  }
+  const nodes: LinkNode[] = visitors.map((v) => {
+    const own = addresses.get(v.id) ?? new Set<string>();
+    for (const a of [v.ip, ...v.shared, ...v.realIps]) if (a) own.add(a);
+    const device = deviceWords(v);
+    return {
+      id: v.id,
+      fpId: v.facts.fpId,
+      apple: device.startsWith('iphone') || device.startsWith('ipad'),
+      mine: v.mine !== null,
+      addresses: [...own],
+      line: v.network?.kind === 'line' ? v.network.name : null,
+      days: v.dayList,
+    };
+  });
+  const links = linkVisitors(nodes);
+  return visitors.map((v) => {
+    const link = links.get(v.id)!;
+    if (link.sameAs.length === 0) return v;
+    return {
+      ...v,
+      sameAs: link.sameAs,
+      loyalty: loyaltyOf(Math.max(v.days, link.days)),
+    };
+  });
 }
 
 // --- the census --------------------------------------------------------------
 
 /**
- * Everyone seen in the range or the period before it, judged. Four queries
- * run together and the small Chrome one follows the profiles, so no more than
- * four are open at once; one lookup call covers every latest and shared
- * address. A failed query rejects.
+ * Everyone seen in the range or the period before it, each browser once (ids
+ * a restore replaced folded into the surviving id), judged and linked into
+ * people. Four queries run together; the small Chrome one follows the
+ * profiles and the links one follows the reading, so no more than four are
+ * open at once. One lookup call covers every latest and shared address, and a
+ * second the real addresses behind VPNs. A failed query rejects.
  */
 export async function takeCensus(
   env: PostHogQueryEnv,
   range: AnalyticsRange
 ): Promise<Census> {
-  const [seen, [profiles, chrome], reading, arrivals] = await Promise.all([
+  const [seen, [profiles, chrome], [reading, linkRows], arrivals] = await Promise.all([
     runHogQL(env, seenSql(range)),
     runHogQL(env, profilesSql()).then(
       async (rows) => [rows, await runHogQL(env, CHROME_SQL)] as const
     ),
-    runHogQL(env, readingSql(range)),
+    runHogQL(env, readingSql(range)).then(
+      async (rows) => [rows, await runHogQL(env, linksSql(range))] as const
+    ),
     runHogQL(env, arrivalsSql()),
   ]);
-  const bases = seen.map(baseOf);
-  const known = await addressesOf(bases);
+  const all = seen.map(baseOf);
+  // `[restored id, replaced id]` from the `vid_restored` rows.
+  const restores = linkRows.flatMap(([id, , , replaced]) => {
+    const old = text(replaced);
+    return old ? [[String(id), old] as const] : [];
+  });
+  const into = foldRestores(
+    all.map((b) => b.id),
+    restores
+  );
+  const { bases, folded } = foldBases(all, into);
   const profileById = new Map(profiles.map((r) => [String(r[0]), r]));
-  const readings = readingById(reading);
-  const arrivalById = new Map(
-    arrivals.map((r) => [String(r[0]), [r[1], r[2], r[3]] as Arrival])
+  const known = await addressesOf(bases, profileById);
+  const readings = readingById(reading, into);
+  const arrivalById = arrivalsById(
+    arrivals,
+    into,
+    new Map(all.map((b) => [b.id, Date.parse(b.firstSeen)]))
   );
   const newest = newestChromeByMonth(chromeMonths(chrome));
-  const visitors = bases.map((b) =>
-    complete(
-      b,
-      profileById.get(b.id),
-      readings.get(b.id) ?? [],
-      arrivalById.get(b.id),
-      known,
-      newest(b.lastSeen)
-    )
+  const visitors = linkPeople(
+    bases.map((b) =>
+      complete(
+        b,
+        profileById.get(b.id),
+        readings.get(b.id) ?? [],
+        arrivalById.get(b.id),
+        known,
+        newest(b.lastSeen)
+      )
+    ),
+    linkRows,
+    into
   );
+  // A folded id never gets labels of its own: it is pending for as long as
+  // the id it folds into is left out.
+  const pendingIds = (v: Visitor, stored: boolean) => [
+    ...(stored ? [] : [v.id]),
+    ...(folded.get(v.id) ?? []),
+  ];
   return {
-    now: text(seen[0]?.[30]) ?? new Date().toISOString(),
+    now: nowOf(seen[0]),
     visitors,
     pending: {
       automated: visitors
-        .filter((v) => v.verdict.kind === 'automated' && v.stored.kind !== 'automated')
-        .map((v) => v.id),
-      mine: visitors.filter((v) => v.mine && v.stored.mine !== v.mine).map((v) => v.id),
+        .filter((v) => v.verdict.kind === 'automated')
+        .flatMap((v) => pendingIds(v, v.stored.kind === 'automated')),
+      mine: visitors
+        .filter((v) => v.mine)
+        .flatMap((v) => pendingIds(v, v.stored.mine === v.mine)),
     },
   };
 }
@@ -431,6 +792,7 @@ function labelsOf(v: Visitor): Record<string, string> {
     visitor_reads: v.reads,
     visitor_depth: v.depth,
     visitor_source: v.source,
+    visitor_script: v.script,
   };
   if (v.network) {
     labels.net_name = v.network.name;
@@ -449,6 +811,7 @@ const STORED_KEY: Record<string, keyof Stored> = {
   visitor_reads: 'reads',
   visitor_depth: 'depth',
   visitor_source: 'source',
+  visitor_script: 'script',
   net_name: 'netName',
   net_kind: 'netKind',
   net_asn: 'netAsn',
@@ -533,21 +896,69 @@ export async function saveLabels(census: Census): Promise<boolean> {
 // --- one visitor -------------------------------------------------------------
 
 /**
+ * A reader without the script has only the server's page views, which carry no
+ * session: views under `VISIT_GAP_MS` apart are one visit, oldest first.
+ */
+function serverVisitsOf(timeline: unknown[][]): Visit[] {
+  const visits: Visit[] = [];
+  let last = Number.NEGATIVE_INFINITY;
+  for (const [ts, event, , path] of [...timeline].reverse()) {
+    if (event !== 'server_pageview') continue;
+    const at = Date.parse(String(ts));
+    let visit = visits.at(-1);
+    if (!visit || at - last >= VISIT_GAP_MS) {
+      visit = {
+        sessionId: `server-${String(ts)}`,
+        start: String(ts),
+        seconds: 0,
+        source: '',
+        recording: false,
+        webrtcIps: [],
+        steps: [],
+      };
+      visits.push(visit);
+    }
+    visit.seconds = Math.max(0, Math.round((at - Date.parse(visit.start)) / 1000));
+    visit.steps.push({
+      kind: 'page',
+      path: text(path) ?? '/',
+      seconds: null,
+      depth: null,
+    });
+    last = at;
+  }
+  return visits.reverse();
+}
+
+/**
  * One visitor's visits, newest first. Per session, events oldest first: a page
  * view opens a page step; a later event naming that page as the one just left
- * fills its time and scroll; outbound clicks and copied text add their steps.
+ * fills its time and scroll; outbound clicks and copied text add their steps;
+ * `visitor_network` adds the addresses WebRTC saw. A reader whose script was
+ * blocked gets its visits from the server's page views instead.
  */
 function visitsOf(
   timeline: unknown[][],
   sessions: unknown[][],
-  recordings: unknown[][]
+  recordings: unknown[][],
+  script: Visitor['script']
 ): Visit[] {
+  if (script === 'blocked') return serverVisitsOf(timeline);
   const recorded = new Set(recordings.map((r) => String(r[0])));
   const sessionById = new Map(sessions.map((r) => [String(r[0]), r]));
   const visits = new Map<string, { visit: Visit; open: Step | null; last: string }>();
-  for (const [ts, event, sid, path, prevPath, prevSeconds, prevDepth, url, copied] of [
-    ...timeline,
-  ].reverse()) {
+  for (const [
+    ts,
+    event,
+    sid,
+    path,
+    prevPath,
+    prevSeconds,
+    prevDepth,
+    url,
+    copied,
+    webrtc,
+  ] of [...timeline].reverse()) {
     const id = text(sid);
     if (id === null) continue;
     let entry = visits.get(id);
@@ -560,6 +971,7 @@ function visitsOf(
           seconds: s ? count(s[2]) : 0,
           source: s ? sourceOf(text(s[3])) : '',
           recording: recorded.has(id),
+          webrtcIps: [],
           steps: [],
         },
         open: null,
@@ -588,6 +1000,10 @@ function visitsOf(
         if (host) visit.steps.push({ kind: 'out', host });
       } catch {
         // Not a URL: nothing to show.
+      }
+    } else if (event === 'visitor_network') {
+      for (const ip of realIpsOf(text(webrtc), null)) {
+        if (!visit.webrtcIps.includes(ip)) visit.webrtcIps.push(ip);
       }
     } else if (event === '$copy_autocapture') {
       const words = (text(copied) ?? '').replace(/\s+/g, ' ').trim().slice(0, COPY_MAX);
@@ -632,6 +1048,7 @@ export async function fetchVisitor(
   const row = seen[0];
   if (!row) return null;
   const base = baseOf(row);
+  const profileById = new Map(profiles.map((r) => [String(r[0]), r]));
   // Sessions come newest first: the last is how they first arrived.
   const first = sessions.at(-1);
   const arrival: Arrival | undefined = first
@@ -642,12 +1059,12 @@ export async function fetchVisitor(
     profiles[0],
     readingById(reading).get(base.id) ?? [],
     arrival,
-    await addressesOf([base]),
+    await addressesOf([base], profileById),
     newestChromeByMonth(chromeMonths(chrome))(base.lastSeen)
   );
   return {
     visitor,
-    visits: visitsOf(timeline, sessions, recordings),
-    now: text(row[30]) ?? new Date().toISOString(),
+    visits: visitsOf(timeline, sessions, recordings, base.script),
+    now: nowOf(row),
   };
 }

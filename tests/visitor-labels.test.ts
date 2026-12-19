@@ -11,13 +11,17 @@ import {
   homeCountryOf,
   loyaltyOf,
   networkKindWords,
+  osVersionOf,
   placeOf,
   placeWords,
   readsOf,
+  realAddressWords,
   sectionOf,
   sourceOf,
   sourceSiteOf,
   tagOf,
+  uaParts,
+  uaWords,
   viewOf,
   visitorName,
   whenWords,
@@ -52,6 +56,20 @@ function visitor(over: Partial<Visitor> = {}): Visitor {
     screenHeight: 844,
     webviewApp: null,
     traffic: 'Regular',
+    script: 'ran',
+    userNavigated: null,
+    serverViews: 0,
+    browserEvents: 4,
+    postal: null,
+    lat: null,
+    lon: null,
+    edge: { city: null, region: null, country: null, postal: null, lat: null, lon: null },
+    userAgent: null,
+    dayList: ['2026-12-18'],
+    realIps: [],
+    realIp: null,
+    via: null,
+    sameAs: [],
     botName: null,
     paths: ['/'],
     shared: [],
@@ -68,6 +86,7 @@ function visitor(over: Partial<Visitor> = {}): Visitor {
       netKind: null,
       netAsn: null,
       netOrg: null,
+      script: null,
     },
     network: { name: 'jio', kind: 'mobile', asn: 'AS64500', org: null },
     verdict: { kind: 'person', why: '' },
@@ -90,6 +109,9 @@ function visitor(over: Partial<Visitor> = {}): Visitor {
       connection: null,
       touchPoints: null,
       pixelRatio: null,
+      fpId: null,
+      fpConfidence: null,
+      webrtcIps: null,
     },
     ...over,
   };
@@ -227,6 +249,124 @@ test('device words: a Mac is named by its chip when the GPU string gives it', ()
   assert.equal(gpu(null), 'mac');
 });
 
+test('device words: a Mac laptop by its screen, with the chip when the GPU names it', () => {
+  // 1470 × 956 is the 13-inch MacBook Air's default (M2 and later): the
+  // owner's own MacBook Air (Mac17,3, Apple M5) reports exactly this.
+  const air = {
+    device: null,
+    os: 'Mac OS X',
+    deviceType: 'Desktop',
+    screenWidth: 1470,
+    screenHeight: 956,
+  };
+  assert.equal(deviceWords(withFacts(air, { gpu: 'Apple M5' })), 'macbook air 13 (m5)');
+  assert.equal(
+    deviceWords(
+      withFacts(air, {
+        gpu: 'ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Unspecified Version)',
+      })
+    ),
+    'macbook air 13 (m4)'
+  );
+  assert.equal(deviceWords(withFacts(air, { gpu: 'Apple GPU' })), 'macbook air 13');
+  // Any other size, or an external display: the chip only.
+  assert.equal(
+    deviceWords(
+      withFacts({ ...air, screenWidth: 2560, screenHeight: 1440 }, { gpu: 'Apple M5' })
+    ),
+    'mac (m5)'
+  );
+});
+
+test('the macOS version from the browser’s own platform version, not the frozen 10.15.7', () => {
+  const mac = {
+    device: null,
+    os: 'Mac OS X',
+    deviceType: 'Desktop',
+    osVersion: '10.15.7',
+  };
+  assert.equal(osVersionOf(withFacts(mac, { platformVersion: '26.4.1' })), '26.4.1');
+  assert.equal(osVersionOf(withFacts(mac, { platformVersion: null })), '10.15.7');
+  // Windows reports its platform version on another scale: PostHog's stays.
+  const pc = { device: null, os: 'Windows', deviceType: 'Desktop', osVersion: '10' };
+  assert.equal(osVersionOf(withFacts(pc, { platformVersion: '15.0.0' })), '10');
+});
+
+const UA = {
+  macChrome:
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36',
+  macSafari:
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.4 Safari/605.1.15',
+  iphone:
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.4 Mobile/15E148 Safari/604.1',
+  iphoneChrome:
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/143.0.0.0 Mobile/15E148 Safari/604.1',
+  ipad: 'Mozilla/5.0 (iPad; CPU OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.4 Mobile/15E148 Safari/604.1',
+  androidPhone:
+    'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36',
+  androidTablet:
+    'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36',
+  windowsEdge:
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0',
+  linuxFirefox: 'Mozilla/5.0 (X11; Linux x86_64; rv:146.0) Gecko/20100101 Firefox/146.0',
+};
+
+test('uaWords: the device and browser a user agent names', () => {
+  assert.equal(uaWords(UA.macChrome), 'mac · chrome');
+  assert.equal(uaWords(UA.macSafari), 'mac · safari');
+  assert.equal(uaWords(UA.iphone), 'iphone · safari');
+  assert.equal(uaWords(UA.iphoneChrome), 'iphone · chrome');
+  assert.equal(uaWords(UA.ipad), 'ipad · safari');
+  assert.equal(uaWords(UA.androidPhone), 'android phone · chrome');
+  assert.equal(uaWords(UA.androidTablet), 'android tablet · chrome');
+  assert.equal(uaWords(UA.windowsEdge), 'windows pc · edge');
+  assert.equal(uaWords(UA.linuxFirefox), 'linux pc · firefox');
+  assert.equal(
+    uaWords('Mozilla/5.0 (Mobile; rv:48.0) Gecko/48.0 Firefox/48.0'),
+    'phone · firefox'
+  );
+  assert.equal(uaWords('something else'), 'unknown device');
+  assert.equal(uaWords(''), 'unknown device');
+});
+
+test('uaParts: the same in PostHog’s own words, so the cards count them alike', () => {
+  assert.deepEqual(uaParts(UA.macChrome), {
+    browser: 'Chrome',
+    os: 'Mac OS X',
+    deviceType: 'Desktop',
+  });
+  assert.deepEqual(uaParts(UA.iphone), {
+    browser: 'Mobile Safari',
+    os: 'iOS',
+    deviceType: 'Mobile',
+  });
+  assert.deepEqual(uaParts(UA.ipad), {
+    browser: 'Mobile Safari',
+    os: 'iOS',
+    deviceType: 'Tablet',
+  });
+  assert.deepEqual(uaParts(UA.windowsEdge), {
+    browser: 'Microsoft Edge',
+    os: 'Windows',
+    deviceType: 'Desktop',
+  });
+  assert.deepEqual(uaParts('curl/8.0'), { browser: null, os: null, deviceType: null });
+});
+
+test('device words: a reader whose script was blocked is named from the server’s user agent', () => {
+  const v = visitor({
+    script: 'blocked',
+    device: null,
+    os: 'iOS',
+    deviceType: 'Mobile',
+    screenWidth: null,
+    screenHeight: null,
+    userAgent: UA.iphone,
+  });
+  assert.equal(deviceWords(v), 'iphone · safari');
+  assert.equal(deviceWords({ ...v, userAgent: null }), 'iphone');
+});
+
 test('device words: an Android device is named by the model its browser reports', () => {
   const android = (deviceType: string, model: string | null) =>
     deviceWords(withFacts({ device: null, os: 'Android', deviceType }, { model }));
@@ -274,6 +414,7 @@ test('place: proxycheck’s place wins over a conflicting PostHog city', () => {
   });
   assert.deepEqual(placeOf(v), {
     city: 'Example Near',
+    roughCity: null,
     region: 'Example Near Region',
     country: 'India',
     countryCode: 'IN',
@@ -297,18 +438,23 @@ test('place: on mobile data even proxycheck’s city is the carrier’s hub, so 
     },
   });
   assert.equal(placeOf(v).city, null);
-  assert.equal(placeWords(v, 'IN'), 'example region, city unknown');
+  assert.equal(placeOf(v).roughCity, 'Example Hub');
+  assert.equal(placeWords(v, 'IN'), '≈ example hub');
 });
 
-test('place words: a city not known gives way to its region, and says so', () => {
+test('place words: a city held back is shown as roughly there; with none, its region, and says so', () => {
   const guess = { city: 'Example City', region: 'Example Region' };
   assert.equal(placeWords(onLine({ ...guess, placeRadiusKm: 20 }), 'IN'), 'example city');
   assert.equal(
     placeWords(onLine({ ...guess, placeRadiusKm: 200 }), 'IN'),
-    'example region, city unknown'
+    '≈ example city'
   );
   assert.equal(
     placeWords(onLine({ ...guess, placeRadiusKm: null }), 'IN'),
+    '≈ example city'
+  );
+  assert.equal(
+    placeWords(onLine({ ...guess, city: null, placeRadiusKm: 200 }), 'IN'),
     'example region, city unknown'
   );
   const munich = {
@@ -319,9 +465,51 @@ test('place words: a city not known gives way to its region, and says so', () =>
   };
   assert.equal(
     placeWords(onLine({ ...munich, region: 'Example Land' }), 'IN'),
+    '≈ example town, de'
+  );
+  assert.equal(
+    placeWords(onLine({ ...munich, city: null, region: 'Example Land' }), 'IN'),
     'example land, city unknown, de'
   );
-  assert.equal(placeWords(onLine({ ...munich, region: null }), 'IN'), 'germany');
+  assert.equal(
+    placeWords(onLine({ ...munich, city: null, region: null }), 'IN'),
+    'germany'
+  );
+});
+
+test('place: behind a VPN the real address’s place is shown, never the VPN’s', () => {
+  const vpn = { name: 'example vpn', kind: 'vpn' as const, asn: null, org: null };
+  const real = visitor({
+    city: 'Example Exit',
+    region: 'Example Exit Region',
+    country: 'Netherlands',
+    countryCode: 'NL',
+    placeRadiusKm: 10,
+    realIp: '198.51.100.20',
+    via: vpn,
+    network: {
+      ...LINE_NET,
+      place: {
+        city: 'Example Home',
+        region: 'Example Home Region',
+        country: 'India',
+        countryCode: 'IN',
+      },
+    },
+  });
+  assert.equal(placeWords(real, 'IN'), 'example home');
+  // No place for the real address: PostHog's place is the VPN's, so nothing shows.
+  const bare = { ...real, network: LINE_NET };
+  assert.deepEqual(placeOf(bare), {
+    city: null,
+    roughCity: null,
+    region: null,
+    country: null,
+    countryCode: null,
+  });
+  assert.equal(placeWords(bare, 'IN'), 'somewhere');
+  assert.equal(realAddressWords(real), 'real address 198.51.100.20');
+  assert.equal(realAddressWords(visitor()), null);
 });
 
 test('place words: the country only when it is not the usual one', () => {

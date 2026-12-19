@@ -20,6 +20,7 @@ const {
   SESSIONS_SQL,
   TIMELINE_SQL,
   arrivalsSql,
+  linksSql,
   profilesSql,
   readingSql,
   seenSql,
@@ -98,10 +99,23 @@ type Seen = {
   traffic?: string;
   paths?: string[];
   shared?: string[];
+  /** The server's page views and the browser's other events. */
+  serverViews?: number;
+  browserEvents?: number;
+  serverPaths?: string[];
+  os?: string | null;
+  deviceType?: string | null;
+  browser?: string | null;
+  osVersion?: string;
+  ua?: string | null;
+  navigated?: string | null;
+  dayList?: string[];
 };
 
-/** One `seen` row, 31 columns, in the query's order. */
+/** One `seen` row, 46 columns, in the query's order. */
 function seenRow(s: Seen): unknown[] {
+  const views = s.views ?? 2;
+  const clicks = s.clicks ?? 1;
   return [
     s.id,
     s.first ?? '2026-12-18T10:00:00.000000+05:30',
@@ -118,11 +132,11 @@ function seenRow(s: Seen): unknown[] {
     'India',
     s.geoZone ?? 'Asia/Kolkata',
     s.zone ?? 'Asia/Kolkata',
-    'Desktop',
+    s.deviceType === undefined ? 'Desktop' : s.deviceType,
     null,
-    'Windows',
-    '10',
-    'Chrome',
+    s.os === undefined ? 'Windows' : s.os,
+    s.osVersion ?? '10',
+    s.browser === undefined ? 'Chrome' : s.browser,
     s.version ?? 159,
     'en-IN',
     1920,
@@ -133,6 +147,21 @@ function seenRow(s: Seen): unknown[] {
     s.paths ?? ['/'],
     s.shared ?? [],
     20,
+    s.serverViews ?? 0,
+    s.browserEvents ?? views + clicks,
+    'Example Edge City',
+    'Example Edge Region',
+    '560001',
+    '12.97',
+    '77.59',
+    12.9,
+    77.6,
+    s.serverPaths ?? [],
+    s.ua ?? null,
+    s.navigated ?? null,
+    s.dayList ?? ['2026-12-18'],
+    '560002',
+    'IN',
     NOW,
   ];
 }
@@ -141,7 +170,8 @@ function seenRow(s: Seen): unknown[] {
 function profileRow(
   id: string,
   owner: string | null,
-  labels: Record<string, string> = {}
+  labels: Record<string, string> = {},
+  more: { fpId?: string; webrtc?: string; platformVersion?: string } = {}
 ): unknown[] {
   const names = [
     'visitor_kind',
@@ -161,13 +191,19 @@ function profileRow(
     owner,
     ...names.map((n) => labels[n] ?? null),
     'Pixel 9',
-    '15.0',
+    more.platformVersion ?? '15.0',
     'arm 64',
     'Example GPU',
     8,
     8,
     'en-IN, hi',
     '4g',
+    null,
+    null,
+    more.fpId ?? null,
+    more.fpId ? 0.4 : null,
+    more.webrtc ?? null,
+    labels.visitor_script ?? null,
   ];
 }
 
@@ -256,6 +292,7 @@ const censusAnswers = (): Answers =>
     [readingSql('30d'), READING],
     [arrivalsSql(), ARRIVALS],
     [CHROME_SQL, CHROME],
+    [linksSql('30d'), []],
   ]);
 
 const ownerKey = (ip: string) => `visitors:owner-ip:${ip}`;
@@ -272,12 +309,19 @@ afterEach(() => {
   delete process.env.NEXT_PUBLIC_POSTHOG_KEY;
 });
 
-test('takeCensus: the five queries, the owner, probably the owner, and the automated', async (t) => {
+test('takeCensus: the six queries, the owner, probably the owner, and the automated', async (t) => {
   const calls = mockServices(t, censusAnswers());
   const census = await takeCensus(ENV, '30d');
   assert.deepEqual(
     new Set(calls.sql),
-    new Set([seenSql('30d'), profilesSql(), readingSql('30d'), arrivalsSql(), CHROME_SQL])
+    new Set([
+      seenSql('30d'),
+      profilesSql(),
+      readingSql('30d'),
+      arrivalsSql(),
+      CHROME_SQL,
+      linksSql('30d'),
+    ])
   );
   assert.equal(census.now, NOW);
 
@@ -392,6 +436,7 @@ test('takeCensus: the outdated-browser rule gives the same verdict on every rang
   answers.set(seenSql('30d'), [bot, clicker]);
   answers.set(seenSql('today'), [bot]);
   answers.set(readingSql('today'), []);
+  answers.set(linksSql('today'), []);
   mockServices(t, answers);
   for (const range of ['today', '30d'] as const) {
     const census = await takeCensus(ENV, range);
@@ -424,6 +469,7 @@ test('takeCensus: never more than four PostHog queries at once', async (t) => {
   });
   await takeCensus(ENV, '30d');
   assert.ok(asked.includes(CHROME_SQL));
+  assert.ok(asked.includes(linksSql('30d')));
   assert.equal(most, 4);
 });
 
@@ -484,6 +530,7 @@ test('saveLabels: sends only changed keys, newest first, nothing for a visitor a
     net_name: 'example line',
     net_kind: 'line',
     net_asn: 'AS64503',
+    visitor_script: 'ran',
   };
   answers.set(seenSql('30d'), [
     seenRow({ id: 'newer', last: '2026-12-18T11:00:00.000000+05:30' }),
@@ -533,6 +580,332 @@ test('saveLabels: a 500 returns false without throwing; nothing to change asks n
   assert.equal(calls.batches.length, 1);
   assert.equal(await saveLabels({ ...census, visitors: [] }), true);
   assert.equal(calls.batches.length, 1);
+});
+
+const IPHONE_UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.4 Mobile/15E148 Safari/604.1';
+
+test('takeCensus: a reader whose blocker stopped the script is counted from the server’s page views', async (t) => {
+  const answers = censusAnswers();
+  answers.set(seenSql('30d'), [
+    seenRow({
+      id: 'blocked',
+      views: 0,
+      clicks: 0,
+      browserEvents: 0,
+      serverViews: 2,
+      serverPaths: ['/', '/quotes'],
+      paths: [],
+      os: null,
+      deviceType: null,
+      browser: null,
+      ua: IPHONE_UA,
+      navigated: 'true',
+    }),
+    // Opened in a background tab: posthog-js holds `$pageview` until the tab is
+    // seen, but the script ran and sent its facts, so it is not blocked.
+    seenRow({
+      id: 'hidden-tab',
+      views: 0,
+      clicks: 0,
+      browserEvents: 1,
+      serverViews: 2,
+      serverPaths: ['/quotes'],
+      paths: [],
+      ua: IPHONE_UA,
+      navigated: 'true',
+    }),
+    seenRow({ id: 'script', serverViews: 3, views: 3, serverPaths: ['/'] }),
+    seenRow({
+      id: 'one-hit',
+      views: 0,
+      clicks: 0,
+      browserEvents: 0,
+      serverViews: 1,
+      serverPaths: ['/'],
+      paths: [],
+      ua: IPHONE_UA,
+      navigated: 'false',
+    }),
+  ]);
+  answers.set(profilesSql(), []);
+  mockServices(t, answers);
+  const census = await takeCensus(ENV, '30d');
+  const by = new Map(census.visitors.map((v) => [v.id, v]));
+
+  const blocked = by.get('blocked')!;
+  assert.equal(blocked.script, 'blocked');
+  assert.equal(blocked.views, 2);
+  assert.deepEqual(blocked.paths, ['/', '/quotes']);
+  // PostHog parses no device out of a server event: the user agent names it.
+  assert.equal(blocked.deviceType, 'Mobile');
+  assert.equal(blocked.os, 'iOS');
+  assert.equal(blocked.browser, 'Mobile Safari');
+  assert.equal(blocked.userAgent, IPHONE_UA);
+  assert.deepEqual(blocked.verdict, { kind: 'person', why: '' });
+
+  assert.equal(by.get('hidden-tab')?.script, 'ran');
+
+  const script = by.get('script')!;
+  assert.equal(script.script, 'ran');
+  assert.equal(script.views, 3);
+  assert.equal(script.os, 'Windows');
+
+  assert.deepEqual(by.get('one-hit')?.verdict, {
+    kind: 'automated',
+    why: 'no script, one request',
+  });
+  assert.deepEqual(census.pending.automated, ['one-hit']);
+});
+
+const RESTORED = '2026-12-18T11:00:00.000000+05:30';
+
+/** `fresh` was issued when the cookie was lost: one server page view, then `kept` came back. */
+const restoredSeen = (kept: Omit<Seen, 'id'> = {}): unknown[][] => [
+  seenRow({
+    id: 'kept',
+    first: '2026-12-01T09:00:00.000000+05:30',
+    last: RESTORED,
+    views: 3,
+    clicks: 2,
+    serverViews: 2,
+    browserEvents: 6,
+    paths: ['/', '/blog/a'],
+    days: 2,
+    dayList: ['2026-12-01', '2026-12-18'],
+    ...kept,
+  }),
+  seenRow({ id: 'stranger', ip: PHONE, last: '2026-12-18T10:30:00.000000+05:30' }),
+  seenRow({
+    id: 'fresh',
+    first: '2026-12-18T10:59:59.000000+05:30',
+    last: '2026-12-18T10:59:59.000000+05:30',
+    views: 0,
+    clicks: 0,
+    browserEvents: 0,
+    serverViews: 1,
+    serverPaths: ['/quotes'],
+    paths: [],
+    ua: IPHONE_UA,
+    navigated: 'false',
+    dayList: ['2026-12-18'],
+  }),
+];
+
+test('takeCensus: an id a restore replaced is folded into the restored id, counted once', async (t) => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = 'phc_test_token';
+  const answers = censusAnswers();
+  answers.set(seenSql('30d'), restoredSeen());
+  answers.set(profilesSql(), []);
+  answers.set(readingSql('30d'), [
+    ['kept', '/blog/a', 40, 0.5],
+    ['fresh', '/blog/a', 60, 0.95],
+  ]);
+  answers.set(arrivalsSql(), [
+    ['kept', 'Organic Search', 'www.example.com', 300],
+    ['fresh', 'Direct', '$direct', 20],
+  ]);
+  answers.set(linksSql('30d'), [['kept', FAR, null, 'fresh']]);
+  const calls = mockServices(t, answers);
+  const census = await takeCensus(ENV, '30d');
+
+  assert.deepEqual(
+    census.visitors.map((v) => v.id),
+    ['kept', 'stranger']
+  );
+  const kept = census.visitors[0];
+  assert.equal(kept.script, 'ran');
+  assert.equal(kept.serverViews, 3);
+  assert.equal(kept.browserEvents, 6);
+  // Its server page view is the same load the script counted under `kept`.
+  assert.equal(kept.views, 3);
+  assert.equal(kept.clicks, 2);
+  assert.deepEqual(kept.paths, ['/', '/blog/a', '/quotes']);
+  assert.equal(kept.firstSeen, '2026-12-01T09:00:00.000000+05:30');
+  assert.equal(kept.lastSeen, RESTORED);
+  assert.deepEqual(kept.dayList, ['2026-12-01', '2026-12-18']);
+  assert.equal(kept.days, 2);
+  assert.equal(kept.os, 'Windows');
+  assert.deepEqual(kept.reading, [{ path: '/blog/a', seconds: 100, depth: 0.95 }]);
+  assert.equal(kept.depth, 'end');
+  assert.equal(kept.source, 'search');
+  assert.equal(kept.seconds, 320);
+  assert.deepEqual(kept.sameAs, []);
+  assert.deepEqual(kept.verdict, { kind: 'person', why: '' });
+  // Alone, `fresh` (one server request, no click) would have been automated.
+  assert.deepEqual(census.pending, { automated: [], mine: [] });
+
+  const stranger = census.visitors[1];
+  assert.equal(stranger.serverViews, 0);
+  assert.equal(stranger.views, 2);
+  assert.deepEqual(stranger.paths, ['/']);
+  assert.equal(stranger.firstSeen, '2026-12-18T10:00:00.000000+05:30');
+
+  assert.equal(await saveLabels(census), true);
+  assert.deepEqual(
+    (calls.batches[0] as Batch).batch.map((b) => b.properties.distinct_id),
+    ['kept', 'stranger']
+  );
+});
+
+test('takeCensus: a folded id is left out of the cards wherever its restored id is', async (t) => {
+  const owned = censusAnswers();
+  owned.set(seenSql('30d'), restoredSeen());
+  owned.set(profilesSql(), [profileRow('kept', 'true', { visitor_mine: 'you' })]);
+  owned.set(linksSql('30d'), [['kept', FAR, null, 'fresh']]);
+  mockServices(t, owned);
+  const mine = await takeCensus(ENV, '30d');
+  // The stored label already says `you`, but `fresh` carries no label at all.
+  assert.deepEqual(mine.pending, { automated: [], mine: ['fresh'] });
+  assert.deepEqual(audienceOf(mine, false).pending, ['fresh']);
+  assert.deepEqual(audienceOf(mine, true).pending, []);
+  t.mock.restoreAll();
+
+  const fleet = censusAnswers();
+  fleet.set(seenSql('30d'), restoredSeen({ clicks: 0, traffic: 'Bot' }));
+  fleet.set(profilesSql(), [profileRow('kept', null, { visitor_kind: 'automated' })]);
+  fleet.set(linksSql('30d'), [['kept', FAR, null, 'fresh']]);
+  mockServices(t, fleet);
+  const bots = await takeCensus(ENV, '30d');
+  assert.equal(bots.visitors[0].verdict.kind, 'automated');
+  assert.deepEqual(bots.pending, { automated: ['fresh'], mine: [] });
+  assert.deepEqual(audienceOf(bots, true).pending, ['fresh']);
+});
+
+test('takeCensus: a chain of restores folds into the one id never replaced', async (t) => {
+  const answers = censusAnswers();
+  answers.set(seenSql('30d'), [
+    seenRow({
+      id: 'a',
+      last: '2026-12-18T12:00:00.000000+05:30',
+      dayList: ['2026-12-18'],
+    }),
+    seenRow({
+      id: 'b',
+      last: '2026-12-10T12:00:00.000000+05:30',
+      views: 4,
+      paths: ['/b'],
+      dayList: ['2026-12-10'],
+    }),
+    seenRow({
+      id: 'c',
+      first: '2026-12-01T08:00:00.000000+05:30',
+      last: '2026-12-01T12:00:00.000000+05:30',
+      views: 0,
+      clicks: 0,
+      browserEvents: 0,
+      serverViews: 1,
+      serverPaths: ['/c'],
+      paths: [],
+      dayList: ['2026-12-01'],
+    }),
+    seenRow({ id: 'other', ip: PHONE }),
+  ]);
+  answers.set(profilesSql(), []);
+  answers.set(linksSql('30d'), [
+    ['a', FAR, null, 'b'],
+    ['b', FAR, null, 'c'],
+  ]);
+  mockServices(t, answers);
+  const census = await takeCensus(ENV, '30d');
+  assert.deepEqual(
+    census.visitors.map((v) => v.id),
+    ['a', 'other']
+  );
+  const a = census.visitors[0];
+  assert.equal(a.views, 6);
+  assert.equal(a.serverViews, 1);
+  assert.deepEqual(a.paths, ['/', '/b', '/c']);
+  assert.equal(a.firstSeen, '2026-12-01T08:00:00.000000+05:30');
+  assert.equal(a.days, 3);
+  assert.equal(a.loyalty, 'regular');
+  assert.equal(census.visitors[1].views, 2);
+  assert.equal(census.visitors[1].loyalty, 'first-time');
+});
+
+test('takeCensus: a shared fingerprint with a shared address is one person, and a restore folds', async (t) => {
+  const answers = censusAnswers();
+  answers.set(seenSql('30d'), [
+    seenRow({ id: 'kept', ip: FAR, dayList: ['2026-12-01'] }),
+    seenRow({ id: 'fresh', ip: FAR, dayList: ['2026-12-05'] }),
+    seenRow({ id: 'twin', ip: PHONE, dayList: ['2026-12-09'] }),
+    seenRow({ id: 'stranger', ip: PHONE, dayList: ['2026-12-09'] }),
+  ]);
+  answers.set(profilesSql(), [
+    profileRow('kept', null, {}, { fpId: 'fp-a' }),
+    profileRow('twin', null, {}, { fpId: 'fp-a' }),
+    profileRow('stranger', null, {}, { fpId: 'fp-b' }),
+  ]);
+  answers.set(linksSql('30d'), [
+    // `kept` came back after its cookie was lost and replaced `fresh`.
+    ['kept', FAR, null, 'fresh'],
+    ['kept', FAR, '198.51.100.40', null],
+    // The same fingerprint seen at an address `kept` used.
+    ['twin', PHONE, '198.51.100.40', null],
+  ]);
+  mockServices(t, answers);
+  const by = new Map((await takeCensus(ENV, '30d')).visitors.map((v) => [v.id, v]));
+  assert.equal(by.has('fresh'), false);
+  assert.deepEqual(by.get('kept')?.sameAs, [{ id: 'twin', why: 'fingerprint+address' }]);
+  assert.deepEqual(by.get('twin')?.sameAs, [{ id: 'kept', why: 'fingerprint+address' }]);
+  assert.deepEqual(by.get('stranger')?.sameAs, []);
+  // Three days across the set: a regular, though no one id came three times.
+  assert.equal(by.get('kept')?.days, 2);
+  assert.equal(by.get('twin')?.days, 1);
+  for (const id of ['kept', 'twin']) assert.equal(by.get(id)?.loyalty, 'regular', id);
+  assert.equal(by.get('stranger')?.loyalty, 'first-time');
+});
+
+test('takeCensus: behind a VPN, the address WebRTC saw names the place and the network', async (t) => {
+  const answers = censusAnswers();
+  answers.set(seenSql('30d'), [
+    seenRow({ id: 'tunnel', ip: RELAY }),
+    // Its WebRTC address differs too, but it is on a plain line: nothing hidden.
+    seenRow({ id: 'dual', ip: FAR }),
+  ]);
+  answers.set(profilesSql(), [
+    profileRow('tunnel', null, {}, { webrtc: `${RELAY}, ${HOME}, 10.0.0.2` }),
+    profileRow('dual', null, {}, { webrtc: HOME }),
+  ]);
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = 'phc_test_token';
+  const calls = mockServices(t, answers);
+  const census = await takeCensus(ENV, '30d');
+  const by = new Map(census.visitors.map((v) => [v.id, v]));
+  const tunnel = by.get('tunnel')!;
+  assert.deepEqual(tunnel.realIps, [HOME]);
+  assert.equal(tunnel.realIp, HOME);
+  assert.equal(tunnel.network?.name, 'example broadband');
+  assert.equal(tunnel.network?.kind, 'line');
+  assert.equal(tunnel.via?.name, 'icloud private relay');
+  assert.ok(calls.proxy.includes(HOME));
+
+  const dual = by.get('dual')!;
+  assert.deepEqual(dual.realIps, [HOME]);
+  assert.equal(dual.realIp, null);
+  assert.equal(dual.via, null);
+  assert.equal(dual.network?.name, 'example line');
+
+  assert.equal(await saveLabels(census), true);
+  const sent = (calls.batches[0] as Batch).batch.find(
+    (b) => b.properties.distinct_id === 'tunnel'
+  );
+  assert.equal(sent?.properties.$set.net_name, 'example broadband');
+  assert.equal(sent?.properties.$set.visitor_script, 'ran');
+});
+
+test('takeCensus: a Mac’s version comes from its platform version when the browser gives it', async (t) => {
+  const answers = censusAnswers();
+  answers.set(seenSql('30d'), [
+    seenRow({ id: 'mac', os: 'Mac OS X', osVersion: '10.15.7' }),
+    seenRow({ id: 'old-mac', os: 'Mac OS X', osVersion: '10.15.7' }),
+  ]);
+  answers.set(profilesSql(), [
+    profileRow('mac', null, {}, { platformVersion: '26.4.1' }),
+  ]);
+  mockServices(t, answers);
+  const by = new Map((await takeCensus(ENV, '30d')).visitors.map((v) => [v.id, v]));
+  assert.equal(by.get('mac')?.osVersion, '26.4.1');
+  assert.equal(by.get('old-mac')?.osVersion, '10.15.7');
 });
 
 const sentKeys = () => redis.sets.filter((s) => s.key.startsWith('visitors:sent:'));
@@ -672,6 +1045,30 @@ const TIMELINE = [
     null,
   ],
   [
+    '2026-12-18T10:00:01.000000+05:30',
+    'visitor_network',
+    's1',
+    '/',
+    null,
+    null,
+    null,
+    null,
+    null,
+    '198.51.100.30',
+  ],
+  [
+    '2026-12-18T10:00:00.000000+05:30',
+    'server_pageview',
+    null,
+    '/',
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+  ],
+  [
     '2026-12-18T10:00:00.000000+05:30',
     '$pageview',
     's1',
@@ -738,6 +1135,7 @@ test('fetchVisitor: the six visitor queries carry the id as a value, and visits 
       seconds: 0,
       source: '',
       recording: false,
+      webrtcIps: [],
       steps: [{ kind: 'page', path: '/daily/x', seconds: null, depth: null }],
     },
     {
@@ -746,6 +1144,7 @@ test('fetchVisitor: the six visitor queries carry the id as a value, and visits 
       seconds: 185,
       source: 'search',
       recording: true,
+      webrtcIps: ['198.51.100.30'],
       steps: [
         { kind: 'page', path: '/', seconds: 12.5, depth: 0.4 },
         { kind: 'out', host: 'example.org' },
@@ -773,4 +1172,64 @@ test('fetchVisitor: probably the owner only through a recorded line', async (t) 
 test('fetchVisitor: an unknown id is null', async (t) => {
   mockServices(t, visitorAnswers([]));
   assert.equal(await fetchVisitor(ENV, 'nobody'), null);
+});
+
+test('fetchVisitor: a reader whose script was blocked has visits from the server’s page views', async (t) => {
+  const answers = visitorAnswers([
+    seenRow({
+      id: ID,
+      views: 0,
+      clicks: 0,
+      browserEvents: 0,
+      serverViews: 3,
+      serverPaths: ['/', '/quotes'],
+      ua: IPHONE_UA,
+    }),
+  ]);
+  const server = (ts: string, path: string) => [
+    ts,
+    'server_pageview',
+    null,
+    path,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+  ];
+  answers.set(TIMELINE_SQL, [
+    server('2026-12-18T12:00:00.000000+05:30', '/'),
+    server('2026-12-18T10:10:00.000000+05:30', '/quotes'),
+    server('2026-12-18T10:00:00.000000+05:30', '/'),
+  ]);
+  answers.set(SESSIONS_SQL, []);
+  answers.set(RECORDINGS_SQL, []);
+  mockServices(t, answers);
+  const got = await fetchVisitor(ENV, ID);
+  assert.equal(got?.visitor.script, 'blocked');
+  // Page views 30 minutes or more apart are separate visits.
+  assert.deepEqual(got?.visits, [
+    {
+      sessionId: 'server-2026-12-18T12:00:00.000000+05:30',
+      start: '2026-12-18T12:00:00.000000+05:30',
+      seconds: 0,
+      source: '',
+      recording: false,
+      webrtcIps: [],
+      steps: [{ kind: 'page', path: '/', seconds: null, depth: null }],
+    },
+    {
+      sessionId: 'server-2026-12-18T10:00:00.000000+05:30',
+      start: '2026-12-18T10:00:00.000000+05:30',
+      seconds: 600,
+      source: '',
+      recording: false,
+      webrtcIps: [],
+      steps: [
+        { kind: 'page', path: '/', seconds: null, depth: null },
+        { kind: 'page', path: '/quotes', seconds: null, depth: null },
+      ],
+    },
+  ]);
 });

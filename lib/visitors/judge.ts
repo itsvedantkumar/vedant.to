@@ -9,15 +9,28 @@ export type Verdict = {
     | 'flagged by posthog'
     | 'data centre'
     | 'clock does not match address'
-    | 'outdated browser';
+    | 'outdated browser'
+    | 'no script, data centre'
+    | 'no script, one request';
 };
 
 /** The part of a visitor the rules read. Timestamps are PostHog's own, with an offset. */
 export type Head = {
   /** `$autocapture` events, all-time. */
   clicks: number;
-  /** `$pageview` events, all-time. */
+  /** Page views, all-time: the script's, or the server's when the script was blocked. */
   views: number;
+  /**
+   * `blocked`: the server saw page views and the script sent none (a blocker
+   * or no JavaScript). Other stray browser events do not count: a blocker can
+   * let an unload beacon through.
+   */
+  script: 'ran' | 'blocked';
+  /**
+   * The latest server page view's `Sec-Fetch-User`: true when the browser said
+   * a person asked for the page; null when no server page view said.
+   */
+  userNavigated: boolean | null;
   firstSeen: string;
   lastSeen: string;
   deviceType: string | null;
@@ -77,15 +90,32 @@ function quickSingleView(head: Head): boolean {
 }
 
 /**
+ * Without the script only the server's view is known: automated from a data
+ * centre, or for a single page view the browser did not say a person asked
+ * for; else a person.
+ */
+function judgeBlocked(head: Head, network: Network | null): Verdict {
+  if (network?.kind === 'data-centre') {
+    return { kind: 'automated', why: 'no script, data centre' };
+  }
+  if (head.views === 1 && head.userNavigated === false) {
+    return { kind: 'automated', why: 'no script, one request' };
+  }
+  return PERSON;
+}
+
+/**
  * Automated only without a single click; the first matching rule names why.
  * `newestChrome` is the newest believable Chrome major clicked around this
  * visitor's month (`newestChromeByMonth`); null skips the outdated-browser rule.
+ * A visitor whose script was blocked has its own rules (`judgeBlocked`).
  */
 export function judge(
   head: Head,
   network: Network | null,
   newestChrome: number | null
 ): Verdict {
+  if (head.script === 'blocked') return judgeBlocked(head, network);
   if (head.clicks !== 0) return PERSON;
   if (head.traffic && head.traffic !== 'Regular') {
     return { kind: 'automated', why: 'flagged by posthog' };

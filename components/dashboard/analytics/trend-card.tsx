@@ -65,9 +65,12 @@ function axisLabels(labels: string[]): string[] {
 export function TrendCard({
   overview,
   words,
+  note,
 }: {
   overview: Overview;
   words: PeriodWords;
+  /** Who the numbers count, said after the legend (`script readers only`). */
+  note?: string;
 }) {
   const [key, setKey] = useState<MetricKey>('visitors');
   // Kept with its labels: a new range keeps this state but not its dates.
@@ -122,6 +125,7 @@ export function TrendCard({
           pointLabel={pointLabel}
           onPick={pick}
           onLeave={() => setPicked(null)}
+          note={note}
         />
       )}
     </>
@@ -136,6 +140,7 @@ function Chart({
   pointLabel,
   onPick,
   onLeave,
+  note,
 }: {
   metric: Metric;
   labels: string[];
@@ -144,6 +149,7 @@ function Chart({
   pointLabel: (i: number) => string;
   onPick: (clientX: number, box: DOMRect) => void;
   onLeave: () => void;
+  note?: string;
 }) {
   const n = labels.length;
   const { top, ticks } = chartScale(
@@ -289,6 +295,7 @@ function Chart({
           />
           {words.before}
         </span>
+        {note && <span className="ml-auto">{note}</span>}
       </p>
     </>
   );

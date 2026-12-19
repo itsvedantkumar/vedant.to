@@ -210,12 +210,17 @@ ORDER BY count() DESC
 LIMIT 1000`;
 }
 
+/**
+ * Page errors, angry clicks and dead clicks. A dead click whose last page
+ * change landed 0 to 100 ms before PostHog stamped it is the page answering
+ * (a control that opens at once), not a dead one, so it is left out.
+ */
 export function problemsSql(range: AnalyticsRange, audience: Audience): string {
   const { cur } = fragments(range, EVENTS);
   return `SELECT
   countIf(event = '$exception'),
   countIf(event = '$rageclick'),
-  countIf(event = '$dead_click')
+  countIf(event = '$dead_click' AND NOT ifNull(dateDiff('millisecond', properties.$dead_click_last_mutation_timestamp, properties.$dead_click_event_timestamp) BETWEEN 0 AND 100, false))
 FROM events
 WHERE event IN ('$exception', '$rageclick', '$dead_click') AND ${cur}${keep(audience)}`;
 }
