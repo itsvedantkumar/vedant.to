@@ -99,7 +99,9 @@ browser's stay is 30 visible seconds. Network: the stored `net_kind`.
   Vercel's edge and the stored network's place (proxycheck). Each was the odd one out for
   some readers; proxycheck once put a Delhi reader 1,765 km away. A city is shown when two
   put the address within 50 km of each other (`PLACE_AGREE_KM`; without a point, the same
-  name in the same country). A city only one names reads `≈ <city>`. When the cities clash,
+  name in the same country). A city only one names reads `≈ <city>`, unless another puts
+  the address in another state or country. An agreed city takes a state or country name
+  from the other database only where their codes agree. When the cities clash,
   the state two agree on reads `<region>, city unknown`, else the country two agree on, else
   `somewhere`; `, <cc>` is added when abroad. On mobile data even an agreed city reads
   `≈ <city>`: it is the carrier's hub. Behind a VPN whose real address the visit found, only
