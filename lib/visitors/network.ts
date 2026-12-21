@@ -14,15 +14,20 @@ export type NetworkKind = 'mobile' | 'line' | 'vpn' | 'data-centre' | 'unknown';
 export type NetworkPlace = {
   city: string | null;
   region: string | null;
+  /** The state's code as proxycheck gives it, e.g. `DL`. */
+  regionCode: string | null;
   country: string | null;
   countryCode: string | null;
+  /** The point, both or neither. */
+  lat: number | null;
+  lon: number | null;
 };
 export type Network = {
   name: string;
   kind: NetworkKind;
   asn: string | null;
   org: string | null;
-  /** Absent on answers cached before places were kept, and when proxycheck gave none. */
+  /** Absent when proxycheck gave none. */
   place?: NetworkPlace;
 };
 
@@ -102,8 +107,12 @@ export function addressHolder(ip: string): string {
   return `${prefix.join(':')}::/64`;
 }
 
-/** One entry per holder: every address of an IPv6 /64 shares its network. */
-const cacheKey = (holder: string) => `visitors:net:${holder}`;
+/**
+ * One entry per holder: every address of an IPv6 /64 shares its network.
+ * `net2`: answers cached under `visitors:net:` hold no place or no point, so
+ * they are not read; they expire by their 30-day TTL.
+ */
+const cacheKey = (holder: string) => `visitors:net2:${holder}`;
 
 const part = z.string().max(NAME_MAX).nullable();
 const cachedSchema = z.object({
@@ -112,7 +121,15 @@ const cachedSchema = z.object({
   asn: z.string().nullable(),
   org: z.string().nullable(),
   place: z
-    .object({ city: part, region: part, country: part, countryCode: part })
+    .object({
+      city: part,
+      region: part,
+      regionCode: part,
+      country: part,
+      countryCode: part,
+      lat: z.number().nullable(),
+      lon: z.number().nullable(),
+    })
     .optional()
     .catch(undefined),
 });
@@ -133,8 +150,11 @@ const entrySchema = z.object({
     .object({
       city_name: capped,
       region_name: capped,
+      region_code: capped,
       country_name: capped,
       country_code: capped,
+      latitude: z.number().min(-90).max(90).nullish().catch(null),
+      longitude: z.number().min(-180).max(180).nullish().catch(null),
     })
     .nullish()
     .catch(null),
@@ -195,11 +215,16 @@ function networkOf(entry: Entry): Network {
   };
   const at = entry.location;
   if (at && (at.city_name || at.region_name || at.country_name || at.country_code)) {
+    const { latitude: lat, longitude: lon } = at;
+    const point = lat != null && lon != null;
     network.place = {
       city: at.city_name ?? null,
       region: at.region_name ?? null,
+      regionCode: at.region_code ?? null,
       country: at.country_name ?? null,
       countryCode: at.country_code ?? null,
+      lat: point ? lat : null,
+      lon: point ? lon : null,
     };
   }
   return network;

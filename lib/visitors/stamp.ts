@@ -51,6 +51,9 @@ const PLACE_KEYS = [
   ['net_region', 'region'],
   ['net_country', 'country'],
   ['net_cc', 'countryCode'],
+  ['net_rc', 'regionCode'],
+  ['net_lat', 'lat'],
+  ['net_lon', 'lon'],
 ] as const;
 
 /** The via labels: written only when a real address replaced a hiding network. */
@@ -202,8 +205,9 @@ export async function stampOf(input: {
     else unset.push('net_org');
     for (const [key, part] of PLACE_KEYS) {
       const value = shown.place?.[part];
-      if (value) set[key] = value;
-      else unset.push(key);
+      // A latitude of 0 is a value.
+      if (value === null || value === undefined || value === '') unset.push(key);
+      else set[key] = String(value);
     }
     if (real) {
       set.via_name = net.name;

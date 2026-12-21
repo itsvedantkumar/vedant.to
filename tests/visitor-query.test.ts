@@ -102,7 +102,7 @@ test('arrivalsSql: first arrival, all visits’ length, and the window’s visit
 });
 
 test('peopleSql: every person’s labels and facts, in PEOPLE_KEYS order', () => {
-  assert.equal(PEOPLE_KEYS.length, 56);
+  assert.equal(PEOPLE_KEYS.length, 60);
   assert.equal(new Set(PEOPLE_KEYS).size, PEOPLE_KEYS.length);
   assert.equal(
     peopleSql(),

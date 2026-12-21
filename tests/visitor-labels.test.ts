@@ -42,6 +42,7 @@ function visitor(over: Partial<Visitor> = {}): Visitor {
     ip: '203.0.113.9',
     city: 'Example City',
     region: null,
+    regionCode: null,
     placeRadiusKm: 20,
     countryCode: 'IN',
     country: 'India',
@@ -367,96 +368,324 @@ const LINE_NET = {
 };
 const onLine = (over: Partial<Visitor>) => visitor({ network: LINE_NET, ...over });
 
-test('place: PostHog’s city counts only within 50 km, and never on mobile data', () => {
-  assert.equal(placeOf(onLine({ placeRadiusKm: 20 })).city, 'Example City');
-  assert.equal(placeOf(onLine({ placeRadiusKm: 50 })).city, 'Example City');
-  assert.equal(placeOf(onLine({ placeRadiusKm: 51 })).city, null);
-  assert.equal(placeOf(onLine({ placeRadiusKm: null })).city, null);
-  assert.equal(
-    placeOf(onLine({ network: null, placeRadiusKm: 20 })).city,
-    'Example City'
-  );
-  assert.equal(placeOf(visitor({ placeRadiusKm: 20 })).city, null);
+const NO_EDGE = visitor().edge;
+const NO_PLACE = {
+  city: null,
+  roughCity: null,
+  region: null,
+  country: null,
+  countryCode: null,
+};
+
+/** The reported case: proxycheck put a Delhi reader in Mangaluru, 1,765 km off. */
+const DELHI = {
+  city: 'New Delhi',
+  region: 'National Capital Territory of Delhi',
+  regionCode: 'DL',
+  country: 'India',
+  countryCode: 'IN',
+  lat: 28.6327,
+  lon: 77.2198,
+  edge: {
+    ...NO_EDGE,
+    city: 'Delhi',
+    region: 'DL',
+    country: 'IN',
+    lat: 28.65195,
+    lon: 77.23149,
+  },
+};
+const MANGALURU = {
+  city: 'Mangaluru',
+  region: 'Karnataka',
+  regionCode: 'KA',
+  country: 'India',
+  countryCode: 'IN',
+  lat: 12.9141,
+  lon: 74.856,
+};
+
+test('place: the city two databases put within 50 km wins over the third', () => {
+  const jio = { name: 'jio', kind: 'mobile' as const, asn: null, org: null };
+  const phone = visitor({ ...DELHI, network: { ...jio, place: MANGALURU } });
+  assert.deepEqual(placeOf(phone), {
+    city: null,
+    roughCity: 'New Delhi',
+    region: 'National Capital Territory of Delhi',
+    country: 'India',
+    countryCode: 'IN',
+  });
+  // On mobile data even an agreed city is the carrier's hub: only roughly there.
+  assert.equal(placeWords(phone, 'IN'), '≈ new delhi');
+  const line = visitor({ ...DELHI, network: { ...LINE_NET, place: MANGALURU } });
+  assert.equal(placeWords(line, 'IN'), 'new delhi');
 });
 
-test('place: proxycheck’s place wins over a conflicting PostHog city', () => {
+test('place: PostHog odd one out, Vercel and proxycheck agree', () => {
   const v = onLine({
-    city: 'Example Far',
-    region: 'Example Far Region',
-    placeRadiusKm: 20,
+    city: 'Shillong',
+    region: 'Meghalaya',
+    regionCode: 'ML',
+    lat: 25.5679,
+    lon: 91.8787,
+    edge: {
+      ...NO_EDGE,
+      city: 'Patna',
+      region: 'BR',
+      country: 'IN',
+      lat: 25.59408,
+      lon: 85.13563,
+    },
     network: {
       ...LINE_NET,
       place: {
-        city: 'Example Near (Industrial Layout)',
-        region: 'Example Near Region',
+        city: 'Patna',
+        region: 'Bihar',
+        regionCode: 'BR',
         country: 'India',
         countryCode: 'IN',
+        lat: 25.59,
+        lon: 85.13,
       },
     },
   });
   assert.deepEqual(placeOf(v), {
-    city: 'Example Near',
+    city: 'Patna',
     roughCity: null,
-    region: 'Example Near Region',
+    region: 'Bihar',
     country: 'India',
     countryCode: 'IN',
   });
-  assert.equal(placeWords(v, 'IN'), 'example near');
 });
 
-test('place: on mobile data even proxycheck’s city is the carrier’s hub, so only the region shows', () => {
-  const v = visitor({
+test('place: cities that clash show the state two agree on, else the country', () => {
+  const haryana = onLine({
+    city: 'Rohtak',
+    region: 'Haryana',
+    regionCode: 'HR',
+    lat: 28.8964,
+    lon: 76.5909,
+    edge: {
+      ...NO_EDGE,
+      city: 'Ambāla',
+      region: 'HR',
+      country: 'IN',
+      lat: 30.36099,
+      lon: 76.79782,
+    },
+  });
+  assert.equal(placeWords(haryana, 'IN'), 'haryana, city unknown');
+
+  const india = onLine({
+    city: 'Example A',
+    region: 'Example Region A',
+    regionCode: 'AA',
+    lat: 10,
+    lon: 70,
+    edge: {
+      ...NO_EDGE,
+      city: 'Example B',
+      region: 'BB',
+      country: 'IN',
+      lat: 12,
+      lon: 72,
+    },
     network: {
-      name: 'jio',
-      kind: 'mobile',
-      asn: null,
-      org: null,
+      ...LINE_NET,
       place: {
-        city: 'Example Hub',
-        region: 'Example Region',
+        city: 'Example C',
+        region: 'Example Region C',
+        regionCode: 'CC',
         country: 'India',
         countryCode: 'IN',
+        lat: 14,
+        lon: 74,
       },
     },
   });
-  assert.equal(placeOf(v).city, null);
-  assert.equal(placeOf(v).roughCity, 'Example Hub');
-  assert.equal(placeWords(v, 'IN'), '≈ example hub');
+  assert.equal(placeWords(india, 'IN'), 'india');
+
+  const apart = onLine({
+    city: 'Example Town',
+    country: 'Germany',
+    countryCode: 'DE',
+    lat: 48,
+    lon: 11,
+    edge: { ...NO_EDGE, city: 'Example Port', country: 'JP', lat: 35, lon: 139 },
+  });
+  assert.deepEqual(placeOf(apart), NO_PLACE);
+  assert.equal(placeWords(apart, 'IN'), 'somewhere');
 });
 
-test('place words: a city held back is shown as roughly there; with none, its region, and says so', () => {
-  const guess = { city: 'Example City', region: 'Example Region' };
-  assert.equal(placeWords(onLine({ ...guess, placeRadiusKm: 20 }), 'IN'), 'example city');
-  assert.equal(
-    placeWords(onLine({ ...guess, placeRadiusKm: 200 }), 'IN'),
-    '≈ example city'
-  );
-  assert.equal(
-    placeWords(onLine({ ...guess, placeRadiusKm: null }), 'IN'),
-    '≈ example city'
-  );
-  assert.equal(
-    placeWords(onLine({ ...guess, city: null, placeRadiusKm: 200 }), 'IN'),
-    'example region, city unknown'
-  );
-  const munich = {
-    city: 'Example Town',
+test('place: an agreed city borrows a state or country name only where the codes agree', () => {
+  // Delhi and Noida are 12 km apart, in two states.
+  const noida = onLine({
+    city: 'Mumbai',
+    region: 'Maharashtra',
+    regionCode: 'MH',
+    lat: 19.07,
+    lon: 72.88,
+    edge: {
+      ...NO_EDGE,
+      city: 'Delhi',
+      region: 'DL',
+      country: 'IN',
+      lat: 28.652,
+      lon: 77.231,
+    },
+    network: {
+      ...LINE_NET,
+      place: {
+        city: 'Noida',
+        region: 'Uttar Pradesh',
+        regionCode: 'UP',
+        country: 'India',
+        countryCode: 'IN',
+        lat: 28.58,
+        lon: 77.33,
+      },
+    },
+  });
+  assert.deepEqual(placeOf(noida), {
+    city: 'Delhi',
+    roughCity: null,
+    region: null,
+    country: 'India',
+    countryCode: 'IN',
+  });
+  // Singapore and Johor Bahru are 21 km apart, in two countries.
+  const border = onLine({
+    city: null,
+    region: null,
+    country: null,
+    countryCode: null,
+    edge: { ...NO_EDGE, city: 'Singapore', country: 'SG', lat: 1.29, lon: 103.85 },
+    network: {
+      ...LINE_NET,
+      place: {
+        city: 'Johor Bahru',
+        region: 'Johor',
+        regionCode: '01',
+        country: 'Malaysia',
+        countryCode: 'MY',
+        lat: 1.46,
+        lon: 103.76,
+      },
+    },
+  });
+  assert.deepEqual(placeOf(border), {
+    city: 'Singapore',
+    roughCity: null,
+    region: null,
+    country: null,
+    countryCode: 'SG',
+  });
+});
+
+test('place: a lone city that another database puts in another state or country is not shown', () => {
+  // Two say Delhi without a city; proxycheck alone says Mangaluru.
+  const state = onLine({
+    city: null,
+    region: 'Delhi',
+    regionCode: 'DL',
+    edge: { ...NO_EDGE, region: 'DL', country: 'IN' },
+    network: { ...LINE_NET, place: MANGALURU },
+  });
+  assert.equal(placeWords(state, 'IN'), 'delhi, city unknown');
+  const abroad = onLine({
+    city: 'Delhi',
+    edge: { ...NO_EDGE, country: 'US' },
+  });
+  assert.equal(placeWords(abroad, 'IN'), 'somewhere');
+  // A database without a country code contradicts nobody.
+  const uncoded = onLine({
+    city: null,
+    region: null,
+    country: null,
+    countryCode: null,
+    edge: { ...NO_EDGE, country: 'IN' },
+    network: {
+      ...LINE_NET,
+      place: {
+        ...MANGALURU,
+        city: 'Delhi',
+        region: null,
+        regionCode: null,
+        countryCode: null,
+      },
+    },
+  });
+  assert.deepEqual(placeOf(uncoded), {
+    city: null,
+    roughCity: 'Delhi',
+    region: null,
+    country: 'India',
+    countryCode: 'IN',
+  });
+});
+
+test('place: a state is shared only within one country; one database alone names its state', () => {
+  const twoCountries = onLine({
+    city: 'Example A',
+    region: 'Example Region A',
+    regionCode: '01',
+    country: 'Germany',
+    countryCode: 'DE',
+    edge: { ...NO_EDGE, city: 'Example B', region: '01', country: 'MY' },
+  });
+  assert.equal(placeWords(twoCountries, 'IN'), 'somewhere');
+  const alone = onLine({
+    city: null,
+    region: 'Example Land',
     countryCode: 'DE',
     country: 'Germany',
-    placeRadiusKm: 500,
-  };
-  assert.equal(
-    placeWords(onLine({ ...munich, region: 'Example Land' }), 'IN'),
-    '≈ example town, de'
-  );
-  assert.equal(
-    placeWords(onLine({ ...munich, city: null, region: 'Example Land' }), 'IN'),
-    'example land, city unknown, de'
-  );
-  assert.equal(
-    placeWords(onLine({ ...munich, city: null, region: null }), 'IN'),
-    'germany'
-  );
+  });
+  assert.equal(placeWords(alone, 'IN'), 'example land, city unknown, de');
+});
+
+test('place words: a city only one database names is roughly there', () => {
+  assert.equal(placeWords(onLine({ placeRadiusKm: 20 }), 'IN'), '≈ example city');
+  // PostHog names only the country, Vercel the city in it.
+  const sweden = onLine({
+    city: null,
+    country: 'Sweden',
+    countryCode: 'SE',
+    edge: { ...NO_EDGE, city: 'Stockholm', region: 'AB', country: 'SE' },
+  });
+  assert.equal(placeWords(sweden, 'IN'), '≈ stockholm, se');
+});
+
+test('place: two points agree up to 50 km apart and not beyond', () => {
+  const at = (lat: number) =>
+    onLine({
+      lat: 0,
+      lon: 0,
+      edge: { ...NO_EDGE, city: 'Example Other', country: 'IN', lat, lon: 0 },
+    });
+  assert.equal(placeOf(at(0.449)).city, 'Example City');
+  assert.equal(placeOf(at(0.46)).city, null);
+});
+
+test('place: without a point, the same city name in the same country agrees', () => {
+  const v = onLine({
+    city: 'example city',
+    lat: 20,
+    lon: 78,
+    edge: { ...NO_EDGE, city: 'Example Far', country: 'IN', lat: 23.6, lon: 78 },
+    network: {
+      ...LINE_NET,
+      place: {
+        city: 'Example City',
+        region: null,
+        regionCode: null,
+        country: 'India',
+        countryCode: 'IN',
+        lat: null,
+        lon: null,
+      },
+    },
+  });
+  assert.equal(placeOf(v).city, 'example city');
 });
 
 test('place: behind a VPN the real address’s place is shown, never the VPN’s', () => {
@@ -469,26 +698,25 @@ test('place: behind a VPN the real address’s place is shown, never the VPN’s
     placeRadiusKm: 10,
     realIp: '198.51.100.20',
     via: vpn,
+    edge: { ...NO_EDGE, city: 'Example Exit', country: 'NL' },
     network: {
       ...LINE_NET,
       place: {
-        city: 'Example Home',
+        city: 'Example Home (Sector 5)',
         region: 'Example Home Region',
+        regionCode: null,
         country: 'India',
         countryCode: 'IN',
+        lat: null,
+        lon: null,
       },
     },
   });
-  assert.equal(placeWords(real, 'IN'), 'example home');
+  // Only proxycheck's word counts, and one database alone is roughly there.
+  assert.equal(placeWords(real, 'IN'), '≈ example home');
   // No place for the real address: PostHog's place is the VPN's, so nothing shows.
   const bare = { ...real, network: LINE_NET };
-  assert.deepEqual(placeOf(bare), {
-    city: null,
-    roughCity: null,
-    region: null,
-    country: null,
-    countryCode: null,
-  });
+  assert.deepEqual(placeOf(bare), NO_PLACE);
   assert.equal(placeWords(bare, 'IN'), 'somewhere');
   assert.equal(realAddressWords(real), 'real address 198.51.100.20');
   assert.equal(realAddressWords(visitor()), null);
@@ -497,11 +725,11 @@ test('place: behind a VPN the real address’s place is shown, never the VPN’s
 test('place words: the country only when it is not the usual one', () => {
   assert.equal(
     placeWords(onLine({ city: 'Example City', countryCode: 'IN' }), 'IN'),
-    'example city'
+    '≈ example city'
   );
   assert.equal(
     placeWords(onLine({ city: 'London', countryCode: 'GB' }), 'IN'),
-    'london, gb'
+    '≈ london, gb'
   );
   assert.equal(placeWords(onLine({ city: null, country: 'Germany' }), 'IN'), 'germany');
   assert.equal(placeWords(onLine({ city: null, country: null }), 'IN'), 'somewhere');

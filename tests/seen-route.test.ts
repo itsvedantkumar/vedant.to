@@ -44,7 +44,7 @@ const VPN: Network = { name: 'mullvad', kind: 'vpn', asn: 'AS39351', org: null }
 
 beforeEach(() => {
   redis = new RouteRedis();
-  redis.store.set(`visitors:net:${IP}`, HOME);
+  redis.store.set(`visitors:net2:${IP}`, HOME);
   setRedis(redis);
   process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
   process.env.VERCEL_ENV = 'production';
@@ -336,8 +336,8 @@ test('only a signed owner mark makes a report yours', async (t) => {
 
 test('behind a VPN, a WebRTC address it names decides the network', async (t) => {
   const sent = capturing(t);
-  redis.store.set(`visitors:net:${IP}`, VPN);
-  redis.store.set('visitors:net:1.1.1.70', HOME);
+  redis.store.set(`visitors:net2:${IP}`, VPN);
+  redis.store.set('visitors:net2:1.1.1.70', HOME);
   await report({ did: 's', ips: ['192.168.1.2', '1.1.1.70'] });
   const [{ properties }] = sent;
   assert.equal(properties.webrtc_ips, '192.168.1.2,1.1.1.70');

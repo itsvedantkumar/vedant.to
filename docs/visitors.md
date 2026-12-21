@@ -95,13 +95,16 @@ browser's stay is 30 visible seconds. Network: the stored `net_kind`.
 - **Range:** it picks who counts (anyone seen in it); the facts about each person are
   all-time. The period before the range is read too, because the headline cards compare
   with it.
-- **Place** (`placeOf`): one place by default, the one the address really tells. The stored
-  network's place (proxycheck) comes first: on a home line where PostHog's GeoIP named a city
-  500 km off with a 20 km radius, proxycheck named the right one. A district in brackets is
-  dropped. Without it, PostHog's GeoIP counts, its city only when its own accuracy radius is
-  50 km or less. On mobile data the city is never shown: both name the carrier's hub. An
-  unknown city reads `<region>, city unknown`, with `, <cc>` when abroad; without a region,
-  the country; else `somewhere`. A visitor's page shows what each database says behind a tap.
+- **Place** (`placeOf`): one place, by vote of three address databases: PostHog's GeoIP,
+  Vercel's edge and the stored network's place (proxycheck). Each was the odd one out for
+  some readers; proxycheck once put a Delhi reader 1,765 km away. A city is shown when two
+  put the address within 50 km of each other (`PLACE_AGREE_KM`; without a point, the same
+  name in the same country). A city only one names reads `≈ <city>`. When the cities clash,
+  the state two agree on reads `<region>, city unknown`, else the country two agree on, else
+  `somewhere`; `, <cc>` is added when abroad. On mobile data even an agreed city reads
+  `≈ <city>`: it is the carrier's hub. Behind a VPN whose real address the visit found, only
+  proxycheck's place for that address counts. A district in brackets is dropped. A
+  visitor's page shows what each database says behind a tap.
 - **Device name** (`deviceWords`), as precise as the browser allows. An iPhone by its screen
   size, every model of that size named (`iphone 16 pro / 17 / 17 pro`): Safari never
   reports the model. A Mac that reports more than one touch point is an iPad. A Mac by its
@@ -143,12 +146,12 @@ visitor id is the not-found page.
   copy. The page holds query answers in memory for 60 seconds only.
 - **Person properties**, one writer each:
 
-  | Writer                                    | Keys                                                                                                                                                                                                                                                         |
-  | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-  | Server stamp, at the visit                | `visitor_kind`, `your_wifi`, `net_ip`, `net_name`, `net_kind`, `net_asn`, `net_org`, `net_city`, `net_region`, `net_country`, `net_cc`, `via_name`, `via_kind`, `real_ip`, `scripted` (reports), `$raw_user_agent`, `accept_language`, `edge_*` (page views) |
-  | Page script                               | device facts (below), `intl_zone`                                                                                                                                                                                                                            |
-  | PostHog                                   | `$os`, `$browser`, `$device_type`, `$screen_*`, `$geoip_*`                                                                                                                                                                                                   |
-  | Admin page, one-way, never read to decide | `visitor_loyalty`, `visitor_reads`, `visitor_depth`, `visitor_source`                                                                                                                                                                                        |
+  | Writer                                    | Keys                                                                                                                                                                                                                                                                                         |
+  | ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | Server stamp, at the visit                | `visitor_kind`, `your_wifi`, `net_ip`, `net_name`, `net_kind`, `net_asn`, `net_org`, `net_city`, `net_region`, `net_country`, `net_cc`, `net_rc`, `net_lat`, `net_lon`, `via_name`, `via_kind`, `real_ip`, `scripted` (reports), `$raw_user_agent`, `accept_language`, `edge_*` (page views) |
+  | Page script                               | device facts (below), `intl_zone`                                                                                                                                                                                                                                                            |
+  | PostHog                                   | `$os`, `$browser`, `$device_type`, `$screen_*`, `$geoip_*`                                                                                                                                                                                                                                   |
+  | Admin page, one-way, never read to decide | `visitor_loyalty`, `visitor_reads`, `visitor_depth`, `visitor_source`                                                                                                                                                                                                                        |
 
   Writes use the public project token, not the personal key. The relabel script removed the
   old `visitor_mine`, `visitor_why` and `visitor_script`.
@@ -181,8 +184,8 @@ visitor id is the not-found page.
   per address. It names no visitor: it labels only its own cookie's person. Claimed
   addresses are looked up only behind a VPN or data centre, two a report; uncached ones at
   most 6 a day per sender and 100 a day in all.
-- **Network lookups:** proxycheck.io, cached in Redis 30 days (`visitors:net:<ip>`, an IPv6
-  address by its /64) with the place it reports. Only public, well-formed addresses are
+- **Network lookups:** proxycheck.io, cached in Redis 30 days (`visitors:net2:<ip>`, an IPv6
+  address by its /64) with the place and point it reports. Only public, well-formed addresses are
   sent. At most 600 a UTC day (a
   Redis counter), which leaves 400 of the free 1,000 a day for the whisper form. The key is
   `PROXYCHECK_API_KEY` ([ops.md](ops.md#secrets)).

@@ -305,16 +305,12 @@ export function realAddressWords(
   return visitor.realIp && visitor.via ? `real address ${visitor.realIp}` : null;
 }
 
-/**
- * PostHog's GeoIP city counts only within this many km. Its own radius is 200
- * to 500 km on Indian mobile data, where its cities matched another database
- * for none of the visitors checked.
- */
-export const CITY_RADIUS_KM = 50;
+/** Two databases agree on a city when their points are this close, in km: a metro area's span. */
+export const PLACE_AGREE_KM = 50;
 
 /**
  * Where a visitor is, as far as it is known: `city` null when it is not.
- * `roughCity` is the city the address names when `city` holds it back.
+ * `roughCity` is the city shown as roughly there when `city` holds it back.
  */
 export type Place = {
   city: string | null;
@@ -326,53 +322,186 @@ export type Place = {
 
 type PlaceSource = Pick<
   Visitor,
-  'city' | 'region' | 'country' | 'countryCode' | 'placeRadiusKm' | 'network'
+  | 'city'
+  | 'region'
+  | 'regionCode'
+  | 'country'
+  | 'countryCode'
+  | 'lat'
+  | 'lon'
+  | 'edge'
+  | 'network'
 > &
   Partial<Pick<Visitor, 'via'>>;
+
+/** One database's word on where an address is. */
+type Guess = {
+  city: string | null;
+  region: string | null;
+  regionCode: string | null;
+  country: string | null;
+  countryCode: string | null;
+  lat: number | null;
+  lon: number | null;
+};
+
+const EARTH_KM = 6371;
+
+/** Great-circle km between two guesses' points; null unless both have one. */
+function kmBetween(a: Guess, b: Guess): number | null {
+  if (a.lat === null || a.lon === null || b.lat === null || b.lon === null) return null;
+  const rad = (deg: number) => (deg * Math.PI) / 180;
+  const h =
+    Math.sin(rad(b.lat - a.lat) / 2) ** 2 +
+    Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(rad(b.lon - a.lon) / 2) ** 2;
+  return 2 * EARTH_KM * Math.asin(Math.sqrt(h));
+}
+
+const same = (a: string | null, b: string | null): boolean =>
+  a !== null && b !== null && a.trim().toLowerCase() === b.trim().toLowerCase();
+
+/** Points within PLACE_AGREE_KM; where either has no point, the same name in the same country. */
+function sameCity(a: Guess, b: Guess): boolean {
+  if (a.city === null || b.city === null) return false;
+  const km = kmBetween(a, b);
+  return km !== null
+    ? km <= PLACE_AGREE_KM
+    : same(a.city, b.city) && same(a.countryCode, b.countryCode);
+}
+/** Both name a code and the codes differ. */
+const clash = (a: string | null, b: string | null): boolean =>
+  a !== null && b !== null && !same(a, b);
+/** One puts the address in another country or state than the other. */
+const contradicts = (a: Guess, b: Guess): boolean =>
+  clash(a.countryCode, b.countryCode) || clash(a.regionCode, b.regionCode);
+const sameCountry = (a: Guess, b: Guess) => same(a.countryCode, b.countryCode);
+const sameRegion = (a: Guess, b: Guess) =>
+  same(a.regionCode, b.regionCode) && sameCountry(a, b);
 
 /** proxycheck's district in brackets dropped: `Example City (Industrial Layout)` → `Example City`. */
 const cityName = (city: string | null): string | null =>
   city?.replace(/\s*\(.*\)\s*$/, '').trim() || null;
 
 /**
- * The place a visitor is shown at. proxycheck's place for the latest address
- * when it has one (it named the right city where PostHog's GeoIP named another
- * 500 km away); else PostHog's, its city only within `CITY_RADIUS_KM`. On
- * mobile data the city is never known: both name the carrier's hub. Behind a
- * VPN whose real address the visit found (`via`), PostHog's place is the
- * VPN's, so only proxycheck's place for the real address counts.
+ * What each database says, in the order a name is taken from: PostHog's GeoIP,
+ * Vercel's edge, proxycheck. Behind a VPN whose real address the visit found
+ * (`via`), PostHog's and Vercel's are the VPN's, so only proxycheck's (the
+ * real address's) counts. A database that names nothing is left out.
+ */
+function guessesOf(v: PlaceSource): Guess[] {
+  const at = v.network?.place;
+  const proxycheck: Guess | null = at
+    ? {
+        city: cityName(at.city),
+        region: at.region,
+        regionCode: at.regionCode,
+        country: at.country,
+        countryCode: at.countryCode,
+        lat: at.lat,
+        lon: at.lon,
+      }
+    : null;
+  const all: (Guess | null)[] = v.via
+    ? [proxycheck]
+    : [
+        {
+          city: v.city,
+          region: v.region,
+          regionCode: v.regionCode,
+          country: v.country,
+          countryCode: v.countryCode,
+          lat: v.lat,
+          lon: v.lon,
+        },
+        {
+          city: v.edge.city,
+          region: null,
+          regionCode: v.edge.region,
+          country: null,
+          countryCode: v.edge.country,
+          lat: v.edge.lat,
+          lon: v.edge.lon,
+        },
+        proxycheck,
+      ];
+  return all.filter(
+    (g): g is Guess =>
+      g !== null &&
+      (g.city ?? g.region ?? g.regionCode ?? g.country ?? g.countryCode) !== null
+  );
+}
+
+/**
+ * The place a visitor is shown at, by vote of PostHog's GeoIP, Vercel's edge
+ * and proxycheck (each was the odd one out for some readers; proxycheck once
+ * put a Delhi reader 1,765 km away):
+ * 1. Two put the address in the same city (`sameCity`): the city is known,
+ *    though on mobile data only roughly, since there each names the carrier's hub.
+ * 2. Only one names a city, and none puts the address in another country or
+ *    state: roughly that city.
+ * 3. Cities clash: the state two agree on, else the country two agree on.
+ * 4. A single database without a city: what it does name.
  */
 export function placeOf(visitor: PlaceSource): Place {
-  const mobile = visitor.network?.kind === 'mobile';
-  const at = visitor.network?.place;
-  if (at) {
-    const city = cityName(at.city);
-    return {
-      city: mobile ? null : city,
-      roughCity: mobile ? city : null,
-      region: at.region,
-      country: at.country,
-      countryCode: at.countryCode,
-    };
-  }
-  if (visitor.via) {
-    return {
-      city: null,
-      roughCity: null,
-      region: null,
-      country: null,
-      countryCode: null,
-    };
-  }
-  const radius = visitor.placeRadiusKm;
-  const near = radius !== null && radius <= CITY_RADIUS_KM && !mobile;
-  return {
-    city: near ? visitor.city : null,
-    roughCity: near ? null : visitor.city,
-    region: visitor.region,
-    country: visitor.country,
-    countryCode: visitor.countryCode,
+  const guesses = guessesOf(visitor);
+  const none: Place = {
+    city: null,
+    roughCity: null,
+    region: null,
+    country: null,
+    countryCode: null,
   };
+  const pairs: [Guess, Guess][] = [];
+  for (let i = 0; i < guesses.length; i++)
+    for (let j = i + 1; j < guesses.length; j++) pairs.push([guesses[i], guesses[j]]);
+  // `a`'s country, else `b`'s; a name from `b` only where it fits the code.
+  const country = (a: Guess, b?: Guess) => {
+    const countryCode = a.countryCode ?? b?.countryCode ?? null;
+    const named = b && same(countryCode, b.countryCode) ? b.country : null;
+    return { country: a.country ?? named, countryCode };
+  };
+
+  const agreed = pairs.find(([a, b]) => sameCity(a, b));
+  if (agreed) {
+    const [a, b] = agreed;
+    const mobile = visitor.network?.kind === 'mobile';
+    return {
+      city: mobile ? null : a.city,
+      roughCity: mobile ? a.city : null,
+      region: a.region ?? (contradicts(a, b) ? null : b.region),
+      ...country(a, b),
+    };
+  }
+  const cities = guesses.filter((g) => g.city !== null);
+  if (cities.length === 1) {
+    const [lone] = cities;
+    const others = guesses.filter((g) => g !== lone);
+    if (!others.some((g) => contradicts(g, lone))) {
+      return {
+        ...none,
+        roughCity: lone.city,
+        region: lone.region,
+        ...country(
+          lone,
+          others.find((g) => g.countryCode !== null)
+        ),
+      };
+    }
+  }
+  const region = pairs.find(([a, b]) => sameRegion(a, b));
+  if (region) {
+    return {
+      ...none,
+      region: region[0].region ?? region[1].region,
+      ...country(...region),
+    };
+  }
+  const nation = pairs.find(([a, b]) => sameCountry(a, b));
+  if (nation) return { ...none, ...country(...nation) };
+  if (guesses.length === 1) {
+    return { ...none, region: guesses[0].region, ...country(guesses[0]) };
+  }
+  return none;
 }
 
 /** The most common country code among the rows: the one a place need not name. */

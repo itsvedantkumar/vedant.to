@@ -161,7 +161,7 @@ test('maps the five network shapes, first matching rule wins', async (t) => {
 test('results are cached for 30 days and a cache hit asks nothing', async (t) => {
   const { urls } = mockProxycheck(t);
   await lookupNetworks([LINE]);
-  assert.deepEqual(fake.sets, [{ key: `visitors:net:${LINE}`, ex: 2_592_000 }]);
+  assert.deepEqual(fake.sets, [{ key: `visitors:net2:${LINE}`, ex: 2_592_000 }]);
   const again = await lookupNetworks([LINE, LINE]);
   assert.equal(urls.length, 1);
   assert.equal(again.get(LINE)?.name, 'excitel');
@@ -242,7 +242,7 @@ test('a denied answer returns the cached part only, and the log holds no key or 
   t.mock.method(console, 'error', (...args: unknown[]) =>
     errors.push(args.map(String).join(' '))
   );
-  fake.store.set(`visitors:net:${LINE}`, {
+  fake.store.set(`visitors:net2:${LINE}`, {
     name: 'excitel',
     kind: 'line',
     asn: null,
@@ -387,16 +387,19 @@ test('the place proxycheck reports is kept with the network and cached with it',
   const place = {
     city: 'Example City',
     region: 'Example Region',
+    regionCode: 'XX',
     country: 'India',
     countryCode: 'IN',
+    lat: 0,
+    lon: 0,
   };
   assert.deepEqual((await lookupNetworks([PHONE])).get(PHONE)?.place, place);
   assert.deepEqual((await lookupNetworks([PHONE])).get(PHONE)?.place, place);
   assert.equal(urls.length, 1);
 });
 
-test('a cached network from before places were kept is still used, without one', async (t) => {
-  const { urls } = mockProxycheck(t);
+test('an answer cached under the old key is not read: it holds no point', async (t) => {
+  const { asked } = mockProxycheck(t);
   fake.store.set(`visitors:net:${LINE}`, {
     name: 'excitel',
     kind: 'line',
@@ -404,9 +407,38 @@ test('a cached network from before places were kept is still used, without one',
     org: null,
   });
   const got = (await lookupNetworks([LINE])).get(LINE);
-  assert.equal(urls.length, 0);
+  assert.deepEqual(asked, [[LINE]]);
   assert.equal(got?.name, 'excitel');
-  assert.equal(got?.place, undefined);
+  assert.deepEqual(fake.sets, [{ key: `visitors:net2:${LINE}`, ex: 2_592_000 }]);
+  assert.equal(fake.store.get(`visitors:net:spent:${today()}`), 1);
+});
+
+/** proxycheck's answer for LINE with its `location` changed by `over`. */
+const placed = (over: Record<string, unknown>) => () =>
+  Response.json({
+    status: 'ok',
+    [LINE]: {
+      ...ENTRIES[LINE],
+      location: { ...location('Example City', 'Example Region'), ...over },
+    },
+  });
+
+test('a point out of range or not a number is dropped with its other half', async (t) => {
+  for (const over of [{ latitude: 123 }, { latitude: 'x' }, { longitude: -181 }]) {
+    t.mock.restoreAll();
+    setRedis((fake = new VisitorRedis()));
+    mockProxycheck(t, placed(over));
+    const place = (await lookupNetworks([LINE])).get(LINE)?.place;
+    assert.equal(place?.city, 'Example City', JSON.stringify(over));
+    assert.equal(place?.lat, null, JSON.stringify(over));
+    assert.equal(place?.lon, null, JSON.stringify(over));
+  }
+});
+
+test('a hostile region code from proxycheck is capped at 60 characters', async (t) => {
+  mockProxycheck(t, placed({ region_code: `<b>${'x'.repeat(200)}` }));
+  const place = (await lookupNetworks([LINE])).get(LINE)?.place;
+  assert.equal(place?.regionCode?.length, 60);
 });
 
 test('a hostile city from proxycheck is capped at 60 characters', async (t) => {
@@ -435,7 +467,7 @@ test('an IPv6 /64 is one network: looked up, cached and counted once', async (t)
   assert.equal(got.get('2606:4700:10:20::1')?.kind, 'line');
   assert.equal(got.get('2606:4700:0010:0020:0:0:0:2')?.kind, 'line');
   assert.deepEqual(fake.sets, [
-    { key: 'visitors:net:2606:4700:10:20::/64', ex: 2_592_000 },
+    { key: 'visitors:net2:2606:4700:10:20::/64', ex: 2_592_000 },
   ]);
   assert.equal(fake.store.get(`visitors:net:spent:${today()}`), 1);
 
@@ -448,7 +480,7 @@ test('an IPv6 /64 is one network: looked up, cached and counted once', async (t)
 
 test('an allowance is asked only for misses, with their number; refused, the cached part stays', async (t) => {
   const { asked } = mockProxycheck(t);
-  fake.store.set(`visitors:net:${LINE}`, {
+  fake.store.set(`visitors:net2:${LINE}`, {
     name: 'excitel',
     kind: 'line',
     asn: null,

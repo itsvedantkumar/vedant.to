@@ -265,7 +265,7 @@ test('absent edge headers are left out, and a direct visit says so', async (t) =
 /** A Redis for the cap, the network cache and the owner's addresses. */
 function visitRedis(networks: Record<string, unknown>, owners: string[] = []) {
   const store = new Map<string, unknown>(
-    Object.entries(networks).map(([ip, network]) => [`visitors:net:${ip}`, network])
+    Object.entries(networks).map(([ip, network]) => [`visitors:net2:${ip}`, network])
   );
   for (const ip of owners) store.set(`visitors:owner-line:${ip}`, 1);
   return {
@@ -293,7 +293,15 @@ const LINE = {
   kind: 'line',
   asn: 'AS9498',
   org: null,
-  place: { city: 'Delhi', region: 'Delhi', country: 'India', countryCode: 'IN' },
+  place: {
+    city: 'Delhi',
+    region: 'Delhi',
+    regionCode: 'DL',
+    country: 'India',
+    countryCode: 'IN',
+    lat: 28.6519,
+    lon: 77.2315,
+  },
 };
 
 test('a page view of a browser without the page script carries its labels', async (t) => {
@@ -320,6 +328,9 @@ test('a page view of a browser without the page script carries its labels', asyn
     net_region: 'Delhi',
     net_country: 'India',
     net_cc: 'IN',
+    net_rc: 'DL',
+    net_lat: '28.6519',
+    net_lon: '77.2315',
   });
   assert.deepEqual(properties.$unset, ['net_org', 'via_name', 'via_kind', 'real_ip']);
 });
@@ -434,6 +445,9 @@ test('a report becomes one visitor_report with the stamp and the addresses it na
         net_region: 'Delhi',
         net_country: 'India',
         net_cc: 'IN',
+        net_rc: 'DL',
+        net_lat: '28.6519',
+        net_lon: '77.2315',
         scripted: true,
       },
       $unset: ['net_org', 'via_name', 'via_kind', 'real_ip'],
