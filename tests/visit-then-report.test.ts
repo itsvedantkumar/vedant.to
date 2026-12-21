@@ -36,7 +36,7 @@ class RouteRedis extends VisitorRedis {
 
 beforeEach(() => {
   const redis = new RouteRedis();
-  redis.store.set(`visitors:net:${IP}`, HOME);
+  redis.store.set(`visitors:net2:${IP}`, HOME);
   setRedis(redis);
   process.env.NEXT_PUBLIC_POSTHOG_KEY = 'phc_visit_then_report_token';
   process.env.VERCEL_ENV = 'production';

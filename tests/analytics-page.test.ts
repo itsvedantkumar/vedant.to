@@ -818,13 +818,15 @@ test('a reader on an address the owner used is tagged your wifi, in the owner’
   assert.ok(cardText(html, 'people who visited').includes('visitors3'));
 });
 
-test('where they are names only cities known within 50 km', async (t) => {
+test('where they are names only cities two sources agree on', async (t) => {
   connect();
+  const near = { edge_city: 'Example Near', edge_country: 'IN' };
   const people: Who[] = [
-    { id: 'p1', last: ago(1), city: 'Example Near' },
-    { id: 'p2', last: ago(2), city: 'Example Near' },
-    { id: 'p3', last: ago(3), city: 'Example Wide', radius: 200 },
-    { id: 'p4', last: ago(4), city: 'Example Bare', radius: null },
+    { id: 'p1', last: ago(1), city: 'Example Near', extra: near },
+    { id: 'p2', last: ago(2), city: 'Example Near', extra: near },
+    // One source alone, then two that clash.
+    { id: 'p3', last: ago(3), city: 'Example Wide' },
+    { id: 'p4', last: ago(4), city: 'Example Bare', extra: near },
   ];
   mockPostHog(t, new Map(readAnswers('30d', { people })));
   const text = textOf(await render('30d'));

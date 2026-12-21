@@ -200,8 +200,8 @@ function proxycheckPlace(address: string | null, network: Network | null) {
     region: at.region,
     country: at.country ?? at.countryCode,
     postal: null,
-    lat: null,
-    lon: null,
+    lat: at.lat,
+    lon: at.lon,
     radiusKm: null,
   });
 }

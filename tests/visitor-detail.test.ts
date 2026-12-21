@@ -77,6 +77,9 @@ const PERSON: Record<string, unknown> = {
   net_region: 'Example Home Region',
   net_country: 'India',
   net_cc: 'IN',
+  net_rc: 'XX',
+  net_lat: '12.9716',
+  net_lon: '77.5946',
   via_name: 'example vpn',
   via_kind: 'vpn',
   real_ip: HOME,
@@ -294,10 +297,10 @@ test('visitorDetail: who they are, every property, each source’s place and eac
       region: 'Example Home Region',
       country: 'India',
       postal: null,
-      lat: null,
-      lon: null,
+      lat: 12.9716,
+      lon: 77.5946,
       radiusKm: null,
-      osm: null,
+      osm: 'https://www.openstreetmap.org/?mlat=12.9716&mlon=77.5946#map=11/12.9716/77.5946',
     },
     {
       source: 'vercel',
@@ -374,7 +377,10 @@ test('visitorDetail: who they are, every property, each source’s place and eac
     'net_country',
     'net_ip',
     'net_kind',
+    'net_lat',
+    'net_lon',
     'net_name',
+    'net_rc',
     'net_region',
     'webrtc_ips',
   ]);
@@ -392,6 +398,15 @@ test('visitorDetail: who they are, every property, each source’s place and eac
     got.visits.map((v) => [v.sessionId, v.webrtcIps]),
     [['s1', [RELAY, HOME]]]
   );
+});
+
+test('visitorDetail: a forged point on the person makes no map link', async (t) => {
+  mockServices(t, answers({ ...PERSON, net_lat: 'javascript:alert(1)' }));
+  const got = await visitorDetail(ENV, ID, '30d');
+  const proxycheck = got?.places.find((p) => p.source === 'proxycheck');
+  assert.equal(proxycheck?.city, 'Example Home');
+  assert.equal(proxycheck?.lat, null);
+  assert.equal(proxycheck?.osm, null);
 });
 
 test('visitorDetail: an unknown id is null', async (t) => {

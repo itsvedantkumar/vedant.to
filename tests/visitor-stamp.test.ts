@@ -45,7 +45,15 @@ const HOME: Network = {
   kind: 'line',
   asn: 'AS24309',
   org: 'atria',
-  place: { city: 'Bengaluru', region: 'Karnataka', country: 'India', countryCode: 'IN' },
+  place: {
+    city: 'Bengaluru',
+    region: 'Karnataka',
+    regionCode: 'KA',
+    country: 'India',
+    countryCode: 'IN',
+    lat: 12.9716,
+    lon: 77.5946,
+  },
 };
 const PHONE: Network = { name: 'jio', kind: 'mobile', asn: null, org: null };
 const VPN: Network = {
@@ -53,7 +61,15 @@ const VPN: Network = {
   kind: 'vpn',
   asn: 'AS39351',
   org: null,
-  place: { city: 'Frankfurt', region: null, country: 'Germany', countryCode: 'DE' },
+  place: {
+    city: 'Frankfurt',
+    region: null,
+    regionCode: null,
+    country: 'Germany',
+    countryCode: 'DE',
+    lat: null,
+    lon: null,
+  },
 };
 const CLOUD: Network = {
   name: 'hetzner',
@@ -64,7 +80,7 @@ const CLOUD: Network = {
 
 /** Puts `network` in the network cache for `ip`, as an earlier lookup would have. */
 function known(ip: string, network: Network): void {
-  redis.store.set(`visitors:net:${ip}`, network);
+  redis.store.set(`visitors:net2:${ip}`, network);
 }
 
 /** Request headers from the platform for a visitor at `ip`. */
@@ -111,6 +127,9 @@ test('a reader on a home line: kind, network and place written, no via', async (
     net_region: 'Karnataka',
     net_country: 'India',
     net_cc: 'IN',
+    net_rc: 'KA',
+    net_lat: '12.9716',
+    net_lon: '77.5946',
   });
   assert.deepEqual(stamp.unset, ['via_name', 'via_kind', 'real_ip']);
 });
@@ -139,6 +158,9 @@ test('one page and nothing else is a quick look; what a network lacks is unset',
     'net_region',
     'net_country',
     'net_cc',
+    'net_rc',
+    'net_lat',
+    'net_lon',
     'via_name',
     'via_kind',
     'real_ip',
@@ -275,12 +297,15 @@ test('behind a VPN, the first real-looking WebRTC address decides the network', 
     net_region: 'Karnataka',
     net_country: 'India',
     net_cc: 'IN',
+    net_rc: 'KA',
+    net_lat: '12.9716',
+    net_lon: '77.5946',
     via_name: 'mullvad',
     via_kind: 'vpn',
     real_ip: '1.1.1.22',
   });
   assert.deepEqual(stamp.unset, []);
-  assert.equal(redis.keys.includes('visitors:net:1.1.1.23'), false);
+  assert.equal(redis.keys.includes('visitors:net2:1.1.1.23'), false);
   // Every claimed address was cached: no budget spent.
   assert.deepEqual(
     redis.keys.filter((k) => k.startsWith('visitors:net:real')),
@@ -383,7 +408,7 @@ test('claimed addresses are not looked up for a visitor on an open network', asy
     realIps: ['1.1.1.31'],
   });
   assert.equal(stamp.set.net_kind, 'line');
-  assert.equal(redis.keys.includes('visitors:net:1.1.1.31'), false);
+  assert.equal(redis.keys.includes('visitors:net2:1.1.1.31'), false);
   assert.equal(redis.store.has(`visitors:net:real:${DAY()}`), false);
 });
 

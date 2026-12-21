@@ -103,6 +103,9 @@ const READER = {
   net_region: 'Example Region',
   net_country: 'India',
   net_cc: 'IN',
+  net_rc: 'KA',
+  net_lat: '12.9716',
+  net_lon: '77.5946',
   via_name: 'example vpn',
   via_kind: 'vpn',
   real_ip: '1.1.1.1',
@@ -114,6 +117,7 @@ const READER = {
   $screen_width: 1470,
   $screen_height: 956,
   $geoip_city_name: 'Example Exit',
+  $geoip_subdivision_1_code: 'DL',
   $geoip_accuracy_radius: 20,
   $geoip_latitude: 52.37,
   edge_city: 'Example Edge City',
@@ -183,8 +187,11 @@ test('readVisitors: the three queries joined by id, labels read as stored', asyn
     place: {
       city: 'Example Home',
       region: 'Example Region',
+      regionCode: 'KA',
       country: 'India',
       countryCode: 'IN',
+      lat: 12.9716,
+      lon: 77.5946,
     },
   });
   assert.deepEqual(v.via, { name: 'example vpn', kind: 'vpn', asn: null, org: null });
@@ -192,6 +199,7 @@ test('readVisitors: the three queries joined by id, labels read as stored', asyn
   // WebRTC's public addresses other than the one seen; private ones never.
   assert.deepEqual(v.realIps, ['1.1.1.1']);
   assert.equal(v.city, 'Example Exit');
+  assert.equal(v.regionCode, 'DL');
   assert.equal(v.placeRadiusKm, 20);
   assert.deepEqual(v.edge, {
     city: 'Example Edge City',
@@ -279,6 +287,13 @@ test('visitorOf: a reader the script never reported is counted from the server',
   // A browser that reported (`scripted`) ran the script, though no event of it arrived.
   assert.equal(visitorOf({ ...props, scripted: 'true' }, row, undefined).script, 'ran');
   assert.equal(visitorOf({ ...props, scripted: true }, row, undefined).script, 'ran');
+});
+
+test('visitorOf: a forged point on the person is no number, so no point', () => {
+  const props = { ...READER, net_lat: 'javascript:alert(1)' };
+  const v = visitorOf(props, activityRow('a'), undefined);
+  assert.equal(v.network?.place?.city, 'Example Home');
+  assert.equal(v.network?.place?.lat, null);
 });
 
 test('visitorOf: a kind PostHog holds that is not one of the four reads as unlabelled', () => {

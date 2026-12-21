@@ -121,7 +121,9 @@ type Who = {
   lat?: number | null;
   lon?: number | null;
   /** Where Vercel's edge put the latest server page view. */
-  edge?: { city: string; region: string; postal: string; lat: string; lon: string };
+  edge?: Partial<
+    Record<'city' | 'region' | 'country' | 'postal' | 'lat' | 'lon', string>
+  >;
   /** The latest server page view's user agent. */
   ua?: string | null;
   /** The earliest server page view; by default 1 Nov when the server saw any. */
@@ -221,6 +223,7 @@ function propsOf(w: Who): Record<string, unknown> {
     $geoip_longitude: w.lon,
     edge_city: w.edge?.city,
     edge_region: w.edge?.region,
+    edge_country: w.edge?.country,
     edge_postal: w.edge?.postal,
     edge_lat: w.edge?.lat,
     edge_lon: w.edge?.lon,
@@ -293,6 +296,8 @@ const OWNER: Who = {
   kind: 'you',
   ip: HOME,
   os: 'Mac OS X',
+  // Vercel agrees with PostHog: the city is known.
+  edge: { city: 'Example City', country: 'IN' },
   last: '2026-12-19T01:00:00.000000+05:30',
 };
 const READER: Who = {
@@ -308,6 +313,8 @@ const READER: Who = {
   read: { path: '/blog/hello', seconds: 95, depth: 0.95 },
   channel: 'Organic Search',
   site: 'www.example.com',
+  // Vercel agrees with proxycheck, not PostHog.
+  edge: { city: 'Example Hub', country: 'IN' },
 };
 const ABROAD: Who = {
   id: 'abroad',
@@ -533,8 +540,9 @@ test('list: readers only, newest first, each row saying who, where, how and what
     ),
     text
   );
-  // Abroad: the country is named, the relay is named without its kind.
-  assert.ok(text.includes('iphone · example town, us'));
+  // Abroad: the country is named, the relay is named without its kind. Only
+  // PostHog names a city: roughly there.
+  assert.ok(text.includes('iphone · ≈ example town, us'));
   assert.ok(
     text.includes('icloud private relay · social.example.com · 1 visit · 2 pages')
   );
@@ -1133,13 +1141,14 @@ test('visitor: place, device, network and arrival first, then where, who owns th
   const text = textOf(html);
 
   // Name and id, under the title.
-  assert.ok(html.includes('>android phone (pixel 9) · ≈ example hub</h1>'), 'title');
+  // PostHog's and Vercel's points are 1 km apart: their city, roughly, on mobile data.
+  assert.ok(html.includes('>android phone (pixel 9) · ≈ example city</h1>'), 'title');
   assert.ok(text.includes(`${visitorName(ID)} · ${ID}`), 'name and id');
   assert.ok(text.includes('came back'), 'tag');
 
   const known = cardText(html, 'what we know');
   const facts: [string, string][] = [
-    ['place', '≈ example hub, example region, india'],
+    ['place', '≈ example city, example region, india'],
     ['device', 'android phone (pixel 9) · android 16 · chrome 158'],
     ['network', 'example mobile · mobile data · AS64501'],
     ['first seen', '3 dec, came in direct'],
@@ -1331,11 +1340,17 @@ test('visitor: behind a VPN the real address shows, and its owner is marked real
   assert.ok(!owner.includes(RELAY), owner);
 });
 
-test('visitor: proxycheck’s place wins over a conflicting PostHog city; each source is listed', async (t) => {
+test('visitor: the city two sources agree on wins over a third; each source is listed', async (t) => {
   connect();
   mockServices(
     t,
-    visitorAnswers({ ...READER, ip: TOWN, type: 'Desktop', os: 'Windows' })
+    visitorAnswers({
+      ...READER,
+      ip: TOWN,
+      type: 'Desktop',
+      os: 'Windows',
+      edge: { city: 'Example Near', country: 'IN' },
+    })
   );
   const html = await renderVisitor(ID);
   assert.ok(html.includes('>windows pc · example near</h1>'), 'title');
@@ -1353,23 +1368,21 @@ test('visitor: proxycheck’s place wins over a conflicting PostHog city; each s
   );
 });
 
-test('visitor: without proxycheck’s place, PostHog’s city counts only within 50 km', async (t) => {
-  const line: Who = { ...READER, ip: HOME, type: 'Desktop', os: 'Windows' };
-  for (const [radius, place] of [
-    [20, 'example city, example region, india'],
-    [200, '≈ example city, example region, india'],
-    [null, '≈ example city, example region, india'],
+test('visitor: a city two sources name is known; one only one names is roughly there', async (t) => {
+  const line: Who = { ...READER, ip: HOME, type: 'Desktop', os: 'Windows', edge: {} };
+  for (const [edge, place] of [
+    [{ city: 'Example City', country: 'IN' }, 'example city, example region, india'],
+    [{}, '≈ example city, example region, india'],
   ] as const) {
     connect();
-    mockServices(t, visitorAnswers({ ...line, radius }));
+    mockServices(t, visitorAnswers({ ...line, edge }));
     const html = await renderVisitor(ID);
     assert.ok(
       cardText(html, 'what we know').includes(`place${place}`),
-      `radius ${radius}`
+      JSON.stringify(edge)
     );
     const places = cardText(html, 'where the address points');
     assert.ok(places.includes('example city, example region, india'), places);
-    assert.equal(places.includes('within'), radius !== null, places);
     assert.ok(!places.includes('proxycheck'), places);
     t.mock.restoreAll();
   }
@@ -1473,7 +1486,7 @@ test('visitor: an automated visitor says so, with no reason line', async (t) => 
   const head = textOf(html.slice(0, html.indexOf('>what we know</h2>')));
   assert.equal(
     head.slice(0, head.lastIndexOf(ID) + ID.length),
-    `windows pc · example cityautomated${visitorName(ID)} · ${ID}`
+    `windows pc · ≈ example cityautomated${visitorName(ID)} · ${ID}`
   );
 });
 

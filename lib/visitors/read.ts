@@ -124,6 +124,7 @@ export type Visitor = {
   /** PostHog's GeoIP guess; `placeOf` (lib/visitors/labels.ts) decides what is shown. */
   city: string | null;
   region: string | null;
+  regionCode: string | null;
   countryCode: string | null;
   country: string | null;
   /** How far off GeoIP says its guess may be, in km; null when it did not say. */
@@ -420,6 +421,7 @@ export function visitorOf(
     ip,
     city: p('$geoip_city_name'),
     region: p('$geoip_subdivision_1_name'),
+    regionCode: p('$geoip_subdivision_1_code'),
     countryCode: p('$geoip_country_code'),
     country: p('$geoip_country_name'),
     placeRadiusKm: numberOrNull(props.$geoip_accuracy_radius),
@@ -450,13 +452,20 @@ export function visitorOf(
     network: networkOf(p('net_name'), p('net_kind'), {
       asn: p('net_asn'),
       org: p('net_org'),
-      ...((p('net_city') ?? p('net_region') ?? p('net_country') ?? p('net_cc'))
+      ...((p('net_city') ??
+      p('net_region') ??
+      p('net_rc') ??
+      p('net_country') ??
+      p('net_cc'))
         ? {
             place: {
               city: p('net_city'),
               region: p('net_region'),
+              regionCode: p('net_rc'),
               country: p('net_country'),
               countryCode: p('net_cc'),
+              lat: numberOrNull(props.net_lat),
+              lon: numberOrNull(props.net_lon),
             },
           }
         : {}),
