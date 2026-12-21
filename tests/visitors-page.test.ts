@@ -1370,12 +1370,13 @@ test('visitor: the city two sources agree on wins over a third; each source is l
 
 test('visitor: a city two sources name is known; one only one names is roughly there', async (t) => {
   const line: Who = { ...READER, ip: HOME, type: 'Desktop', os: 'Windows', edge: {} };
-  for (const [edge, place] of [
-    [{ city: 'Example City', country: 'IN' }, 'example city, example region, india'],
-    [{}, '≈ example city, example region, india'],
+  for (const [edge, radius, place] of [
+    [{ city: 'Example City', country: 'IN' }, 20, 'example city, example region, india'],
+    [{}, 20, '≈ example city, example region, india'],
+    [{}, null, '≈ example city, example region, india'],
   ] as const) {
     connect();
-    mockServices(t, visitorAnswers({ ...line, edge }));
+    mockServices(t, visitorAnswers({ ...line, edge, radius }));
     const html = await renderVisitor(ID);
     assert.ok(
       cardText(html, 'what we know').includes(`place${place}`),
@@ -1383,6 +1384,8 @@ test('visitor: a city two sources name is known; one only one names is roughly t
     );
     const places = cardText(html, 'where the address points');
     assert.ok(places.includes('example city, example region, india'), places);
+    // PostHog's radius is shown under its source only when it gave one.
+    assert.equal(places.includes('within'), radius !== null, places);
     assert.ok(!places.includes('proxycheck'), places);
     t.mock.restoreAll();
   }

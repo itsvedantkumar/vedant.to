@@ -517,6 +517,132 @@ test('place: cities that clash show the state two agree on, else the country', (
   assert.equal(placeWords(apart, 'IN'), 'somewhere');
 });
 
+test('place: an agreed city borrows a state or country name only where the codes agree', () => {
+  // Delhi and Noida are 12 km apart, in two states.
+  const noida = onLine({
+    city: 'Mumbai',
+    region: 'Maharashtra',
+    regionCode: 'MH',
+    lat: 19.07,
+    lon: 72.88,
+    edge: {
+      ...NO_EDGE,
+      city: 'Delhi',
+      region: 'DL',
+      country: 'IN',
+      lat: 28.652,
+      lon: 77.231,
+    },
+    network: {
+      ...LINE_NET,
+      place: {
+        city: 'Noida',
+        region: 'Uttar Pradesh',
+        regionCode: 'UP',
+        country: 'India',
+        countryCode: 'IN',
+        lat: 28.58,
+        lon: 77.33,
+      },
+    },
+  });
+  assert.deepEqual(placeOf(noida), {
+    city: 'Delhi',
+    roughCity: null,
+    region: null,
+    country: 'India',
+    countryCode: 'IN',
+  });
+  // Singapore and Johor Bahru are 21 km apart, in two countries.
+  const border = onLine({
+    city: null,
+    region: null,
+    country: null,
+    countryCode: null,
+    edge: { ...NO_EDGE, city: 'Singapore', country: 'SG', lat: 1.29, lon: 103.85 },
+    network: {
+      ...LINE_NET,
+      place: {
+        city: 'Johor Bahru',
+        region: 'Johor',
+        regionCode: '01',
+        country: 'Malaysia',
+        countryCode: 'MY',
+        lat: 1.46,
+        lon: 103.76,
+      },
+    },
+  });
+  assert.deepEqual(placeOf(border), {
+    city: 'Singapore',
+    roughCity: null,
+    region: null,
+    country: null,
+    countryCode: 'SG',
+  });
+});
+
+test('place: a lone city that another database puts in another state or country is not shown', () => {
+  // Two say Delhi without a city; proxycheck alone says Mangaluru.
+  const state = onLine({
+    city: null,
+    region: 'Delhi',
+    regionCode: 'DL',
+    edge: { ...NO_EDGE, region: 'DL', country: 'IN' },
+    network: { ...LINE_NET, place: MANGALURU },
+  });
+  assert.equal(placeWords(state, 'IN'), 'delhi, city unknown');
+  const abroad = onLine({
+    city: 'Delhi',
+    edge: { ...NO_EDGE, country: 'US' },
+  });
+  assert.equal(placeWords(abroad, 'IN'), 'somewhere');
+  // A database without a country code contradicts nobody.
+  const uncoded = onLine({
+    city: null,
+    region: null,
+    country: null,
+    countryCode: null,
+    edge: { ...NO_EDGE, country: 'IN' },
+    network: {
+      ...LINE_NET,
+      place: {
+        ...MANGALURU,
+        city: 'Delhi',
+        region: null,
+        regionCode: null,
+        countryCode: null,
+      },
+    },
+  });
+  assert.deepEqual(placeOf(uncoded), {
+    city: null,
+    roughCity: 'Delhi',
+    region: null,
+    country: 'India',
+    countryCode: 'IN',
+  });
+});
+
+test('place: a state is shared only within one country; one database alone names its state', () => {
+  const twoCountries = onLine({
+    city: 'Example A',
+    region: 'Example Region A',
+    regionCode: '01',
+    country: 'Germany',
+    countryCode: 'DE',
+    edge: { ...NO_EDGE, city: 'Example B', region: '01', country: 'MY' },
+  });
+  assert.equal(placeWords(twoCountries, 'IN'), 'somewhere');
+  const alone = onLine({
+    city: null,
+    region: 'Example Land',
+    countryCode: 'DE',
+    country: 'Germany',
+  });
+  assert.equal(placeWords(alone, 'IN'), 'example land, city unknown, de');
+});
+
 test('place words: a city only one database names is roughly there', () => {
   assert.equal(placeWords(onLine({ placeRadiusKm: 20 }), 'IN'), '≈ example city');
   // PostHog names only the country, Vercel the city in it.

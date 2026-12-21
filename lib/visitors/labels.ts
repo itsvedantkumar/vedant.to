@@ -368,6 +368,12 @@ function sameCity(a: Guess, b: Guess): boolean {
     ? km <= PLACE_AGREE_KM
     : same(a.city, b.city) && same(a.countryCode, b.countryCode);
 }
+/** Both name a code and the codes differ. */
+const clash = (a: string | null, b: string | null): boolean =>
+  a !== null && b !== null && !same(a, b);
+/** One puts the address in another country or state than the other. */
+const contradicts = (a: Guess, b: Guess): boolean =>
+  clash(a.countryCode, b.countryCode) || clash(a.regionCode, b.regionCode);
 const sameCountry = (a: Guess, b: Guess) => same(a.countryCode, b.countryCode);
 const sameRegion = (a: Guess, b: Guess) =>
   same(a.regionCode, b.regionCode) && sameCountry(a, b);
@@ -431,8 +437,8 @@ function guessesOf(v: PlaceSource): Guess[] {
  * put a Delhi reader 1,765 km away):
  * 1. Two put the address in the same city (`sameCity`): the city is known,
  *    though on mobile data only roughly, since there each names the carrier's hub.
- * 2. Only one names a city, and none puts the address in another country:
- *    roughly that city.
+ * 2. Only one names a city, and none puts the address in another country or
+ *    state: roughly that city.
  * 3. Cities clash: the state two agree on, else the country two agree on.
  * 4. A single database without a city: what it does name.
  */
@@ -448,10 +454,12 @@ export function placeOf(visitor: PlaceSource): Place {
   const pairs: [Guess, Guess][] = [];
   for (let i = 0; i < guesses.length; i++)
     for (let j = i + 1; j < guesses.length; j++) pairs.push([guesses[i], guesses[j]]);
-  const country = (a: Guess, b?: Guess) => ({
-    country: a.country ?? b?.country ?? null,
-    countryCode: a.countryCode ?? b?.countryCode ?? null,
-  });
+  // `a`'s country, else `b`'s; a name from `b` only where it fits the code.
+  const country = (a: Guess, b?: Guess) => {
+    const countryCode = a.countryCode ?? b?.countryCode ?? null;
+    const named = b && same(countryCode, b.countryCode) ? b.country : null;
+    return { country: a.country ?? named, countryCode };
+  };
 
   const agreed = pairs.find(([a, b]) => sameCity(a, b));
   if (agreed) {
@@ -460,7 +468,7 @@ export function placeOf(visitor: PlaceSource): Place {
     return {
       city: mobile ? null : a.city,
       roughCity: mobile ? a.city : null,
-      region: a.region ?? b.region,
+      region: a.region ?? (contradicts(a, b) ? null : b.region),
       ...country(a, b),
     };
   }
@@ -468,14 +476,14 @@ export function placeOf(visitor: PlaceSource): Place {
   if (cities.length === 1) {
     const [lone] = cities;
     const others = guesses.filter((g) => g !== lone);
-    if (others.every((g) => g.countryCode === null || sameCountry(g, lone))) {
+    if (!others.some((g) => contradicts(g, lone))) {
       return {
         ...none,
         roughCity: lone.city,
         region: lone.region,
         ...country(
           lone,
-          others.find((g) => g.country !== null)
+          others.find((g) => g.countryCode !== null)
         ),
       };
     }
