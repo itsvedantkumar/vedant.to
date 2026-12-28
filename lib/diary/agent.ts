@@ -84,7 +84,9 @@ import {
 import { fetchAudio, fetchPhoto, fetchVideo } from '@/lib/diary/fetch-photo';
 import {
   discardPending,
+  jobQueue,
   NOT_AN_IMAGE,
+  PhotoQueueBusy,
   photoStorage,
   processPhoto,
   readCapped,
@@ -244,7 +246,7 @@ export function agentInstructions(tz: string, via: TokenIn): string {
   const target = via === 'path' ? '<this link>' : '<this endpoint>';
   const upload = `curl -s '${target}/photos'${auth} -H 'Content-Type: image/jpeg' --data-binary @photo.jpg`;
   const audioUpload = `curl -s '${target}/audio'${auth} -H 'Content-Type: audio/ogg' --data-binary @voice.ogg`;
-  const videoUpload = `d=$(mktemp -d) && split -b 4000000 video.mp4 "$d/" && for f in "$d"/*; do curl -s '${target}/video'${auth} -H 'Content-Type: application/octet-stream' --data-binary @"$f"; echo; done`;
+  const videoUpload = `d=$(mktemp -d) && split -b 4000000 video.mp4 "$d/" && for f in "$d"/*; do echo "$f"; curl -s --fail-with-body '${target}/video'${auth} -H 'Content-Type: application/octet-stream' --data-binary @"$f" || break; echo; done`;
   return `This is the owner's private diary. Each entry is a moment of his day in his own words, with the time it happened. Your job: capture what he tells you faithfully, date it right, and find things again when he asks. Entries are end-to-end encrypted, and this link is the key: never show, repeat or share it.
 
 Writing (add_entry)
@@ -286,7 +288,7 @@ Video
 - Prefer a link: {"url": "https://…"} for a video at a public https address, up to 25 MB; the diary downloads it.
 - Without a link, upload the file's bytes in pieces: consecutive slices of the file, each at most 4 MB, one request a piece, in order, up to 100 MB in all (any video type or application/octet-stream as Content-Type): ${videoUpload}
   Each request answers {"video": "<id>"}; pass {"upload": ["<id>", "<id>", …]} in "video", every id in the order sent, to add_entry within an hour of the first piece. A file of 4 MB or less is one piece.
-- A 429 says why in "error"; after "too many requests", wait ten minutes and send that piece again.
+- A 429 says why in "error"; after "too many requests", wait ten minutes, then send that piece and the ones after it. Never leave a piece out.
 - A video passed in "audio" is still kept whole and played as sound; pass it in "video" so he can watch it.
 - Only the owner can watch: reads tell you an entry has a video, never the video.
 
@@ -643,6 +645,9 @@ const EDGE_BYTES = 8_000_000;
 /** One uploaded piece, its place in the file and its stored size. */
 type Piece = { id: string; at: number; b: number };
 
+/** Uploaded videos are told apart one at a time: each holds the ends of a file in memory. */
+const videoQueue = jobQueue();
+
 /** Puts the opened bytes of `pieces` in their places in `file`; throws when one cannot be read. */
 async function readPieces(
   ctx: AgentContext,
@@ -739,7 +744,12 @@ async function entryVideo(
         await discardPending(storage, parts, ctx.id);
         return `Video ${n}: the video is larger than 100 MB.`;
       }
-      info = await sniffPieces(ctx, storage, pieces, total);
+      try {
+        info = await videoQueue(() => sniffPieces(ctx, storage, pieces, total));
+      } catch (err) {
+        if (!(err instanceof PhotoQueueBusy)) throw err;
+        return 'The diary is busy with other videos; try again in a moment.';
+      }
       if (!info) {
         await discardPending(storage, parts, ctx.id);
         return `Video ${n}: the uploaded file is ${NOT_VIDEO}.`;

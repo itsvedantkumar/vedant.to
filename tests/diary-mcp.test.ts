@@ -13,6 +13,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { GetObjectCommand } from '@aws-sdk/client-s3';
 import sharp from 'sharp';
 import { stub } from '@/tests/alias-hook.mjs';
 import { limiter, resetLimiter } from '@/tests/fakes/ratelimit';
@@ -2470,6 +2471,37 @@ test('a piece that cannot be read back is a 503, and the same call works later',
   assert.match(added.json.result.content[0].text, /with 1 video/);
 });
 
+test('uploaded videos are read one add_entry at a time; past the queue a call is told to retry', async () => {
+  const ids = await sendPieces(sizedMp4(), 4_000_000);
+  const video = [{ upload: ids }];
+  const gate = Promise.withResolvers<void>();
+  const send = r2.send.bind(r2);
+  const held = mock.method(r2, 'send', async (cmd: unknown) => {
+    const answer = await send(cmd);
+    if (cmd instanceof GetObjectCommand) await gate.promise;
+    return answer;
+  });
+  try {
+    // One reading, PHOTO_QUEUE_WAITING_MAX behind it, and one too many.
+    const calls = Array.from({ length: PHOTO_QUEUE_WAITING_MAX + 2 }, () =>
+      tool('add_entry', { video })
+    );
+    const first = await Promise.race(calls);
+    assert.equal(first.isError, true);
+    assert.equal(
+      first.content[0].text,
+      'The diary is busy with other videos; try again in a moment. Nothing was saved.'
+    );
+    assert.deepEqual(r2.gets, [objectAt(ids[0])], 'one call reads at a time');
+    gate.resolve();
+    const results = await Promise.all(calls);
+    assert.equal(results.filter((r) => !r.isError).length, 1, 'one call claims it');
+  } finally {
+    gate.resolve();
+    held.mock.restore();
+  }
+});
+
 test('reads count an uploaded video and name no piece; delete_entry trashes every piece', async () => {
   const input = sizedMp4();
   const ids = await sendPieces(input, Math.ceil(input.length / 3));
@@ -2501,7 +2533,7 @@ test('the instructions and add_entry explain video: a link or pieces, only the o
   assert.match(get.body, /\nVideo\n/);
   assert.ok(
     get.body.includes(
-      `d=$(mktemp -d) && split -b 4000000 video.mp4 "$d/" && for f in "$d"/*; do curl -s '<this link>/video' -H 'Content-Type: application/octet-stream' --data-binary @"$f"; echo; done`
+      `d=$(mktemp -d) && split -b 4000000 video.mp4 "$d/" && for f in "$d"/*; do echo "$f"; curl -s --fail-with-body '<this link>/video' -H 'Content-Type: application/octet-stream' --data-binary @"$f" || break; echo; done`
     )
   );
   assert.match(get.body, /up to 100 MB in all/);
@@ -2511,7 +2543,7 @@ test('the instructions and add_entry explain video: a link or pieces, only the o
   const bearer = await send({ method: 'GET', bearer: true });
   assert.ok(
     bearer.body.includes(
-      `curl -s '<this endpoint>/video' -H 'Authorization: Bearer <your token>' -H 'Content-Type: application/octet-stream'`
+      `curl -s --fail-with-body '<this endpoint>/video' -H 'Authorization: Bearer <your token>' -H 'Content-Type: application/octet-stream'`
     )
   );
   assert.match(get.body, /reads tell you an entry has a video, never the video/);
@@ -2539,22 +2571,27 @@ test('the video upload command sends each file whole and alone, twice from one f
   const command = /(?:d=.* && )?split -b.*; done/.exec(get.body)?.[0];
   assert.ok(command, 'the instructions give a command');
   const dir = await mkdtemp(join(tmpdir(), 'video-command-'));
+  /** Runs the command in `dir`, its pieces kept there, with `curl` standing in for curl. */
+  const run = async (curl: string): Promise<string> => {
+    const mktemp = 'mktemp() { command mktemp -d "$PWD/pieces.XXXXXX"; }';
+    const script = `${mktemp}; curl() { ${curl}; }; ${command} || :`;
+    return (await promisify(execFile)('sh', ['-c', script], { cwd: dir })).stdout;
+  };
   try {
     // A longer file first: none of its pieces may end up in the second video.
     for (const size of [9_000_000, 5_000_000]) {
       const file = Buffer.alloc(size, `${size} `);
       await writeFile(join(dir, 'video.mp4'), file);
-      // curl stands in: it appends the file it is given to one, and says its size.
-      const standIns =
-        'mktemp() { command mktemp -d "$PWD/pieces.XXXXXX"; }; ' +
-        'curl() { for a; do :; done; cat "${a#@}" >> sent; wc -c < "${a#@}"; }; : > sent; ';
-      const { stdout } = await promisify(execFile)('sh', ['-c', standIns + command], {
-        cwd: dir,
-      });
-      const sizes = (stdout.match(/\d+/g) ?? []).map(Number);
+      await writeFile(join(dir, 'sent'), '');
+      const said = await run('for a; do :; done; cat "${a#@}" >> sent; wc -c < "${a#@}"');
+      const sizes = (said.match(/^ *\d+$/gm) ?? []).map(Number);
+      assert.equal(sizes.length, Math.ceil(size / 4_000_000));
       assert.ok(sizes.every((n) => n <= 4_000_000));
       assert.ok((await readFile(join(dir, 'sent'))).equals(file), `${size} bytes arrive`);
     }
+    // A refused piece ends the run, named, so no video is sent with a hole in it.
+    const refused = await run(`echo '{"error":"too many requests"}'; return 22`);
+    assert.match(refused, /^\S+\/pieces\.\S+\/aa\n\{"error":"too many requests"\}\n$/);
   } finally {
     await rm(dir, { recursive: true });
   }
