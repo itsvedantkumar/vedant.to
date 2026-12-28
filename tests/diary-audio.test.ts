@@ -1,11 +1,19 @@
 // Which audio files the diary takes (lib/diary/audio.ts): the containers a
 // browser was seen to play are named by their bytes, everything else is
 // refused, and no input, however malformed, makes the sniffer throw or stall.
+// A video also answers its length and picture size, 0 when the file gives none
+// the diary can use.
 // Also pins the Ogg Opus writer the e2e test plays (tests/helpers/audio-fixtures.ts).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { NOT_AUDIO, NOT_VIDEO, sniffAudio, sniffVideo } from '@/lib/diary/audio';
-import { DIARY_AUDIO_TYPES } from '@/lib/diary/schema';
+import {
+  NOT_AUDIO,
+  NOT_VIDEO,
+  sniffAudio,
+  sniffVideo,
+  type VideoInfo,
+} from '@/lib/diary/audio';
+import { DIARY_AUDIO_TYPES, diaryVideoRefSchema } from '@/lib/diary/schema';
 import {
   adts,
   amr,
@@ -37,6 +45,30 @@ function sniff(bytes: Uint8Array): string | null {
     String(t)
   );
   return t;
+}
+
+/**
+ * sniffVideo, held to its promise: never throws, answers in under 50 ms, and
+ * only with facts a sealed entry can hold and the timeline can lay out.
+ */
+function sniffPicture(bytes: Uint8Array): VideoInfo | null {
+  const start = performance.now();
+  let info: VideoInfo | null;
+  try {
+    info = sniffVideo(bytes);
+  } catch (e) {
+    assert.fail(`sniffVideo threw: ${String(e)}`);
+  }
+  const ms = performance.now() - start;
+  assert.ok(ms < 50, `took ${ms.toFixed(1)} ms`);
+  if (info) {
+    const said = JSON.stringify(info);
+    const ref = { ...info, parts: ['A'.repeat(16)] };
+    assert.ok(diaryVideoRefSchema.safeParse(ref).success, said);
+    const { w, h } = info;
+    assert.ok((w === 0 && h === 0) || (w / h >= 0.25 && w / h <= 4), said);
+  }
+  return info;
 }
 
 const ascii = (s: string) => Uint8Array.from(s, (c) => c.charCodeAt(0));
@@ -290,12 +322,178 @@ for (const [name, bytes] of REFUSED) {
 
 // --- video ------------------------------------------------------------------------
 
-test('sniffVideo names MP4 with AAC and WebM with Opus when they have a picture', () => {
-  assert.equal(sniffVideo(m4a({ video: true })), 'video/mp4');
-  assert.equal(sniffVideo(webm({ video: true })), 'video/webm');
+const TALL = { w: 720, h: 1280 };
+const SIZED_MP4 = {
+  video: true,
+  size: { w: 1920, h: 1080 },
+  duration: 90_000,
+  timescale: 600,
+} as const;
+const SIZED_WEBM = { video: true, size: TALL, seconds: 42.5 } as const;
+
+/** Videos whose headers give a length and a size, one of each way to write them. */
+const SIZED: Uint8Array[] = [
+  m4a(SIZED_MP4),
+  m4a({ ...SIZED_MP4, turned: true, long: true }),
+  webm(SIZED_WEBM),
+];
+
+/** Where the body of the `mvhd` of an m4a() starts: the first box in its `moov`. */
+const mvhdBody = (b: Uint8Array) => findBox(b, 'moov') + 16;
+/** Where the body of its first track's `tkhd` starts: the first box in its `trak`. */
+const tkhdBody = (b: Uint8Array) => {
+  const mvhd = mvhdBody(b) - 8;
+  return mvhd + new DataView(b.buffer).getUint32(mvhd) + 16;
+};
+
+test('sniffVideo takes MP4 and WebM with a picture, with and without sound', () => {
+  for (const sound of [true, false]) {
+    assert.deepEqual(sniffPicture(m4a({ video: true, sound })), {
+      t: 'video/mp4',
+      ms: 0,
+      w: 0,
+      h: 0,
+    });
+    assert.deepEqual(sniffPicture(webm({ video: true, sound })), {
+      t: 'video/webm',
+      ms: 0,
+      w: 0,
+      h: 0,
+    });
+  }
 });
 
-test('sniffVideo refuses sound alone, a silent video and everything else', () => {
+test('a silent video is still not audio', () => {
+  assert.equal(sniff(m4a({ video: true, sound: false })), null);
+  assert.equal(sniff(webm({ video: true, sound: false })), null);
+});
+
+test('an MP4 gives its length and its size as shown, a quarter turn applied', () => {
+  for (const long of [false, true]) {
+    assert.deepEqual(sniffPicture(m4a({ ...SIZED_MP4, long })), {
+      t: 'video/mp4',
+      ms: 150_000,
+      w: 1920,
+      h: 1080,
+    });
+    assert.deepEqual(sniffPicture(m4a({ ...SIZED_MP4, long, turned: true })), {
+      t: 'video/mp4',
+      ms: 150_000,
+      w: 1080,
+      h: 1920,
+    });
+  }
+});
+
+test('a WebM gives its length and size, wherever its bytes sit in their buffer', () => {
+  const file = webm(SIZED_WEBM);
+  const want = { t: 'video/webm', ms: 42_500, ...TALL };
+  assert.deepEqual(sniffPicture(file), want);
+  assert.deepEqual(sniffPicture(concat(new Uint8Array(7), file).subarray(7)), want);
+});
+
+test('a WebM length may be a 4-byte float in another timestamp scale, given in either order', () => {
+  const duration = new Uint8Array(4);
+  new DataView(duration.buffer).setFloat32(0, 2500);
+  const info = concat(
+    Uint8Array.of(0x15, 0x49, 0xa9, 0x66, 0x80 | 14),
+    concat(Uint8Array.of(0x44, 0x89, 0x84), duration),
+    concat(Uint8Array.of(0x2a, 0xd7, 0xb1, 0x83), u32(2_000_000).subarray(1))
+  );
+  // The fixture's own Info follows and gives no length: the first Info counts.
+  assert.equal(sniffPicture(webmWith(info, webm({ video: true })))?.ms, 5000);
+});
+
+test('an MP4 with its index after the media answers like one with it first', () => {
+  const late = m4a({ ...SIZED_MP4, moovLast: true, mdat: 1024 * 1024 });
+  assert.ok(findBox(late, 'moov') > 1024 * 1024);
+  assert.deepEqual(sniffPicture(late), sniffPicture(m4a(SIZED_MP4)));
+  assert.equal(sniff(late), 'video/mp4');
+});
+
+test('a length or size the diary cannot use is 0, and the video is still taken', () => {
+  const DAY = 86_400;
+  for (const [name, bytes, want] of [
+    ['4000 x 2', m4a({ ...SIZED_MP4, size: { w: 4000, h: 2 } }), { w: 0, h: 0 }],
+    ['0 x 720', m4a({ ...SIZED_MP4, size: { w: 0, h: 720 } }), { w: 0, h: 0 }],
+    ['WebM 4000 x 2', webm({ ...SIZED_WEBM, size: { w: 4000, h: 2 } }), { w: 0, h: 0 }],
+    ['WebM 0 x 720', webm({ ...SIZED_WEBM, size: { w: 0, h: 720 } }), { w: 0, h: 0 }],
+    [
+      'WebM 200 000 wide',
+      webm({ ...SIZED_WEBM, size: { w: 200_000, h: 100_000 } }),
+      { w: 0, h: 0 },
+    ],
+    ['24 h', m4a({ ...SIZED_MP4, duration: DAY, timescale: 1 }), { ms: DAY * 1000 }],
+    ['over 24 h', m4a({ ...SIZED_MP4, duration: DAY + 1, timescale: 1 }), { ms: 0 }],
+    ['WebM over 24 h', webm({ ...SIZED_WEBM, seconds: DAY + 1 }), { ms: 0 }],
+    ['WebM NaN', webm({ ...SIZED_WEBM, seconds: NaN }), { ms: 0 }],
+    ['WebM endless', webm({ ...SIZED_WEBM, seconds: Infinity }), { ms: 0 }],
+    ['WebM below 0', webm({ ...SIZED_WEBM, seconds: -1 }), { ms: 0 }],
+    ['timescale 0', m4a({ ...SIZED_MP4, timescale: 0 }), { ms: 0 }],
+    [
+      // At this timescale the marker itself would read as 1 000 ms.
+      'unknown length',
+      m4a({ ...SIZED_MP4, duration: 0xffffffff, timescale: 0xffffffff }),
+      { ms: 0 },
+    ],
+    [
+      'unknown 64-bit length',
+      edited(m4a({ ...SIZED_MP4, long: true }), (b) =>
+        b.fill(0xff, mvhdBody(b) + 24, mvhdBody(b) + 32)
+      ),
+      { ms: 0 },
+    ],
+  ] as const) {
+    const info = sniffPicture(bytes);
+    assert.ok(info, name);
+    assert.deepEqual({ ...info, ...want }, info, name);
+  }
+});
+
+test('a malformed header box or element only loses its fact, never the file', () => {
+  // mvhd and tkhd of a version nobody defined.
+  const oddMvhd = edited(m4a(SIZED_MP4), (b) => (b[mvhdBody(b)] = 2));
+  assert.deepEqual(sniffPicture(oddMvhd), {
+    t: 'video/mp4',
+    ms: 0,
+    w: 1920,
+    h: 1080,
+  });
+  const oddTkhd = edited(m4a(SIZED_MP4), (b) => (b[tkhdBody(b)] = 2));
+  assert.deepEqual(sniffPicture(oddTkhd), { t: 'video/mp4', ms: 150_000, w: 0, h: 0 });
+  // Version 1 claimed in boxes of version 0's length: too short for its fields.
+  const shortTkhd = edited(m4a(SIZED_MP4), (b) => (b[tkhdBody(b)] = 1));
+  assert.deepEqual(sniffPicture(shortTkhd), { t: 'video/mp4', ms: 150_000, w: 0, h: 0 });
+  // An empty mvhd, first in the moov.
+  assert.equal(sniffPicture(m4aWith(box('mvhd'), m4a(SIZED_MP4)))?.ms, 0);
+
+  // Info of junk, and Info of more elements than a sniff visits.
+  const junk = Uint8Array.of(0x15, 0x49, 0xa9, 0x66, 0x83, 0x00, 0x00, 0x00);
+  const many = concat(
+    Uint8Array.of(0x15, 0x49, 0xa9, 0x66, 0x10, 0x00, 0x4e, 0x22),
+    new Uint8Array(2 * 10_001).fill(0x80).map((v, i) => (i % 2 ? v : 0xec))
+  );
+  for (const info of [junk, many]) {
+    assert.equal(sniff(webmWith(info)), 'audio/webm');
+    assert.deepEqual(sniffPicture(webmWith(info, webm(SIZED_WEBM))), {
+      t: 'video/webm',
+      ms: 0,
+      ...TALL,
+    });
+  }
+  // A Video element whose first child is junk.
+  const oddVideo = edited(webm(SIZED_WEBM), (b) => {
+    const at = b.findIndex(
+      (v, i) => v === 0xe0 && b[i + 1] === 0x8c && b[i + 2] === 0xb0
+    );
+    assert.ok(at > 0);
+    b[at + 2] = 0;
+  });
+  assert.deepEqual(sniffPicture(oddVideo), { t: 'video/webm', ms: 42_500, w: 0, h: 0 });
+  assert.equal(sniff(oddVideo), 'video/webm');
+});
+
+test('sniffVideo refuses sound alone, sound the diary cannot play and everything else', () => {
   for (const [name, bytes] of [
     ['M4A (AAC)', m4a()],
     ['WebM Opus', webm()],
@@ -303,20 +501,20 @@ test('sniffVideo refuses sound alone, a silent video and everything else', () =>
     ['MP3', mp3()],
     ['WAV', wav()],
     ['FLAC', flac()],
-    ['MP4 with video only', m4a({ video: true, sound: false })],
+    ['MP4 with video and ALAC', m4a({ video: true, codec: 'alac' })],
     ['WebM with video and Vorbis', webm({ video: true, codec: 'A_VORBIS' })],
     ['Matroska with video', webm({ video: true, docType: 'matroska' })],
     ['HEIC', heic()],
     ['empty input', new Uint8Array(0)],
   ] as const) {
-    assert.equal(sniffVideo(bytes), null, name);
+    assert.equal(sniffPicture(bytes), null, name);
   }
 });
 
 test('the video refusal names what the diary plays', () => {
   assert.equal(
     NOT_VIDEO,
-    'not a video the diary can play (send MP4 with AAC sound, or WebM with Opus sound)'
+    'not a video the diary can play (send MP4 or WebM; sound, if any, must be AAC in MP4 or Opus in WebM)'
   );
 });
 
@@ -373,9 +571,13 @@ test('every truncation of every accepted file answers a type or null, never thro
     flac(),
     m4a({ video: true }),
     webm({ video: true }),
+    ...SIZED,
   ];
   for (const bytes of small) {
-    for (let n = 0; n <= bytes.length; n++) sniff(bytes.subarray(0, n));
+    for (let n = 0; n <= bytes.length; n++) {
+      sniff(bytes.subarray(0, n));
+      sniffPicture(bytes.subarray(0, n));
+    }
   }
 });
 
@@ -387,12 +589,13 @@ test('random byte changes to accepted files never make it throw', () => {
     seed ^= seed << 5;
     return seed >>> 0;
   };
-  for (const [, original] of ACCEPTED) {
+  for (const original of [...ACCEPTED.map(([, bytes]) => bytes), ...SIZED]) {
     const head = original.subarray(0, 2048);
     for (let round = 0; round < 200; round++) {
       const bytes = head.slice();
       for (let k = 0; k < 4; k++) bytes[next() % bytes.length] = next() & 0xff;
       sniff(bytes);
+      sniffPicture(bytes);
     }
   }
 });

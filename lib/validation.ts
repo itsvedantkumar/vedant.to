@@ -364,6 +364,12 @@ export const DIARY_AUDIO_UPLOAD_MAX = DIARY_PHOTO_UPLOAD_MAX;
 export const DIARY_AUDIO_URL_MAX = DIARY_PHOTO_URL_MAX;
 /** Bytes the server downloads for one video link: the photo cap, on purpose. */
 export const DIARY_VIDEO_URL_MAX = DIARY_PHOTO_URL_MAX;
+/** Bytes an agent may upload as one piece of a video: the photo cap, on purpose. */
+export const DIARY_VIDEO_PART_UPLOAD_MAX = DIARY_PHOTO_UPLOAD_MAX;
+/** Bytes one uploaded video may hold, all its pieces together. */
+export const DIARY_VIDEO_UPLOAD_MAX = 100 * 1024 * 1024;
+/** Pieces one uploaded video may come in: 100 MiB in 4 000 000-byte pieces is 27. */
+export const DIARY_VIDEO_UPLOAD_PARTS_MAX = 40;
 
 export const diaryKeyWrapSchema = z.object({
   v: z.literal(1),
@@ -513,17 +519,24 @@ const diaryPhotoArgSchema = z.union([
   z.strictObject({ upload: diaryIdSchema }),
 ]);
 
+/**
+ * The video for add_entry: a link the server downloads, or the ids the upload
+ * endpoint gave its pieces, in the order of the file.
+ */
+const diaryVideoArgSchema = z.union([
+  z.strictObject({ url: z.string().min(1).max(2048) }),
+  z.strictObject({
+    upload: z.array(diaryIdSchema).min(1).max(DIARY_VIDEO_UPLOAD_PARTS_MAX),
+  }),
+]);
+
 export const diaryAddEntryArgsSchema = z
   .object({
     text: z.string().trim().max(DIARY_TEXT_MAX).optional(),
     at: wallOrOffset.optional(),
     photos: z.array(diaryPhotoArgSchema).min(1).max(DIARY_PHOTOS_PER_ENTRY).optional(),
     audio: z.array(diaryPhotoArgSchema).min(1).max(DIARY_AUDIO_PER_ENTRY).optional(),
-    video: z
-      .array(z.strictObject({ url: z.string().min(1).max(2048) }))
-      .min(1)
-      .max(DIARY_VIDEO_PER_ENTRY)
-      .optional(),
+    video: z.array(diaryVideoArgSchema).min(1).max(DIARY_VIDEO_PER_ENTRY).optional(),
   })
   .refine(
     (a) =>
@@ -537,15 +550,17 @@ export const diaryAddEntryArgsSchema = z
     }
   )
   .superRefine((a, ctx) => {
-    // Named in the list it was repeated in; a repeat across both lists is
-    // the audio list's.
+    // Named in the list it was repeated in; a repeat across lists is the
+    // later list's.
     const seen = new Set<string>();
-    const repeatedIn = new Set<'photos' | 'audio'>();
-    for (const list of ['photos', 'audio'] as const) {
+    const repeatedIn = new Set<'photos' | 'audio' | 'video'>();
+    for (const list of ['photos', 'audio', 'video'] as const) {
       for (const file of a[list] ?? []) {
         if (!('upload' in file)) continue;
-        if (seen.has(file.upload)) repeatedIn.add(list);
-        seen.add(file.upload);
+        for (const id of [file.upload].flat()) {
+          if (seen.has(id)) repeatedIn.add(list);
+          seen.add(id);
+        }
       }
     }
     for (const list of repeatedIn) {

@@ -54,6 +54,8 @@ export class FakeR2 {
   objects = new Map<string, Uint8Array<ArrayBuffer>>();
   /** Every PutObject's input, in order. */
   puts: FakePut[] = [];
+  /** Every GetObject's `bucket/key`, in order, those that failed included. */
+  gets: string[] = [];
   /** Every deleted `bucket/key`, in order. */
   deletes: string[] = [];
   /** When set, every PutObject throws and stores nothing. */
@@ -81,6 +83,7 @@ export class FakeR2 {
     this.nextVersion = 0;
     this.objects.clear();
     this.puts.length = 0;
+    this.gets.length = 0;
     this.deletes.length = 0;
     this.putsFail = false;
     this.deletesFail = false;
@@ -141,6 +144,7 @@ export class FakeR2 {
       };
     }
     if (cmd instanceof GetObjectCommand) {
+      this.gets.push(`${cmd.input.Bucket}/${cmd.input.Key}`);
       if (this.getsFail.has(`${cmd.input.Bucket}/${cmd.input.Key}`)) {
         const err = new Error('fake r2: get failed');
         err.name = 'InternalError';

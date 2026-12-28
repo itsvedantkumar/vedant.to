@@ -607,6 +607,42 @@ export async function pendingPhoto(id: string): Promise<PhotoRecord | null> {
 }
 
 /**
+ * The records of `ids`, in their order, that wait for an entry (as
+ * pendingPhoto answers) and that uploader `agent` itself sent: its budget
+ * holds them, as DROP_PHOTO_LUA checks. Null for every other id. Two round
+ * trips.
+ */
+export async function pendingUploads(
+  ids: string[],
+  agent: string
+): Promise<(PhotoRecord | null)[]> {
+  if (ids.length === 0) return [];
+  const [records, since] = await db()
+    .pipeline()
+    .hmget<Record<string, unknown>>(PHOTOS, ...ids)
+    .zmscore(PHOTO_PENDING, ids)
+    .exec<[Record<string, unknown> | null, (number | null)[] | null]>();
+  const oldest = Date.now() - PHOTO_PENDING_MS;
+  const members: string[] = [];
+  const waiting = ids.map((id, i) => {
+    const at = since?.[i];
+    const value = records?.[id];
+    const record = diaryPhotoRecordSchema.safeParse(
+      typeof value === 'string' ? safeJson(value) : value
+    );
+    if (!record.success || record.data.e !== null || at == null || Number(at) < oldest) {
+      return null;
+    }
+    members.push(`${id}:${record.data.b}`);
+    return record.data;
+  });
+  if (members.length === 0) return waiting;
+  const spent = await db().zmscore(photoBudget(agent), members);
+  let next = 0;
+  return waiting.map((record) => (record && spent?.[next++] != null ? record : null));
+}
+
+/**
  * A photo or audio file that belongs to an entry still in the diary, or null
  * (unknown, pending, trashed).
  */

@@ -1,7 +1,7 @@
 /**
- * Diary audio files (docs/diary.md): which ones the diary takes, judged by
- * their bytes alone. An audio file is stored byte for byte, so this is the
- * only look the server takes at it; nothing here decodes sound.
+ * Diary audio and video files (docs/diary.md): which ones the diary takes,
+ * judged by their bytes alone. A file is stored byte for byte, so this is the
+ * only look the server takes at it; nothing here decodes sound or picture.
  *
  * Taken are the containers and codecs both Chrome and Safari's engine were
  * seen to play from a blob URL: Ogg Opus (WhatsApp voice notes), MP3 (MPEG-1
@@ -17,8 +17,11 @@
  * name a container (Ogg, RIFF, FLAC, ISO BMFF, EBML) is judged by that
  * container's rule alone; only other files are searched for MP3 frames.
  *
- * A video an agent links (add_entry `video`) is judged by the same rules:
- * sniffVideo takes MP4 with AAC and WebM with Opus that have a picture.
+ * A video an agent sends (add_entry `video`) is judged by the same walks:
+ * sniffVideo takes MP4 and WebM that have a picture, without sound or with
+ * sound sniffAudio takes. It also reads the length and picture size their
+ * headers give; one that is missing, malformed or unusable is 0 and never a
+ * reason to refuse the file.
  */
 import type { DiaryAudioType, DiaryVideoType } from '@/lib/diary/schema';
 
@@ -26,15 +29,31 @@ import type { DiaryAudioType, DiaryVideoType } from '@/lib/diary/schema';
 export const NOT_AUDIO =
   'not an audio file the diary can play (send Ogg Opus, MP3, M4A or MP4 with AAC, WAV, WebM with Opus, or FLAC)';
 
-/** Why a linked video was refused; an agent can relay it as is. */
+/** Why a video was refused; an agent can relay it as is. */
 export const NOT_VIDEO =
-  'not a video the diary can play (send MP4 with AAC sound, or WebM with Opus sound)';
+  'not a video the diary can play (send MP4 or WebM; sound, if any, must be AAC in MP4 or Opus in WebM)';
+
+/** A video's type, its length in ms and its picture size as shown; 0 when unknown. */
+export type VideoInfo = { t: DiaryVideoType; ms: number; w: number; h: number };
 
 /** The most container elements (boxes, chunks, EBML elements) one sniff visits. */
 const ELEMENTS_MAX = 10_000;
 
 /** How far past an ID3 tag the first MP3 frame header may start. */
 const MP3_SEARCH = 4096;
+
+/** The longest length and largest side a sealed entry holds (diaryVideoRefSchema). */
+const MS_MAX = 86_400_000;
+const SIDE_MAX = 100_000;
+/** The widest picture the timeline lays out is this many to one; the tallest, one to this. */
+const RATIO_MAX = 4;
+
+/**
+ * What an MP4's or WebM's headers say: which tracks it has, every sound track
+ * looked at being one the diary plays, and its length and picture size as
+ * written, which may be 0, absurd or not a number.
+ */
+type Movie = { video: boolean; sound: boolean; ms: number; w: number; h: number };
 
 /** Whether `bytes` hold the ASCII text `s` at `at`. */
 function has(bytes: Uint8Array, at: number, s: string): boolean {
@@ -50,25 +69,51 @@ const u32le = (b: Uint8Array, at: number) =>
 const u32be = (b: Uint8Array, at: number) =>
   ((b[at] << 24) | (b[at + 1] << 16) | (b[at + 2] << 8) | b[at + 3]) >>> 0;
 
+const isMp4 = (b: Uint8Array) => has(b, 4, 'ftyp');
+const isEbml = (b: Uint8Array) => b.length >= 4 && u32be(b, 0) === 0x1a45dfa3;
+
 /** The audio type `bytes` are, by their container and codec; null for anything else. */
 export function sniffAudio(bytes: Uint8Array): DiaryAudioType | null {
   if (has(bytes, 0, 'OggS')) return oggOpus(bytes);
   if (has(bytes, 0, 'RIFF')) return has(bytes, 8, 'WAVE') ? wav(bytes) : null;
   if (has(bytes, 0, 'fLaC')) return 'audio/flac';
-  if (has(bytes, 4, 'ftyp')) return mp4(bytes);
-  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
-    return webm(bytes);
+  if (isMp4(bytes)) {
+    const movie = mp4(bytes);
+    if (!movie?.sound) return null;
+    return movie.video ? 'video/mp4' : 'audio/mp4';
+  }
+  if (isEbml(bytes)) {
+    const movie = webm(bytes);
+    if (!movie?.sound) return null;
+    return movie.video ? 'video/webm' : 'audio/webm';
   }
   return mp3(bytes);
 }
 
 /**
- * The video type `bytes` are: an MP4 or WebM with a video track and sound
- * sniffAudio takes; null for anything else, a silent video included.
+ * The video `bytes` are: an MP4 or WebM with a video track, silent or with
+ * sound sniffAudio takes; null for anything else. Its length and size are
+ * whole numbers a sealed entry can hold, or 0.
  */
-export function sniffVideo(bytes: Uint8Array): DiaryVideoType | null {
-  const t = sniffAudio(bytes);
-  return t === 'video/mp4' || t === 'video/webm' ? t : null;
+export function sniffVideo(bytes: Uint8Array): VideoInfo | null {
+  const mp4File = isMp4(bytes);
+  const movie = mp4File ? mp4(bytes) : isEbml(bytes) ? webm(bytes) : null;
+  if (!movie?.video) return null;
+  const { ms, w, h } = movie;
+  const timed = ms >= 1 && ms <= MS_MAX; // false for NaN
+  const sized =
+    w >= 1 &&
+    h >= 1 &&
+    w <= SIDE_MAX &&
+    h <= SIDE_MAX &&
+    w <= h * RATIO_MAX &&
+    h <= w * RATIO_MAX;
+  return {
+    t: mp4File ? 'video/mp4' : 'video/webm',
+    ms: timed ? ms : 0,
+    w: sized ? w : 0,
+    h: sized ? h : 0,
+  };
 }
 
 // --- Ogg --------------------------------------------------------------------------
@@ -172,12 +217,49 @@ function mp3(b: Uint8Array): DiaryAudioType | null {
 
 type Box = { type: string; body: number; end: number };
 
+/** The length in ms an `mvhd` box gives, rounded; 0 when unknown or malformed. */
+function mp4Length(b: Uint8Array, { body, end }: Box): number {
+  const version = b[body];
+  let timescale = 0;
+  let duration = 0;
+  if (version === 0 && body + 20 <= end) {
+    timescale = u32be(b, body + 12);
+    duration = u32be(b, body + 16);
+    if (duration === 0xffffffff) return 0; // the "unknown" marker
+  } else if (version === 1 && body + 32 <= end) {
+    timescale = u32be(b, body + 20);
+    const high = u32be(b, body + 24);
+    if (high > 0x1fffff) return 0; // past 2^53, the all-ones "unknown" marker included
+    duration = high * 2 ** 32 + u32be(b, body + 28);
+  }
+  return timescale > 0 ? Math.round((duration * 1000) / timescale) : 0;
+}
+
 /**
- * An ISO BMFF file (MP4, M4A) with a `moov` whose sound tracks are all AAC
- * (`mp4a`), at least one of them; `video/mp4` when a video track exists.
- * HEIC (no `moov`), ALAC, AMR and video without sound are refused.
+ * The picture size a `tkhd` box gives, its sides swapped when its matrix is a
+ * quarter turn, as an upright phone writes; 0 × 0 when malformed.
  */
-function mp4(b: Uint8Array): DiaryAudioType | null {
+function mp4Size(b: Uint8Array, { body, end }: Box): { w: number; h: number } {
+  const version = b[body];
+  // Version 1 holds 64-bit times, so its matrix (a, b, u, c, d, …) starts later.
+  const matrix = body + (version === 1 ? 52 : 40);
+  if (version > 1 || matrix + 44 > end) return { w: 0, h: 0 };
+  const w = u32be(b, matrix + 36) >>> 16; // 16.16 fixed point
+  const h = u32be(b, matrix + 40) >>> 16;
+  const turned =
+    u32be(b, matrix) === 0 &&
+    u32be(b, matrix + 4) !== 0 &&
+    u32be(b, matrix + 12) !== 0 &&
+    u32be(b, matrix + 16) === 0;
+  return turned ? { w: h, h: w } : { w, h };
+}
+
+/**
+ * An ISO BMFF file (MP4, M4A) with a `moov` whose sound tracks, if any, are
+ * all AAC (`mp4a`): its tracks, the length its `mvhd` gives and the size of its
+ * first video track. HEIC (no `moov`), ALAC and AMR are refused.
+ */
+function mp4(b: Uint8Array): Movie | null {
   let visits = 0;
   /**
    * The whole boxes in [from, to), up to the first one that is malformed,
@@ -212,36 +294,52 @@ function mp4(b: Uint8Array): DiaryAudioType | null {
   if (!moov) return null;
   let sound = false;
   let video = false;
-  for (const trak of boxes(moov.body, moov.end)) {
+  let size = { w: 0, h: 0 };
+  const inMoov = boxes(moov.body, moov.end);
+  for (const trak of inMoov) {
     if (trak.type !== 'trak') continue;
-    const mdia = child(trak, 'mdia');
+    const inTrak = boxes(trak.body, trak.end);
+    const mdia = inTrak.find((x) => x.type === 'mdia');
     const hdlr = child(mdia, 'hdlr');
     if (!hdlr || hdlr.body + 12 > hdlr.end) continue;
-    if (has(b, hdlr.body + 8, 'vide')) video = true;
+    if (!video && has(b, hdlr.body + 8, 'vide')) {
+      video = true;
+      const tkhd = inTrak.find((x) => x.type === 'tkhd');
+      if (tkhd) size = mp4Size(b, tkhd);
+    }
     if (!has(b, hdlr.body + 8, 'soun')) continue;
     const stsd = child(child(child(mdia, 'minf'), 'stbl'), 'stsd');
     if (!stsd || stsd.body + 16 > stsd.end || !has(b, stsd.body + 12, 'mp4a'))
       return null;
     sound = true;
   }
-  if (visits > ELEMENTS_MAX || !sound) return null;
-  return video ? 'video/mp4' : 'audio/mp4';
+  if (visits > ELEMENTS_MAX) return null;
+  const mvhd = inMoov.find((x) => x.type === 'mvhd');
+  return { video, sound, ms: mvhd ? mp4Length(b, mvhd) : 0, ...size };
 }
 
 // --- WebM -------------------------------------------------------------------------
 
 const EBML_DOC_TYPE = 0x4282;
 const SEGMENT = 0x18538067;
+const INFO = 0x1549a966;
+const TIMESTAMP_SCALE = 0x2ad7b1;
+const DURATION = 0x4489;
 const TRACKS = 0x1654ae6b;
 const CLUSTER = 0x1f43b675;
 const TRACK_ENTRY = 0xae;
 const TRACK_TYPE = 0x83;
 const CODEC_ID = 0x86;
+const VIDEO = 0xe0;
+const PIXEL_WIDTH = 0xb0;
+const PIXEL_HEIGHT = 0xba;
 const TRACK_VIDEO = 1;
 const TRACK_AUDIO = 2;
 
 /** An EBML element: its ID, where its body starts, and its end (null: unknown size). */
 type Element = { id: number; body: number; end: number | null };
+/** An element of known size, wholly inside what holds it. */
+type WholeElement = Element & { end: number };
 
 /** The element whose header starts at `at`, the header within `to`; null when malformed. */
 function element(b: Uint8Array, at: number, to: number): Element | null {
@@ -267,6 +365,19 @@ function element(b: Uint8Array, at: number, to: number): Element | null {
   return { id, body, end: unknown ? null : body + size };
 }
 
+/** The element at `at`, of known size and wholly inside `to`; null otherwise. */
+function wholeElement(b: Uint8Array, at: number, to: number): WholeElement | null {
+  const el = element(b, at, to);
+  return el && el.end !== null && el.end <= to ? { ...el, end: el.end } : null;
+}
+
+/** An unsigned element's value; callers cap how many bytes it may have. */
+function uint(b: Uint8Array, el: WholeElement): number {
+  let n = 0;
+  for (let i = el.body; i < el.end; i++) n = n * 256 + b[i];
+  return n;
+}
+
 /** Longest string element read: DocType and CodecID are a few bytes. */
 const TEXT_MAX = 64;
 
@@ -274,26 +385,63 @@ const TEXT_MAX = 64;
  * The text of a string element, trailing NUL padding dropped; '' (which
  * matches nothing) when longer than TEXT_MAX.
  */
-function text(b: Uint8Array, el: Element & { end: number }): string {
+function text(b: Uint8Array, el: WholeElement): string {
   let end = el.end;
   while (end > el.body && b[end - 1] === 0) end--;
   if (end - el.body > TEXT_MAX) return '';
   return String.fromCharCode(...b.subarray(el.body, end));
 }
 
+/** The length in ms an Info element gives, rounded; 0 when it gives none or is malformed. */
+function webmLength(b: Uint8Array, info: WholeElement): number {
+  let scale = 1_000_000; // nanoseconds a tick, EBML's default
+  let duration = 0;
+  let visits = 0;
+  for (let at = info.body; at < info.end;) {
+    const el = ++visits > ELEMENTS_MAX ? null : wholeElement(b, at, info.end);
+    if (!el) return 0;
+    at = el.end;
+    const length = el.end - el.body;
+    if (el.id === TIMESTAMP_SCALE) {
+      if (length > 8) return 0;
+      scale = uint(b, el);
+    } else if (el.id === DURATION) {
+      if (length !== 4 && length !== 8) return 0;
+      const view = new DataView(b.buffer, b.byteOffset + el.body, length);
+      duration = length === 4 ? view.getFloat32(0) : view.getFloat64(0);
+    }
+  }
+  return Math.round((duration * scale) / 1e6);
+}
+
+/** The pixel size a track's Video element gives; 0 × 0 when malformed. */
+function webmSize(b: Uint8Array, video: WholeElement): { w: number; h: number } {
+  let w = 0;
+  let h = 0;
+  let visits = 0;
+  for (let at = video.body; at < video.end;) {
+    const el = ++visits > ELEMENTS_MAX ? null : wholeElement(b, at, video.end);
+    if (!el) return { w: 0, h: 0 };
+    at = el.end;
+    if (el.end - el.body > 4) continue;
+    if (el.id === PIXEL_WIDTH) w = uint(b, el);
+    else if (el.id === PIXEL_HEIGHT) h = uint(b, el);
+  }
+  return { w, h };
+}
+
 /**
  * A WebM (DocType `webm`, not `matroska`) whose Segment reaches its Tracks
- * before any Cluster, the first sound track there being Opus; `video/webm`
- * when a video track exists.
+ * before any Cluster, the first sound track there, if any, being Opus: its
+ * tracks, the length its Info gives when that comes before the Tracks, and the
+ * size of its first video track.
  */
-function webm(b: Uint8Array): DiaryAudioType | null {
+function webm(b: Uint8Array): Movie | null {
+  // Only the elements that decide whether the file is taken count here: the
+  // walks for length and size, one of each a file, have limits of their own.
   let visits = 0;
-  /** The next element in [at, to), known size and wholly inside; null otherwise. */
-  const whole = (at: number, to: number): (Element & { end: number }) | null => {
-    if (++visits > ELEMENTS_MAX) return null;
-    const el = element(b, at, to);
-    return el && el.end !== null && el.end <= to ? { ...el, end: el.end } : null;
-  };
+  const whole = (at: number, to: number): WholeElement | null =>
+    ++visits > ELEMENTS_MAX ? null : wholeElement(b, at, to);
 
   const header = whole(0, b.length);
   if (!header) return null;
@@ -320,17 +468,20 @@ function webm(b: Uint8Array): DiaryAudioType | null {
 
   // In the Segment (its size often unknown, or past a cut-off end): Tracks before any Cluster.
   const segmentEnd = Math.min(segment.end ?? b.length, b.length);
-  let tracks: (Element & { end: number }) | null = null;
+  let info: WholeElement | null = null;
+  let tracks: WholeElement | null = null;
   for (let at = segment.body; at < segmentEnd && !tracks;) {
     if (++visits > ELEMENTS_MAX) return null;
     const el = element(b, at, segmentEnd);
     if (!el || el.id === CLUSTER || el.end === null || el.end > segmentEnd) return null;
     if (el.id === TRACKS) tracks = { ...el, end: el.end };
+    else if (el.id === INFO) info ??= { ...el, end: el.end };
     at = el.end;
   }
   if (!tracks) return null;
 
   let video = false;
+  let size = { w: 0, h: 0 };
   let firstSound: string | null = null;
   for (let at = tracks.body; at < tracks.end;) {
     const entry = whole(at, tracks.end);
@@ -339,19 +490,22 @@ function webm(b: Uint8Array): DiaryAudioType | null {
     if (entry.id !== TRACK_ENTRY) continue;
     let type = 0;
     let codec = '';
+    let picture: WholeElement | null = null;
     for (let p = entry.body; p < entry.end;) {
       const el = whole(p, entry.end);
       if (!el) return null;
       p = el.end;
       if (el.id === CODEC_ID) codec = text(b, el);
-      if (el.id === TRACK_TYPE && el.end - el.body <= 8) {
-        type = 0;
-        for (let i = el.body; i < el.end; i++) type = type * 256 + b[i];
-      }
+      if (el.id === TRACK_TYPE && el.end - el.body <= 8) type = uint(b, el);
+      if (el.id === VIDEO) picture = el;
     }
-    if (type === TRACK_VIDEO) video = true;
+    if (type === TRACK_VIDEO && !video) {
+      video = true;
+      if (picture) size = webmSize(b, picture);
+    }
     if (type === TRACK_AUDIO) firstSound ??= codec;
   }
-  if (firstSound !== 'A_OPUS') return null;
-  return video ? 'video/webm' : 'audio/webm';
+  if (firstSound !== null && firstSound !== 'A_OPUS') return null;
+  const ms = info ? webmLength(b, info) : 0;
+  return { video, sound: firstSound !== null, ms, ...size };
 }

@@ -325,7 +325,44 @@ function box(type: string, ...children: Uint8Array[]): Bytes {
 
 const fullBoxHead = () => new Uint8Array(4);
 
-function trak(handler: 'soun' | 'vide', format: string): Bytes {
+type Size = { w: number; h: number };
+
+/** A `tkhd`, all zeros but its version, and with `size` its matrix, width and height. */
+function tkhd(long: boolean, size?: Size, turned?: boolean): Bytes {
+  const body = new Uint8Array(long ? 96 : 84);
+  body[0] = long ? 1 : 0;
+  if (size) {
+    const view = new DataView(body.buffer);
+    const matrix = long ? 52 : 40; // a, b, u, c, d, v, x, y, w
+    if (turned) {
+      view.setUint32(matrix + 4, 0x00010000);
+      view.setUint32(matrix + 12, 0xffff0000);
+    } else {
+      view.setUint32(matrix, 0x00010000);
+      view.setUint32(matrix + 16, 0x00010000);
+    }
+    view.setUint32(matrix + 36, size.w * 2 ** 16); // 16.16 fixed point
+    view.setUint32(matrix + 40, size.h * 2 ** 16);
+  }
+  return box('tkhd', body);
+}
+
+/** An `mvhd`, all zeros but its version, timescale and duration. */
+function mvhd(long: boolean, timescale: number, duration: number): Bytes {
+  const body = new Uint8Array(long ? 112 : 100);
+  const view = new DataView(body.buffer);
+  if (long) {
+    body[0] = 1;
+    view.setUint32(20, timescale);
+    view.setBigUint64(24, BigInt(duration));
+  } else {
+    view.setUint32(12, timescale);
+    view.setUint32(16, duration);
+  }
+  return box('mvhd', body);
+}
+
+function trak(handler: 'soun' | 'vide', format: string, head: Bytes): Bytes {
   const hdlr = box(
     'hdlr',
     fullBoxHead(),
@@ -343,28 +380,49 @@ function trak(handler: 'soun' | 'vide', format: string): Bytes {
     stbl
   );
   const mdhd = box('mdhd', fullBoxHead(), new Uint8Array(20));
-  return box(
-    'trak',
-    box('tkhd', fullBoxHead(), new Uint8Array(80)),
-    box('mdia', mdhd, hdlr, minf)
-  );
+  return box('trak', head, box('mdia', mdhd, hdlr, minf));
 }
 
 /**
- * An M4A/MP4 skeleton: `ftyp`, `moov` with its tracks, an empty `mdat`.
+ * An M4A/MP4 skeleton: `ftyp`, `moov` with its tracks, an `mdat` of zeros.
  * `codec` is the sound track's sample entry (default `mp4a`); `video` adds an
- * `avc1` track first; `sound: false` leaves the sound track out.
+ * `avc1` track first; `sound: false` leaves the sound track out. `size` is the
+ * video track's picture as stored, `turned` its matrix a quarter turn (an
+ * upright phone video); `duration` is in units of `timescale` a second
+ * (default 1000); `long` writes the 64-bit header boxes. `mdat` is the bytes
+ * of media (default 16), and `moovLast` puts them before the `moov`, as a
+ * phone writes its files.
  */
 export function m4a(
-  opts: { codec?: 'mp4a' | 'alac'; video?: boolean; sound?: boolean } = {}
+  opts: {
+    codec?: 'mp4a' | 'alac';
+    video?: boolean;
+    sound?: boolean;
+    size?: Size;
+    turned?: boolean;
+    duration?: number;
+    timescale?: number;
+    long?: boolean;
+    mdat?: number;
+    moovLast?: boolean;
+  } = {}
 ): Bytes {
+  const long = opts.long ?? false;
   const traks: Uint8Array[] = [];
-  if (opts.video) traks.push(trak('vide', 'avc1'));
-  if (opts.sound ?? true) traks.push(trak('soun', opts.codec ?? 'mp4a'));
+  if (opts.video) traks.push(trak('vide', 'avc1', tkhd(long, opts.size, opts.turned)));
+  if (opts.sound ?? true) traks.push(trak('soun', opts.codec ?? 'mp4a', tkhd(long)));
   const brand = opts.video ? 'isom' : 'M4A ';
   const ftyp = box('ftyp', ascii(brand), u32be(0), ascii(brand), ascii('mp42'));
-  const moov = box('moov', box('mvhd', fullBoxHead(), new Uint8Array(96)), ...traks);
-  return concat([ftyp, box('free'), moov, box('mdat', new Uint8Array(16))]);
+  const timescale = opts.timescale ?? (opts.duration === undefined ? 0 : 1000);
+  const moov = box('moov', mvhd(long, timescale, opts.duration ?? 0), ...traks);
+  // Not through box(), which would copy a large body twice more.
+  const media = new Uint8Array(opts.mdat ?? 16);
+  const mdat = [u32be(8 + media.length), ascii('mdat'), media];
+  return concat(
+    opts.moovLast
+      ? [ftyp, box('free'), ...mdat, moov]
+      : [ftyp, box('free'), moov, ...mdat]
+  );
 }
 
 /** A HEIC image skeleton: `ftyp heic` and a `meta` box; no `moov`. */
@@ -402,13 +460,18 @@ const UNKNOWN_SIZE = Uint8Array.of(0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf
 /**
  * A WebM skeleton: EBML header (DocType `webm`, or `matroska`), a Segment of
  * unknown size (as MediaRecorder writes it) with Info, Tracks and one Cluster.
- * The sound track's codec is `A_OPUS` by default; `video` adds a VP8 track first.
+ * The sound track's codec is `A_OPUS` by default; `video` adds a VP8 track first;
+ * `sound: false` leaves the sound track out. `size` is the video track's picture,
+ * `seconds` the length its Info gives.
  */
 export function webm(
   opts: {
     video?: boolean;
     codec?: 'A_OPUS' | 'A_VORBIS';
     docType?: 'webm' | 'matroska';
+    sound?: boolean;
+    size?: Size;
+    seconds?: number;
   } = {}
 ): Bytes {
   const header = ebml(
@@ -422,19 +485,34 @@ export function webm(
     ebml([0x42, 0x85], Uint8Array.of(2)) // DocTypeReadVersion
   );
   const entries: Uint8Array[] = [];
-  const track = (n: number, type: number, codec: string) =>
+  const track = (n: number, type: number, codec: string, ...more: Uint8Array[]) =>
     ebml(
       [0xae],
       ebml([0xd7], Uint8Array.of(n)), // TrackNumber
       ebml([0x83], Uint8Array.of(type)), // TrackType
-      ebml([0x86], ascii(codec)) // CodecID
+      ebml([0x86], ascii(codec)), // CodecID
+      ...more
     );
-  if (opts.video) entries.push(track(entries.length + 1, 1, 'V_VP8'));
-  entries.push(track(entries.length + 1, 2, opts.codec ?? 'A_OPUS'));
-  const info = ebml(
-    [0x15, 0x49, 0xa9, 0x66],
-    ebml([0x2a, 0xd7, 0xb1], u32be(1000000).subarray(1))
-  );
+  if (opts.video) {
+    const picture = opts.size && [
+      ebml(
+        [0xe0], // Video
+        ebml([0xb0], u32be(opts.size.w)), // PixelWidth
+        ebml([0xba], u32be(opts.size.h)) // PixelHeight
+      ),
+    ];
+    entries.push(track(entries.length + 1, 1, 'V_VP8', ...(picture ?? [])));
+  }
+  if (opts.sound ?? true) {
+    entries.push(track(entries.length + 1, 2, opts.codec ?? 'A_OPUS'));
+  }
+  const facts = [ebml([0x2a, 0xd7, 0xb1], u32be(1000000).subarray(1))]; // TimestampScale
+  if (opts.seconds !== undefined) {
+    const ms = new Uint8Array(8);
+    new DataView(ms.buffer).setFloat64(0, opts.seconds * 1000);
+    facts.push(ebml([0x44, 0x89], ms)); // Duration
+  }
+  const info = ebml([0x15, 0x49, 0xa9, 0x66], ...facts);
   const tracks = ebml([0x16, 0x54, 0xae, 0x6b], ...entries);
   const cluster = ebml([0x1f, 0x43, 0xb6, 0x75], ebml([0xe7], Uint8Array.of(0)));
   return concat([
