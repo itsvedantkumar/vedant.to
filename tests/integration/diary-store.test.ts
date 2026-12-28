@@ -873,6 +873,44 @@ describe(
       }
     });
 
+    test('pendingUploads gives this uploader’s waiting files in order, null for any other id', async () => {
+      assert.deepEqual(await store.pendingUploads([], AGENT), []);
+      assert.deepEqual(await store.pendingUploads([id('u')], AGENT), [null]);
+      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
+      const now = Date.now();
+      const part = (b: number, at = now) => ({
+        b,
+        t: 'video/mp4' as const,
+        w: 0,
+        h: 0,
+        at,
+        k: 'v' as const,
+      });
+      await store.addPendingPhoto(id('p'), part(10), AGENT);
+      await store.addPendingPhoto(id('q'), part(20), AGENT);
+      await store.addPendingPhoto(id('k'), part(30), AGENT); // claimed by an entry
+      await store.addPendingPhoto(id('o'), part(40, now - HOUR - 1_000), AGENT); // expired
+      await store.addPendingPhoto(id('w'), part(50), store.OWNER_UPLOADER);
+      await store.addEntry(id('a'), 1_000, sealed('a'), [id('k')]);
+      await local.raw.send(['HSET', 'diary:photos', id('x'), '{"v":9}']);
+
+      const asked = ['q', 'u', 'k', 'o', 'w', 'x', 'p'].map(id);
+      assert.deepEqual(await store.pendingUploads(asked, AGENT), [
+        { v: 1, e: null, ...part(20) },
+        null,
+        null,
+        null,
+        null,
+        null,
+        { v: 1, e: null, ...part(10) },
+      ]);
+      // A connection that stored nothing holds none of them.
+      assert.deepEqual(await store.pendingUploads([id('p')], b64(16, 'z')), [null]);
+      assert.deepEqual(await store.pendingUploads([id('w')], store.OWNER_UPLOADER), [
+        { v: 1, e: null, ...part(50) },
+      ]);
+    });
+
     test('fileSizes gives each record’s bytes in order, null for an unknown or unreadable one', async () => {
       assert.deepEqual(await store.fileSizes([]), []);
       assert.deepEqual(await store.fileSizes([id('u')]), [null]);

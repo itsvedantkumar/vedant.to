@@ -23,6 +23,8 @@ import {
 } from '@/lib/diary/schema';
 import {
   DIARY_ENTRY_CT_MAX,
+  DIARY_VIDEO_UPLOAD_MAX,
+  DIARY_VIDEO_UPLOAD_PARTS_MAX,
   DIARY_VIDEO_URL_MAX,
   diaryAddEntryArgsSchema,
   diaryEntryCreateBodySchema,
@@ -257,13 +259,39 @@ test("the owner's file query takes a video type or a JPEG poster", () => {
   assert.equal(q({ t: 'video/webm', w: '-1' }).success, false);
 });
 
-test('add_entry takes one video, by link only', () => {
+test('add_entry takes one video, by link or by its uploaded pieces', () => {
   const ok = (a: unknown) => diaryAddEntryArgsSchema.safeParse(a).success;
   const link = { url: 'https://example.com/v.mp4' };
   assert.equal(ok({ video: [link] }), true);
   assert.equal(ok({ text: 'x', photos: [link], video: [link] }), true);
   assert.equal(ok({ video: [link, link] }), false);
-  assert.equal(ok({ video: [{ upload: newEntryId() }] }), false);
   assert.equal(ok({ video: [] }), false);
   assert.equal(DIARY_VIDEO_URL_MAX, 25 * 1024 * 1024);
+
+  const pieces = (n: number) => ({ upload: Array.from({ length: n }, newEntryId) });
+  assert.equal(ok({ video: [pieces(1)] }), true);
+  assert.equal(ok({ video: [pieces(DIARY_VIDEO_UPLOAD_PARTS_MAX)] }), true);
+  assert.equal(ok({ video: [pieces(41)] }), false);
+  assert.equal(ok({ video: [pieces(0)] }), false);
+  assert.equal(ok({ video: [pieces(1), pieces(1)] }), false);
+  assert.equal(ok({ video: [{ upload: newEntryId() }] }), false, 'not a list');
+  assert.equal(ok({ video: [{ upload: ['short'] }] }), false);
+  assert.equal(ok({ video: [{ ...link, ...pieces(1) }] }), false);
+  assert.equal(DIARY_VIDEO_UPLOAD_MAX, 100 * 1024 * 1024);
+
+  // A piece is attached once, across every list.
+  const same = newEntryId();
+  const repeatedIn = (a: unknown) =>
+    diaryAddEntryArgsSchema
+      .safeParse(a)
+      .error?.issues.filter((i) => i.message === 'each upload may be attached once')
+      .map((i) => i.path.join('.'));
+  assert.deepEqual(repeatedIn({ video: [{ upload: [same, same] }] }), ['video']);
+  for (const list of ['photos', 'audio']) {
+    assert.deepEqual(
+      repeatedIn({ [list]: [{ upload: same }], video: [{ upload: [same] }] }),
+      ['video'],
+      list
+    );
+  }
 });

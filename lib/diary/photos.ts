@@ -82,12 +82,12 @@ const QUALITY = 85;
  * RGBA PNG (582 KB, under the upload cap) raises peak memory by about 310 MB.
  */
 export const PHOTO_PIXELS_MAX = 50_000_000;
-/** Photos that may wait behind the one being processed; more are refused. */
+/** Jobs that may wait behind the running one in a jobQueue; more are refused. */
 export const PHOTO_QUEUE_WAITING_MAX = 8;
-/** How long one photo's processing may take before the queue moves on. */
+/** How long one job may take before its queue moves on. */
 export const PHOTO_JOB_TIMEOUT_MS = 20_000;
 
-/** The queue already holds PHOTO_QUEUE_WAITING_MAX waiting photos. */
+/** The queue already holds PHOTO_QUEUE_WAITING_MAX waiting jobs. */
 export class PhotoQueueBusy extends Error {
   constructor() {
     super('photo queue full');
@@ -103,36 +103,41 @@ export class PhotoJobTimeout extends Error {
   }
 }
 
-let queue: Promise<unknown> = Promise.resolve();
-/** Jobs in the queue: the one running (or about to) and those waiting. */
-let queued = 0;
-
 /**
- * Runs `work` after every earlier call's work has settled or timed out, so
- * image decodes on one instance do not overlap; a failure does not stop the
- * next. Rejects at once with PhotoQueueBusy when PHOTO_QUEUE_WAITING_MAX
- * calls are already waiting behind the running one, and with PhotoJobTimeout
- * when `work` takes longer than PHOTO_JOB_TIMEOUT_MS (the work itself cannot
- * be stopped; the queue just stops waiting for it).
+ * A queue of its own on this instance: the returned function runs `work`
+ * after every earlier call's work has settled or timed out, so jobs that hold
+ * a lot of memory do not overlap; a failure does not stop the next. Rejects at
+ * once with PhotoQueueBusy when PHOTO_QUEUE_WAITING_MAX calls are already
+ * waiting behind the running one, and with PhotoJobTimeout when `work` takes
+ * longer than PHOTO_JOB_TIMEOUT_MS (the work itself cannot be stopped; the
+ * queue just stops waiting for it).
  */
-export function oneAtATime<T>(work: () => Promise<T>): Promise<T> {
-  if (queued > PHOTO_QUEUE_WAITING_MAX) return Promise.reject(new PhotoQueueBusy());
-  queued++;
-  const start = (): Promise<T> => {
-    const late = Promise.withResolvers<never>();
-    const timer = setTimeout(
-      () => late.reject(new PhotoJobTimeout()),
-      PHOTO_JOB_TIMEOUT_MS
-    );
-    return Promise.race([Promise.resolve().then(work), late.promise]).finally(() => {
-      clearTimeout(timer);
-      queued--;
-    });
+export function jobQueue(): <T>(work: () => Promise<T>) => Promise<T> {
+  let queue: Promise<unknown> = Promise.resolve();
+  /** Jobs in the queue: the one running (or about to) and those waiting. */
+  let queued = 0;
+  return <T>(work: () => Promise<T>): Promise<T> => {
+    if (queued > PHOTO_QUEUE_WAITING_MAX) return Promise.reject(new PhotoQueueBusy());
+    queued++;
+    const start = (): Promise<T> => {
+      const late = Promise.withResolvers<never>();
+      const timer = setTimeout(
+        () => late.reject(new PhotoJobTimeout()),
+        PHOTO_JOB_TIMEOUT_MS
+      );
+      return Promise.race([Promise.resolve().then(work), late.promise]).finally(() => {
+        clearTimeout(timer);
+        queued--;
+      });
+    };
+    const run = queue.then(start, start);
+    queue = run.catch(() => {});
+    return run;
   };
-  const run = queue.then(start, start);
-  queue = run.catch(() => {});
-  return run;
 }
+
+/** The queue image decodes share. */
+export const oneAtATime = jobQueue();
 
 /** The image type `bytes` start like, by magic bytes; null for anything else. */
 export function sniffPhoto(bytes: Uint8Array): DiaryPhotoType | null {

@@ -27,9 +27,15 @@
 import { Resolver } from 'node:dns/promises';
 import { request } from 'node:https';
 import { BlockList, isIP, type LookupFunction } from 'node:net';
-import { NOT_AUDIO, NOT_VIDEO, sniffAudio, sniffVideo } from '@/lib/diary/audio';
+import {
+  NOT_AUDIO,
+  NOT_VIDEO,
+  sniffAudio,
+  sniffVideo,
+  type VideoInfo,
+} from '@/lib/diary/audio';
 import { readCapped, sniffPhoto } from '@/lib/diary/photos';
-import type { DiaryAudioType, DiaryPhotoType, DiaryVideoType } from '@/lib/diary/schema';
+import type { DiaryAudioType, DiaryPhotoType } from '@/lib/diary/schema';
 import {
   DIARY_AUDIO_URL_MAX,
   DIARY_PHOTO_URL_MAX,
@@ -186,7 +192,7 @@ export const photoTransport = {
   },
 };
 
-/** A downloaded file and the type it sniffed as, or why there is none. */
+/** A downloaded file and what it sniffed as, or why there is none. */
 export type LinkFetch<T> =
   { ok: true; bytes: Uint8Array<ArrayBuffer>; t: T } | { ok: false; reason: string };
 
@@ -261,10 +267,11 @@ export const fetchAudio = (link: string): Promise<LinkFetch<DiaryAudioType>> =>
   });
 
 /**
- * Downloads the video at `link`, byte for byte; a refusal says why, in words
- * an agent can relay.
+ * Downloads the video at `link`, byte for byte, with its type, length and
+ * size as its header gives them; a refusal says why, in words an agent can
+ * relay.
  */
-export const fetchVideo = (link: string): Promise<LinkFetch<DiaryVideoType>> =>
+export const fetchVideo = (link: string): Promise<LinkFetch<VideoInfo>> =>
   fetchLink(link, {
     accept: 'video/mp4, video/webm, application/octet-stream;q=0.9, */*;q=0.5',
     max: DIARY_VIDEO_URL_MAX,

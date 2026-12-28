@@ -4288,6 +4288,159 @@ for (const engine of ['chrome', 'webkit'] as const) {
     }
   );
 
+  test(
+    `agent video: a phone MP4 and a WebM sent in pieces through the link show in their own shape and play to the end, in ${name}`,
+    { skip, timeout: 300_000 },
+    async (t) => {
+      const take = await recordingIn(engine, { camera: { width: 720, height: 1280 } });
+      const webm = Buffer.from((await audioFixtures()).webmVideo.bytes);
+      const plain = plainMp4(take.bytes);
+      if (AVCONVERT_MISSING) t.diagnostic(AVCONVERT_MISSING);
+      const { context, page, errors } = await openVideoDiary(engine);
+      await page.setViewportSize(PHONE);
+      await unlock(page, errors, createButton(page));
+      const link = await connectAgent(page);
+      const agent = mcpClient(link);
+      await agent.initialize();
+      const { key } = await ownerKey();
+
+      /** Uploads `bytes` as `count` consecutive slices, in order; their ids. */
+      const sendPieces = async (bytes: Buffer, count: number): Promise<string[]> => {
+        const size = Math.ceil(bytes.length / count);
+        const ids: string[] = [];
+        for (let at = 0; at < bytes.length; at += size) {
+          const res = await fetch(`${link}/video`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: new Uint8Array(bytes.subarray(at, at + size)),
+          });
+          const text = await res.text();
+          assert.equal(res.status, 201, text);
+          const body: { video?: string } = JSON.parse(text);
+          assert.match(body.video ?? '', /^[A-Za-z0-9_-]{16}$/);
+          ids.push(String(body.video));
+        }
+        assert.equal(ids.length, count);
+        return ids;
+      };
+      /** Saves `bytes` as the agent's entry at `at`; its pieces and its video as the page reads it. */
+      const sendVideo = async (
+        bytes: Buffer,
+        count: number,
+        at: number,
+        text?: string
+      ) => {
+        const parts = await sendPieces(bytes, count);
+        const id = await saveEntry(agent, {
+          ...(text ? { text } : {}),
+          video: [{ upload: parts }],
+          at: isoIn(at, ZONE).slice(0, 19),
+        });
+        const [ref] = (await openedEntry(key, id)).video ?? [];
+        assert.ok(ref, `entry ${id} lists no video`);
+        assert.deepEqual(ref.parts, parts);
+        assert.ok(
+          (await storedVideo(key, parts)).equals(bytes),
+          'the stored video differs from the file sent'
+        );
+        return ref;
+      };
+
+      const wideAt = Date.now() - 60_000;
+      const wide = await sendVideo(webm, 2, wideAt, 'a wide one, with words');
+      assert.deepEqual([wide.t, wide.w, wide.h], ['video/webm', 64, 48]);
+      const sent = [{ what: 'the WebM', at: wideAt, ref: wide }];
+      if (plain) {
+        const tallAt = Date.now() - 180_000;
+        const tall = await sendVideo(plain, 3, tallAt);
+        assert.deepEqual([tall.t, tall.w, tall.h], ['video/mp4', take.ref.w, take.ref.h]);
+        assert.ok(tall.h > tall.w, `${tall.w} × ${tall.h} is not upright`);
+        near(tall.ms / 1000, take.ref.ms / 1000, "the MP4's length", 1.5);
+        sent.push({ what: 'the MP4', at: tallAt, ref: tall });
+      }
+
+      const [notVideo] = await sendPieces(Buffer.from('not a video'), 1);
+      const object = `${BUCKET}/diary/photos/${notVideo}`;
+      assert.ok(bucket.objects.has(object), 'the piece was not stored');
+      const refused = await agent.post({
+        id: 99,
+        method: 'tools/call',
+        params: { name: 'add_entry', arguments: { video: [{ upload: [notVideo] }] } },
+      });
+      const { result } = (await refused.json()) as { result: ToolResult };
+      assert.equal(result.isError, true);
+      assert.match(
+        result.content?.[0]?.text ?? '',
+        /not a video the diary can play .*Nothing was saved\./
+      );
+      assert.equal(bucket.objects.has(object), false, 'the refused piece was kept');
+
+      await page.goto(`${origin}/`);
+      await unlock(page, errors);
+      await until(
+        async () => (await videoGroups(page).count()) === sent.length,
+        "the agent's videos"
+      );
+      for (const { what, at, ref } of sent) {
+        const tile = page.getByRole('group', {
+          name: `video, ${formatTime(at, ZONE)} entry`,
+          exact: true,
+        });
+        await tile.waitFor();
+        assert.equal(await tile.locator('img').count(), 0, `${what} shows a first frame`);
+        // A WebM recorded live may carry no length: its tile then shows none.
+        assert.deepEqual(
+          await tile.getByText(/^\d+:\d\d$/).allInnerTexts(),
+          ref.ms > 0 ? [clock(ref.ms / 1000)] : [],
+          `${what}'s length`
+        );
+        const box = await tile.boundingBox();
+        assert.ok(box, `${what} is not on screen`);
+        const shape = box.width / box.height / (ref.w / ref.h);
+        assert.ok(
+          Math.abs(shape - 1) < 0.02,
+          `${what}, ${ref.w} × ${ref.h}, has a tile of ${box.width} × ${box.height}`
+        );
+        const isTall = ref.t === 'video/mp4';
+        await entryShot(
+          page,
+          isTall ? tile : page.getByRole('listitem').filter({ has: tile }),
+          `agent-upload-${engine}-${isTall ? 'tall' : 'wide-with-text'}`
+        );
+        // One piece after another, so that the MP4 is seen opening.
+        if (isTall)
+          await routeParts(context, ref.parts, (i, route) =>
+            partAfter(1500 * (i + 1))(i, route)
+          );
+        const s: Streamed = {
+          context,
+          page,
+          errors,
+          tile,
+          parts: ref.parts,
+          asked: partsAsked(page, ref.parts),
+          frame: (await watchTile(page, tile)).frame,
+        };
+        await playButton(tile).click();
+        if (isTall) {
+          await tile.getByRole('status', { name: /, \d+%$/ }).waitFor();
+          await entryShot(page, tile, `agent-upload-${engine}-opening`);
+          await firstFrame(s);
+          await entryShot(page, tile, `agent-upload-${engine}-playing`);
+        }
+        await toTheEnd(s, what);
+        assert.ok(
+          Number.isFinite(
+            await tile.locator('video').evaluate((v: HTMLVideoElement) => v.duration)
+          ),
+          `${what} never learned its length`
+        );
+      }
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+  );
+
   for (const fault of MSE_FAULTS)
     test(
       `stream: when ${fault}, the whole-file path plays the video, each part read once, in ${name}`,

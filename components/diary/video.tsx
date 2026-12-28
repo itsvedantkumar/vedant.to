@@ -381,9 +381,12 @@ export function EntryVideo({
             </span>
             <span
               aria-hidden="true"
-              className="absolute inset-x-0 bottom-0 h-0.5 bg-white/25"
+              className="absolute inset-x-3 bottom-3 h-1 overflow-hidden rounded-full bg-white/25"
             >
-              <span className="block h-full bg-white" style={{ width: `${percent}%` }} />
+              <span
+                className="block h-full rounded-full bg-white"
+                style={{ width: `${percent}%` }}
+              />
             </span>
           </div>
         )}

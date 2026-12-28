@@ -1,12 +1,19 @@
 // The agent link (app/api/diary/mcp/**, lib/diary/agent.ts): an MCP server
 // over streamable HTTP that adds, reads, searches and deletes diary entries,
-// with photos and audio, driven against the in-memory Upstash and R2 fakes
-// with a real diary built from the real crypto. Photo and audio links never
-// reach the network: the download's DNS and HTTP are mocked
-// (lib/diary/fetch-photo.ts photoTransport). Audio is synthetic bytes only.
+// with photos, audio and video, driven against the in-memory Upstash and R2
+// fakes with a real diary built from the real crypto. File links never reach
+// the network: the download's DNS and HTTP are mocked
+// (lib/diary/fetch-photo.ts photoTransport). Audio and video are synthetic
+// bytes only.
 // Outside production the diary is http://diary.localhost.
 import { afterEach, beforeEach, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { GetObjectCommand } from '@aws-sdk/client-s3';
 import sharp from 'sharp';
 import { stub } from '@/tests/alias-hook.mjs';
 import { limiter, resetLimiter } from '@/tests/fakes/ratelimit';
@@ -39,6 +46,9 @@ import {
   DIARY_AGENT_BODY_MAX,
   DIARY_AUDIO_UPLOAD_MAX,
   DIARY_PHOTO_UPLOAD_MAX,
+  DIARY_VIDEO_PART_UPLOAD_MAX,
+  DIARY_VIDEO_UPLOAD_MAX,
+  DIARY_VIDEO_UPLOAD_PARTS_MAX,
   DIARY_VIDEO_URL_MAX,
 } from '@/lib/validation';
 import { isoIn } from '@/lib/diary/day';
@@ -60,6 +70,8 @@ const pathPhotosRoute = await import('@/app/api/diary/mcp/[token]/photos/route')
 const headerPhotosRoute = await import('@/app/api/diary/mcp/photos/route');
 const pathAudioRoute = await import('@/app/api/diary/mcp/[token]/audio/route');
 const headerAudioRoute = await import('@/app/api/diary/mcp/audio/route');
+const pathVideoRoute = await import('@/app/api/diary/mcp/[token]/video/route');
+const headerVideoRoute = await import('@/app/api/diary/mcp/video/route');
 const store = await import('@/lib/diary/store');
 const { oneAtATime, PHOTO_QUEUE_WAITING_MAX, processPhoto } =
   await import('@/lib/diary/photos');
@@ -877,9 +889,31 @@ async function jpeg(width = 64, height = 48): Promise<Buffer> {
     .toBuffer();
 }
 
+/** Each upload endpoint: its path's last segment, its usual content type, its routes. */
+const UPLOADS = {
+  photo: {
+    leaf: 'photos',
+    type: 'image/jpeg',
+    header: headerPhotosRoute,
+    path: pathPhotosRoute,
+  },
+  audio: {
+    leaf: 'audio',
+    type: 'audio/ogg',
+    header: headerAudioRoute,
+    path: pathAudioRoute,
+  },
+  video: {
+    leaf: 'video',
+    type: 'application/octet-stream',
+    header: headerVideoRoute,
+    path: pathVideoRoute,
+  },
+};
+
 type Upload = {
-  /** Which endpoint: `<link>/photos` (the default) or `<link>/audio`. */
-  kind?: 'photo' | 'audio';
+  /** Which endpoint: `<link>/photos` (the default), `<link>/audio` or `<link>/video`. */
+  kind?: keyof typeof UPLOADS;
   token?: string;
   bearer?: boolean;
   contentType?: string;
@@ -888,14 +922,14 @@ type Upload = {
   length?: string | null;
 };
 
-/** POSTs raw bytes to the link's photo or audio upload endpoint. */
+/** POSTs raw bytes to one of the link's upload endpoints. */
 async function upload(bytes: Uint8Array, u: Upload = {}) {
   const token = u.token ?? diary.token;
-  const audio = u.kind === 'audio';
+  const { leaf, type, header, path } = UPLOADS[u.kind ?? 'photo'];
   const headers = new Headers({
     host: HOST,
     'x-vercel-forwarded-for': '203.0.113.9',
-    'content-type': u.contentType ?? (audio ? 'audio/ogg' : 'image/jpeg'),
+    'content-type': u.contentType ?? type,
   });
   if (u.length !== null) headers.set('content-length', u.length ?? String(bytes.length));
   if (u.bearer) headers.set('authorization', `Bearer ${token}`);
@@ -912,20 +946,16 @@ async function upload(bytes: Uint8Array, u: Upload = {}) {
           },
         })
       : data;
-  const leaf = audio ? 'audio' : 'photos';
-  const path = u.bearer ? `/api/diary/mcp/${leaf}` : `/api/diary/mcp/${token}/${leaf}`;
-  const req = new NextRequest(`http://${HOST}${path}`, {
+  const at = u.bearer ? `/api/diary/mcp/${leaf}` : `/api/diary/mcp/${token}/${leaf}`;
+  const req = new NextRequest(`http://${HOST}${at}`, {
     method: 'POST',
     headers,
     body,
     duplex: 'half',
   });
-  const [headerRoute, pathRoute] = audio
-    ? [headerAudioRoute, pathAudioRoute]
-    : [headerPhotosRoute, pathPhotosRoute];
   const res = u.bearer
-    ? await headerRoute.POST(req)
-    : await pathRoute.POST(req, { params: Promise.resolve({ token }) });
+    ? await header.POST(req)
+    : await path.POST(req, { params: Promise.resolve({ token }) });
   return {
     status: res.status,
     retryAfter: res.headers.get('retry-after'),
@@ -938,6 +968,13 @@ async function storedPhoto(id: string): Promise<Buffer> {
   const body = r2.objects.get(`${BUCKET}/diary/photos/${id}`);
   assert.ok(body, `no object for photo ${id}`);
   return Buffer.from(await openBytes(diary.key, body, photoAad(id)));
+}
+
+/** The sealed plaintext of entry `id`. */
+async function entryPlain(id: string) {
+  const entry = (await store.allEntries()).find((e) => e.id === id);
+  assert.ok(entry, `no entry ${id}`);
+  return JSON.parse(await open(diary.key, entry, entryAad(id)));
 }
 
 /** The sealed plaintext of the one stored entry. */
@@ -1780,8 +1817,13 @@ test('the instructions and add_entry ask for the audio file itself, never a tran
 
 // --- video ----------------------------------------------------------------------
 
-test('a video link is stored byte for byte, sealed as video, and listed as one part', async () => {
-  const input = m4a({ video: true });
+test('a video link is stored byte for byte, sealed as video, and listed with its length and size', async () => {
+  const input = m4a({
+    video: true,
+    size: { w: 720, h: 1280 },
+    duration: 42_000,
+    timescale: 1000,
+  });
   serveByUrl({ 'https://files.example/walk.mp4': input });
   const added = await tool('add_entry', {
     text: 'the walk',
@@ -1795,7 +1837,9 @@ test('a video link is stored byte for byte, sealed as video, and listed as one p
   const plain = await onlyEntryPlain();
   assert.equal(r2.puts.length, 1);
   const id = r2.puts[0].Key.replace('diary/photos/', '');
-  assert.deepEqual(plain.video, [{ t: 'video/mp4', parts: [id], ms: 0, w: 0, h: 0 }]);
+  assert.deepEqual(plain.video, [
+    { t: 'video/mp4', parts: [id], ms: 42_000, w: 720, h: 1280 },
+  ]);
   assert.equal(plain.audio, undefined);
   assert.equal(plain.photos, undefined);
 
@@ -1812,7 +1856,26 @@ test('a video link is stored byte for byte, sealed as video, and listed as one p
   assert.equal(record?.k, 'v');
   assert.equal(record?.t, 'video/mp4');
   assert.equal(record?.e, (await store.allEntries())[0].id);
+  // Its size stays inside the sealed entry, never in the clear.
+  assert.deepEqual([record?.w, record?.h], [0, 0]);
   assert.equal(await store.pendingPhoto(id), null);
+});
+
+test('a linked video without sound is saved, MP4 or WebM', async () => {
+  serveByUrl({
+    'https://files.example/silent.mp4': m4a({ video: true, sound: false }),
+    'https://files.example/silent.webm': webm({ video: true, sound: false }),
+  });
+  for (const [url, t] of [
+    ['https://files.example/silent.mp4', 'video/mp4'],
+    ['https://files.example/silent.webm', 'video/webm'],
+  ]) {
+    const added = await tool('add_entry', { video: [{ url }] });
+    assert.equal(added.isError, undefined, added.content[0].text);
+    assert.match(added.content[0].text, /^Saved for .* with 1 video \(id /);
+    const id = String(added.structuredContent?.id);
+    assert.equal((await entryPlain(id)).video[0].t, t);
+  }
 });
 
 test('a link that is not a video is refused, and nothing stays pending', async () => {
@@ -1912,6 +1975,7 @@ test('a pending part of the owner’s recording cannot be attached as an agent�
   );
   fake.zsets.set('diary:photo-pending', new Map([[part, NOW]]));
   assert.ok(await store.pendingPhoto(part), 'the stand-in record is pending');
+  fake.zsets.set('diary:photo-budget:owner', new Map([[`${part}:100`, NOW]]));
   for (const args of [{ audio: [{ upload: part }] }, { photos: [{ upload: part }] }]) {
     const r = await tool('add_entry', args);
     assert.equal(r.isError, true, JSON.stringify(args));
@@ -1920,16 +1984,29 @@ test('a pending part of the owner’s recording cannot be attached as an agent�
       r.content[0].text
     );
   }
+  const asVideo = await tool('add_entry', { video: [{ upload: [part] }] });
+  assert.equal(asVideo.isError, true);
+  assert.equal(asVideo.content[0].text, notWaiting(part));
+  assert.deepEqual(r2.gets, [], 'nothing of the owner’s is read');
   assert.deepEqual(await store.allEntries(), []);
   assert.ok(await store.pendingPhoto(part));
 });
 
-test('a video upload id, or two videos, fail the schema before any work', async () => {
+test('malformed video arguments fail the schema before any work', async () => {
   const get = mock.method(photoTransport, 'get', async () => {
     throw new Error('must not connect');
   });
+  const same = newEntryId();
   for (const args of [
     { video: [{ upload: newEntryId() }] },
+    { video: [{ upload: [] }] },
+    {
+      video: [
+        { upload: Array.from({ length: DIARY_VIDEO_UPLOAD_PARTS_MAX + 1 }, newEntryId) },
+      ],
+    },
+    { video: [{ upload: [same, same] }] },
+    { photos: [{ upload: same }], video: [{ upload: [same] }] },
     {
       video: [
         { url: 'https://files.example/a.mp4' },
@@ -1944,6 +2021,8 @@ test('a video upload id, or two videos, fail the schema before any work', async 
   }
   assert.equal(get.mock.callCount(), 0);
   assert.equal(r2.puts.length, 0);
+  assert.deepEqual(r2.gets, []);
+  assert.ok(!fake.calls.includes('hmget'), 'no upload was looked up');
 });
 
 test('reads count a video, never carry it', async () => {
@@ -2017,10 +2096,456 @@ test('without R2 an entry with video is refused before any download', async () =
   assert.equal(get.mock.callCount(), 0);
 });
 
-test('the instructions and add_entry explain video: a link to the file, only the owner watches', async () => {
+// --- video in pieces ------------------------------------------------------------
+
+/** Sends `bytes` through `<link>/video` as consecutive pieces of `size`; their ids. */
+async function sendPieces(bytes: Uint8Array, size: number): Promise<string[]> {
+  const ids: string[] = [];
+  for (let at = 0; at < bytes.length; at += size) {
+    const up = await upload(bytes.subarray(at, at + size), { kind: 'video' });
+    assert.equal(up.status, 201, JSON.stringify(up.json));
+    ids.push(String(up.json.video));
+  }
+  return ids;
+}
+
+/** What add_entry answers for a piece this link has not waiting. */
+function notWaiting(id: string): string {
+  return `Video 1: no uploaded piece ${id} is waiting (unknown, already used, older than an hour, or sent through another link). Upload the video again. Nothing was saved.`;
+}
+
+const objectAt = (id: string) => `${BUCKET}/diary/photos/${id}`;
+
+/** A 1080p MP4 of 150 s, its facts in the header. */
+const sizedMp4 = () =>
+  m4a({ video: true, size: { w: 1920, h: 1080 }, duration: 90_000, timescale: 600 });
+
+test('a piece of a video is stored as it came, sealed as video, pending and unsized', async () => {
+  const inThree = (bytes: Uint8Array) => {
+    const size = Math.ceil(bytes.length / 3);
+    return [0, 1, 2].map((i) => bytes.subarray(i * size, (i + 1) * size));
+  };
+  for (const [file, contentType, t] of [
+    [sizedMp4(), 'application/octet-stream', 'video/mp4'],
+    [sizedMp4(), 'video/quicktime', 'video/mp4'],
+    [webm({ video: true }), 'video/webm; codecs=opus', 'video/webm'],
+    // The bytes are not looked at yet: the type is what the upload said.
+    [webm({ video: true }), 'application/octet-stream', 'video/mp4'],
+  ] as const) {
+    for (const piece of inThree(file)) {
+      const up = await upload(piece, { kind: 'video', contentType });
+      assert.equal(up.status, 201, contentType);
+      assert.deepEqual(Object.keys(up.json).sort(), ['expires_in', 'video']);
+      assert.equal(up.json.expires_in, 3600);
+      const id = String(up.json.video);
+      assert.match(id, /^[A-Za-z0-9_-]{16}$/);
+
+      const record = await store.pendingPhoto(id);
+      assert.deepEqual(
+        [record?.k, record?.t, record?.w, record?.h, record?.b],
+        ['v', t, 0, 0, piece.length + 28]
+      );
+      const body = Buffer.from(storedObject(id));
+      for (const mark of ['ftyp', 'moov', 'webm']) assert.ok(!body.includes(mark), mark);
+      assert.deepEqual(
+        Buffer.from(await openBytes(diary.key, body, videoAad(id))),
+        Buffer.from(piece)
+      );
+      await assert.rejects(openBytes(diary.key, body, audioAad(id)));
+      await assert.rejects(openBytes(diary.key, body, photoAad(id)));
+      await assert.rejects(openBytes(diary.key, body, videoAad(newEntryId())));
+    }
+  }
+});
+
+test('piece refusals: type, size, empty, origin, token, expiry', async () => {
+  const piece = sizedMp4();
+  const text = await upload(piece, { kind: 'video', contentType: 'text/plain' });
+  assert.equal(text.status, 415);
+  assert.deepEqual(text.json, { error: 'expected a video' });
+
+  fake.calls.length = 0;
+  const declared = await upload(Buffer.from('x'), {
+    kind: 'video',
+    length: String(DIARY_VIDEO_PART_UPLOAD_MAX + 1),
+  });
+  assert.equal(declared.status, 413);
+  assert.deepEqual(fake.calls, [], 'refused before the token lookup');
+  const big = new Uint8Array(DIARY_VIDEO_PART_UPLOAD_MAX + 1);
+  assert.equal((await upload(big, { kind: 'video', length: null })).status, 413);
+
+  const empty = await upload(new Uint8Array(0), { kind: 'video' });
+  assert.equal(empty.status, 400);
+  assert.deepEqual(empty.json, { error: 'empty' });
+
+  const browser = await upload(piece, { kind: 'video', origin: 'https://evil.example' });
+  assert.equal(browser.status, 403);
+  const wrong = await upload(piece, {
+    kind: 'video',
+    token: `${diary.id}.${'A'.repeat(43)}`,
+  });
+  assert.equal(wrong.status, 404);
+  assert.equal(r2.puts.length, 0);
+  assert.deepEqual(fileState(), NOTHING_STORED);
+
+  const bearer = await upload(piece, { kind: 'video', bearer: true });
+  assert.equal(bearer.status, 201);
+
+  mock.timers.setTime(NOW + 91 * DAY_MS);
+  const expired = await upload(piece, { kind: 'video' });
+  assert.equal(expired.status, 410);
+  assert.match(String(expired.json.error), /expired after 90 days/);
+});
+
+test('the video upload path answers POST alone, so nothing there returns video', () => {
+  for (const route of [pathVideoRoute, headerVideoRoute]) {
+    assert.deepEqual(
+      Object.keys(route).filter((name) => /^[A-Z]+$/.test(name)),
+      ['POST']
+    );
+  }
+});
+
+test('pieces have their own hourly limit and share the daily budget and the cap', async () => {
+  const piece = sizedMp4();
+  limiter.answer = (prefix) => ({ success: prefix !== 'diary-agent-video-part' });
+  const limited = await upload(piece, { kind: 'video' });
+  assert.equal(limited.status, 429);
+  assert.deepEqual(limited.json, { error: 'too many files' });
+  assert.equal((await upload(await jpeg())).status, 201);
+  limiter.answer = (prefix) => ({ success: prefix !== 'diary-agent-photo' });
+  assert.equal((await upload(piece, { kind: 'video' })).status, 201);
+  resetLimiter();
+
+  const stored = r2.puts.length;
+  const budget = `diary:photo-budget:${diary.id}`;
+  fake.zsets.set(
+    budget,
+    new Map([[`${newEntryId()}:${store.PHOTO_AGENT_BYTES_PER_DAY - 100}`, NOW - 1_000]])
+  );
+  const spent = await upload(piece, { kind: 'video' });
+  assert.equal(spent.status, 429);
+  assert.deepEqual(spent.json, { error: 'daily storage budget used up' });
+  fake.zsets.delete(budget);
+
+  fake.strings.set('diary:photo-bytes', String(store.DIARY_PHOTO_BYTES_MAX - 10));
+  const full = await upload(piece, { kind: 'video' });
+  assert.equal(full.status, 409);
+  assert.deepEqual(full.json, { error: 'no room for more video' });
+  assert.equal(r2.puts.length, stored);
+
+  delete process.env.R2_BACKUP_BUCKET_NAME;
+  const off = await upload(piece, { kind: 'video' });
+  assert.equal(off.status, 503);
+  assert.deepEqual(off.json, { error: 'video unavailable' });
+});
+
+test('a piece whose store write fails leaves nothing behind', async () => {
+  mock.method(console, 'error', () => {});
+  r2.putsFail = true;
+  const up = await upload(sizedMp4(), { kind: 'video' });
+  assert.equal(up.status, 503);
+  assert.deepEqual(up.json, STORE_FAILED);
+  assert.deepEqual(fileState(), NOTHING_STORED);
+});
+
+test('add_entry attaches a video’s pieces in order, with its length and size', async () => {
+  const input = sizedMp4();
+  const ids = await sendPieces(input, Math.ceil(input.length / 3));
+  assert.equal(ids.length, 3);
+  const added = await tool('add_entry', { text: 'the walk', video: [{ upload: ids }] });
+  assert.equal(added.isError, undefined, added.content[0].text);
+  assert.match(added.content[0].text, /^Saved for .* with 1 video \(id /);
+  assert.equal(added.structuredContent?.video, 1);
+  assert.deepEqual((await onlyEntryPlain()).video, [
+    { t: 'video/mp4', parts: ids, ms: 150_000, w: 1920, h: 1080 },
+  ]);
+  const [entry] = await store.allEntries();
+  for (const id of ids) assert.equal((await store.livePhoto(id))?.e, entry.id);
+  assert.deepEqual(fileState().pending, []);
+  // A small file is read whole, each piece once.
+  assert.deepEqual(r2.gets.toSorted(), ids.map(objectAt).toSorted());
+
+  // Pieces belong to one entry.
+  const again = await tool('add_entry', { video: [{ upload: ids }] });
+  assert.equal(again.isError, true);
+  assert.equal(again.content[0].text, notWaiting(ids[0]));
+  assert.equal((await store.allEntries()).length, 1);
+});
+
+test('a phone’s MP4 with its index at the end is known from its first and last pieces', async () => {
+  const input = m4a({
+    video: true,
+    moovLast: true,
+    mdat: 40 * 1024 * 1024,
+    size: { w: 1920, h: 1080 },
+    turned: true,
+    duration: 90_000,
+    timescale: 600,
+  });
+  const ids = await sendPieces(input, DIARY_VIDEO_PART_UPLOAD_MAX);
+  assert.equal(ids.length, 11);
+  const added = await tool('add_entry', { video: [{ upload: ids }] });
+  assert.equal(added.isError, undefined, added.content[0].text);
+  assert.deepEqual((await onlyEntryPlain()).video, [
+    { t: 'video/mp4', parts: ids, ms: 150_000, w: 1080, h: 1920 },
+  ]);
+  assert.deepEqual(
+    r2.gets.toSorted(),
+    [...ids.slice(0, 2), ...ids.slice(-3)].map(objectAt).toSorted()
+  );
+});
+
+test('an index cut by the first read is judged whole, so its sound still counts', async () => {
+  // The leading read ends right before the sound track, which is not AAC.
+  const input = m4a({ video: true, codec: 'alac', moovLast: true, mdat: 8_050_000 });
+  const cut = Buffer.from(input).lastIndexOf('trak') - 4;
+  assert.ok(cut > 8_000_000 && cut < 8_100_000, String(cut));
+  const ids = [
+    ...(await sendPieces(input.subarray(0, 4_000_000), 4_000_000)),
+    ...(await sendPieces(input.subarray(4_000_000, cut), DIARY_VIDEO_PART_UPLOAD_MAX)),
+    ...(await sendPieces(input.subarray(cut), DIARY_VIDEO_PART_UPLOAD_MAX)),
+  ];
+  assert.equal(ids.length, 3);
+  const r = await tool('add_entry', { video: [{ upload: ids }] });
+  assert.equal(r.isError, true);
+  assert.equal(
+    r.content[0].text,
+    `Video 1: the uploaded file is ${NOT_VIDEO}. Nothing was saved.`
+  );
+});
+
+test('a WebM in pieces is saved as WebM, with or without sound', async () => {
+  for (const sound of [true, false]) {
+    const input = webm({ video: true, sound, size: { w: 720, h: 1280 }, seconds: 42.5 });
+    const ids = await sendPieces(input, Math.ceil(input.length / 2));
+    assert.equal(ids.length, 2);
+    const added = await tool('add_entry', { video: [{ upload: ids }] });
+    assert.equal(added.isError, undefined, added.content[0].text);
+    assert.deepEqual((await entryPlain(String(added.structuredContent?.id))).video, [
+      { t: 'video/webm', parts: ids, ms: 42_500, w: 720, h: 1280 },
+    ]);
+  }
+});
+
+test('pieces that are not a video are refused and discarded, with what the call linked', async () => {
+  const input = await jpeg();
+  serveByUrl({ 'https://files.example/a.jpg': input });
+  const ids = await sendPieces(input, Math.ceil(input.length / 2));
+  const r = await tool('add_entry', {
+    text: 'look',
+    photos: [{ url: 'https://files.example/a.jpg' }],
+    video: [{ upload: ids }],
+  });
+  assert.equal(r.isError, true);
+  assert.equal(
+    r.content[0].text,
+    `Video 1: the uploaded file is ${NOT_VIDEO}. Nothing was saved.`
+  );
+  assert.deepEqual(fileState(), NOTHING_STORED);
+  assert.equal(r2.objects.size, 0);
+  assert.deepEqual(await store.allEntries(), []);
+});
+
+/** A pending piece of `b` sealed bytes sent by `uploader`, its record alone. */
+function standInPiece(b: number, uploader: string): string {
+  const id = newEntryId();
+  fake.hsetRaw(
+    'diary:photos',
+    id,
+    JSON.stringify({ v: 1, e: null, b, t: 'video/mp4', w: 0, h: 0, at: NOW, k: 'v' })
+  );
+  for (const [key, member] of [
+    ['diary:photo-pending', id],
+    [`diary:photo-budget:${uploader}`, `${id}:${b}`],
+  ]) {
+    fake.zsets.set(key, (fake.zsets.get(key) ?? new Map()).set(member, NOW));
+  }
+  const bytes = Number(fake.strings.get('diary:photo-bytes') ?? 0);
+  fake.strings.set('diary:photo-bytes', String(bytes + b));
+  return id;
+}
+
+test('pieces over 100 MiB together are refused unread and discarded', async () => {
+  const whole = DIARY_VIDEO_UPLOAD_MAX / DIARY_VIDEO_PART_UPLOAD_MAX;
+  const ids = Array.from({ length: whole }, () =>
+    standInPiece(DIARY_VIDEO_PART_UPLOAD_MAX + 28, diary.id)
+  );
+  ids.push(standInPiece(1 + 28, diary.id));
+  const r = await tool('add_entry', { video: [{ upload: ids }] });
+  assert.equal(r.isError, true);
+  assert.equal(
+    r.content[0].text,
+    'Video 1: the video is larger than 100 MB. Nothing was saved.'
+  );
+  assert.deepEqual(r2.gets, []);
+  assert.deepEqual(fileState(), NOTHING_STORED);
+  assert.deepEqual(await store.allEntries(), []);
+
+  // Exactly 100 MiB passes the size check: it goes on to read the pieces.
+  mock.method(console, 'error', () => {});
+  const most = Array.from({ length: whole }, () =>
+    standInPiece(DIARY_VIDEO_PART_UPLOAD_MAX + 28, diary.id)
+  );
+  const read = await rpc('tools/call', {
+    name: 'add_entry',
+    arguments: { video: [{ upload: most }] },
+  });
+  assert.equal(read.status, 503);
+  assert.deepEqual(r2.gets.toSorted(), most.slice(0, 2).map(objectAt).toSorted());
+});
+
+test('a piece attaches only while it waits, as a video, for the link that sent it', async () => {
+  const input = sizedMp4();
+  const [good] = await sendPieces(input, input.length);
+  const unknown = newEntryId();
+  const foreign = standInPiece(100, 'B'.repeat(16));
+  const photo = String((await upload(await jpeg())).json.photo);
+  for (const id of [unknown, foreign, photo]) {
+    const r = await tool('add_entry', { video: [{ upload: [good, id] }] });
+    assert.equal(r.isError, true, id);
+    assert.equal(r.content[0].text, notWaiting(id));
+  }
+  // Nor is a piece a photo or an audio file.
+  for (const list of ['photos', 'audio']) {
+    const r = await tool('add_entry', { [list]: [{ upload: good }] });
+    assert.equal(r.isError, true, list);
+    assert.ok(r.content[0].text.includes(`no upload ${good} is waiting`), list);
+  }
+  assert.deepEqual(r2.gets, [], 'nothing is read');
+  // None of it was discarded.
+  for (const id of [good, foreign, photo]) assert.ok(await store.pendingPhoto(id), id);
+
+  mock.timers.setTime(NOW + 61 * 60_000);
+  const late = await tool('add_entry', { video: [{ upload: [good] }] });
+  assert.equal(late.isError, true);
+  assert.equal(late.content[0].text, notWaiting(good));
+  assert.deepEqual(await store.allEntries(), []);
+});
+
+test('an entry refused for another reason leaves the pieces waiting for a retry', async () => {
+  const input = sizedMp4();
+  const ids = await sendPieces(input, Math.ceil(input.length / 2));
+  const waiting = fileState();
+  fake.strings.set('diary:bytes', String(store.DIARY_BYTES_MAX));
+  const full = await tool('add_entry', { video: [{ upload: ids }] });
+  assert.equal(full.isError, true);
+  assert.equal(full.content[0].text, 'The diary is full; nothing was saved.');
+  assert.deepEqual(fileState(), waiting);
+  fake.strings.set('diary:bytes', '0');
+  const added = await tool('add_entry', { video: [{ upload: ids }] });
+  assert.equal(added.isError, undefined, added.content[0].text);
+});
+
+test('a piece that cannot be read back is a 503, and the same call works later', async () => {
+  const logged = mock.method(console, 'error', () => {});
+  const input = sizedMp4();
+  const ids = await sendPieces(input, Math.ceil(input.length / 2));
+  const waiting = fileState();
+  const call = { name: 'add_entry', arguments: { video: [{ upload: ids }] } };
+  const at = objectAt(ids[0]);
+  const sealed = storedObject(ids[0]);
+  const refused = async (why: string) => {
+    const r = await rpc('tools/call', call);
+    assert.equal(r.status, 503, why);
+    assert.deepEqual(r.json, { error: 'diary unavailable' }, why);
+    assert.deepEqual(fileState(), waiting, why);
+  };
+
+  r2.getsFail.add(at);
+  await refused('the read fails');
+  r2.getsFail.clear();
+  r2.objects.delete(at);
+  await refused('the object is missing');
+  r2.objects.set(at, sealed.slice(0, -1));
+  await refused('the object is short');
+  r2.objects.set(at, new Uint8Array(sealed.length));
+  await refused('the object does not open');
+  r2.objects.set(at, sealed);
+  // The log names the kind of failure, never a piece or the token.
+  const log = JSON.stringify(logged.mock.calls.map((c) => c.arguments));
+  for (const secret of [...ids, diary.token]) assert.ok(!log.includes(secret));
+
+  const added = await rpc('tools/call', call);
+  assert.equal(added.status, 200);
+  assert.match(added.json.result.content[0].text, /with 1 video/);
+});
+
+test('uploaded videos are read one add_entry at a time; past the queue a call is told to retry', async () => {
+  const ids = await sendPieces(sizedMp4(), 4_000_000);
+  const video = [{ upload: ids }];
+  const gate = Promise.withResolvers<void>();
+  const send = r2.send.bind(r2);
+  const held = mock.method(r2, 'send', async (cmd: unknown) => {
+    const answer = await send(cmd);
+    if (cmd instanceof GetObjectCommand) await gate.promise;
+    return answer;
+  });
+  try {
+    // One reading, PHOTO_QUEUE_WAITING_MAX behind it, and one too many.
+    const calls = Array.from({ length: PHOTO_QUEUE_WAITING_MAX + 2 }, () =>
+      tool('add_entry', { video })
+    );
+    const first = await Promise.race(calls);
+    assert.equal(first.isError, true);
+    assert.equal(
+      first.content[0].text,
+      'The diary is busy with other videos; try again in a moment. Nothing was saved.'
+    );
+    assert.deepEqual(r2.gets, [objectAt(ids[0])], 'one call reads at a time');
+    gate.resolve();
+    const results = await Promise.all(calls);
+    assert.equal(results.filter((r) => !r.isError).length, 1, 'one call claims it');
+  } finally {
+    gate.resolve();
+    held.mock.restore();
+  }
+});
+
+test('reads count an uploaded video and name no piece; delete_entry trashes every piece', async () => {
+  const input = sizedMp4();
+  const ids = await sendPieces(input, Math.ceil(input.length / 3));
+  const added = await tool('add_entry', { text: 'river', video: [{ upload: ids }] });
+  for (const read of [
+    await tool('read_entries'),
+    await tool('search_entries', { query: 'river' }),
+  ]) {
+    assert.match(read.content[0].text, /via instinct \(1 video\)\n {2}river/);
+    assert.equal(entriesOf(read)[0].video, 1);
+    const all = JSON.stringify(read);
+    for (const id of ids) assert.ok(!all.includes(id), 'a read names no piece');
+    assert.ok(all.length < 2_000, 'a read carries no bytes');
+  }
+
+  const stored = Number(fake.strings.get('diary:photo-bytes'));
+  const { id } = added.structuredContent as Entry;
+  assert.equal((await tool('delete_entry', { id })).isError, undefined);
+  for (const piece of ids) {
+    assert.equal(await store.livePhoto(piece), null);
+    assert.equal(fake.zsets.get('diary:photo-trash')?.get(piece), NOW);
+  }
+  assert.equal(Number(fake.strings.get('diary:photo-bytes')), 0);
+  assert.equal(Number(fake.strings.get('diary:photo-trash-bytes')), stored);
+});
+
+test('the instructions and add_entry explain video: a link or pieces, only the owner watches', async () => {
   const get = await send({ method: 'GET' });
   assert.match(get.body, /\nVideo\n/);
-  assert.match(get.body, /MP4 with AAC sound or WebM with Opus sound/);
+  assert.ok(
+    get.body.includes(
+      `d=$(mktemp -d) && split -b 4000000 video.mp4 "$d/" && for f in "$d"/*; do echo "$f"; curl -s --fail-with-body '<this link>/video' -H 'Content-Type: application/octet-stream' --data-binary @"$f" || break; echo; done`
+    )
+  );
+  assert.match(get.body, /up to 100 MB in all/);
+  assert.match(get.body, /MP4 or WebM, with or without sound/);
+  assert.match(get.body, /\{"upload": \["<id>", "<id>", …\]\}/);
+  assert.doesNotMatch(get.body, /no video upload/);
+  const bearer = await send({ method: 'GET', bearer: true });
+  assert.ok(
+    bearer.body.includes(
+      `curl -s --fail-with-body '<this endpoint>/video' -H 'Authorization: Bearer <your token>' -H 'Content-Type: application/octet-stream'`
+    )
+  );
   assert.match(get.body, /reads tell you an entry has a video, never the video/);
   assert.match(
     get.body,
@@ -2031,11 +2556,43 @@ test('the instructions and add_entry explain video: a link to the file, only the
     (t: { name: string }) => t.name === 'add_entry'
   );
   assert.match(add.description, /"video"/);
+  assert.match(add.description, /ids of its uploaded pieces in order \(up to 100 MB\)/);
   const { text, video } = add.inputSchema.properties;
   assert.match(text.description, /photos, audio or video/);
   assert.equal(
     video.description,
-    'One video, the original file: {"url": "https://…"}, a public https link, up to 25 MB; MP4 with AAC sound or WebM with Opus sound. Never a description instead.'
+    'One video, the original file: {"url": "https://…"} (preferred; a public https link, up to 25 MB) or {"upload": ["<id>", …]} (the ids the video upload endpoint gave, in the order sent; up to 100 MB in pieces of at most 4 MB). MP4 or WebM, with or without sound. Never a description instead.'
   );
   assert.equal(video.maxItems, 1);
+});
+
+test('the video upload command sends each file whole and alone, twice from one folder', async () => {
+  const get = await send({ method: 'GET' });
+  const command = /(?:d=.* && )?split -b.*; done/.exec(get.body)?.[0];
+  assert.ok(command, 'the instructions give a command');
+  const dir = await mkdtemp(join(tmpdir(), 'video-command-'));
+  /** Runs the command in `dir`, its pieces kept there, with `curl` standing in for curl. */
+  const run = async (curl: string): Promise<string> => {
+    const mktemp = 'mktemp() { command mktemp -d "$PWD/pieces.XXXXXX"; }';
+    const script = `${mktemp}; curl() { ${curl}; }; ${command} || :`;
+    return (await promisify(execFile)('sh', ['-c', script], { cwd: dir })).stdout;
+  };
+  try {
+    // A longer file first: none of its pieces may end up in the second video.
+    for (const size of [9_000_000, 5_000_000]) {
+      const file = Buffer.alloc(size, `${size} `);
+      await writeFile(join(dir, 'video.mp4'), file);
+      await writeFile(join(dir, 'sent'), '');
+      const said = await run('for a; do :; done; cat "${a#@}" >> sent; wc -c < "${a#@}"');
+      const sizes = (said.match(/^ *\d+$/gm) ?? []).map(Number);
+      assert.equal(sizes.length, Math.ceil(size / 4_000_000));
+      assert.ok(sizes.every((n) => n <= 4_000_000));
+      assert.ok((await readFile(join(dir, 'sent'))).equals(file), `${size} bytes arrive`);
+    }
+    // A refused piece ends the run, named, so no video is sent with a hole in it.
+    const refused = await run(`echo '{"error":"too many requests"}'; return 22`);
+    assert.match(refused, /^\S+\/pieces\.\S+\/aa\n\{"error":"too many requests"\}\n$/);
+  } finally {
+    await rm(dir, { recursive: true });
+  }
 });

@@ -107,7 +107,7 @@ export const DIARY_VIDEO_MS_MAX = 5 * 60_000;
 /**
  * A video as its entry lists it: its file cut into sealed parts, in order,
  * each an ordinary file in the photo store; its length and pixel size (0 when
- * unknown, as for an agent's video) and its first frame as a JPEG photo.
+ * unknown: an agent's video whose header does not say) and its first frame as a JPEG photo.
  */
 export const diaryVideoRefSchema = z.object({
   t: z.enum(DIARY_VIDEO_TYPES),
