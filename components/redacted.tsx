@@ -42,8 +42,17 @@ function parseTexts(body: unknown): Record<string, string> | null {
  * hold several paragraphs, so its line breaks show.
  */
 export function Reveal({ text }: { text: string }) {
+  const paragraphs = text.split(/\n{2,}/);
   return (
-    <span className="redacted-reveal ph-no-capture whitespace-pre-line">{text}</span>
+    <span className="redacted-reveal ph-no-capture whitespace-pre-line">
+      {paragraphs.length === 1
+        ? text
+        : paragraphs.map((paragraph, i) => (
+            <span key={i} className="block mb-3 last:mb-0">
+              {paragraph}
+            </span>
+          ))}
+    </span>
   );
 }
 

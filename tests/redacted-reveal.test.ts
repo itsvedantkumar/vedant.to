@@ -16,3 +16,14 @@ test('revealed text is blocked from session replay', () => {
   assert.ok(classes.includes('ph-no-capture'), `classes were ${JSON.stringify(classes)}`);
   assert.match(html, />secret line</);
 });
+
+test('paragraphs open as paragraphs, single line breaks stay inside them', () => {
+  const text = 'one\nstill one\n\ntwo';
+  const html = renderToStaticMarkup(createElement(Reveal, { text }));
+  const blocks = [...html.matchAll(/<span class="block[^"]*">([^<]*)<\/span>/g)];
+  assert.deepEqual(
+    blocks.map((m) => m[1]),
+    ['one\nstill one', 'two']
+  );
+  assert.match(html, /whitespace-pre-line/);
+});
