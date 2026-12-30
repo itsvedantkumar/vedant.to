@@ -1,4 +1,4 @@
-// Covers lib/renderers.tsx: the table, link and image renderers, driven
+// Covers lib/renderers.tsx: the table, link, image and redacted renderers, driven
 // through Keystatic's real DocumentRenderer from @keystatic/core/renderer and
 // react-dom/server's renderToStaticMarkup.
 //
@@ -10,7 +10,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { DocumentRenderer } from '@keystatic/core/renderer';
 import { SITE_URL } from '@/lib/constants';
-import { renderers } from '@/lib/renderers';
+import { componentBlocks, renderers } from '@/lib/renderers';
 import { site } from '@/site.config.mjs';
 
 // Minimal Keystatic document tree for a 2-column, header + 2-row table.
@@ -163,4 +163,26 @@ test('a .png asset-host body image is probed and rendered as .webp', async (t) =
 test('an external body image is rendered unchanged', async (t) => {
   const { src } = await renderBodyImage(t, 'https://example.com/a.png');
   assert.equal(src, 'https://example.com/a.png');
+});
+
+test('a redacted block renders one sealed strip, outside any paragraph', () => {
+  const document = [
+    { type: 'paragraph', children: [{ text: 'before' }] },
+    {
+      type: 'component-block',
+      component: 'redacted',
+      props: { line: 'r1.sealed' },
+      children: [{ type: 'component-inline-prop', children: [{ text: '' }] }],
+    },
+  ] as unknown as Parameters<typeof DocumentRenderer>[0]['document'];
+  const html = renderToStaticMarkup(
+    React.createElement(DocumentRenderer, {
+      document,
+      renderers: documentRenderers,
+      componentBlocks,
+    })
+  );
+  assert.equal(html.match(/<button[^>]*class="redacted-strip"/g)?.length, 1);
+  // The strip becomes a form when clicked, and a form inside a <p> is invalid.
+  assert.doesNotMatch(html, /<p[^>]*>(?:(?!<\/p>).)*<button/);
 });

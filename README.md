@@ -200,15 +200,16 @@ visitor show the detail. The verdicts are written back to PostHog so its own scr
 - Tests: `tests/visitor-*.test.ts`, `tests/posthog-*.test.ts`, `tests/analytics-*.test.ts`,
   `tests/visitors-page.test.ts`.
 
-## /whisper and /sidequests
+## /whisper and redacted lines
 
 `/whisper` takes anonymous messages behind a personal-trivia quiz kept in `WHISPER_QUIZ`.
 Messages go to a private R2 bucket (`WHISPER_BUCKET_NAME`) and are mailed through Resend.
 That bucket is **not** backed up.
 
-`/sidequests` has lines that open only with a password. The ciphertext lives in
-`REDACTED_LINES`; `POST /api/redact` decrypts it. Adding or rotating a line:
-[docs/ops.md](docs/ops.md#redacted-lines-sidequests).
+`/sidequests`, posts and daily entries can hold redacted lines, which open only with a
+password. The page and the repo carry them encrypted; `POST /api/redact` opens them with
+`REDACT_KEY`. Adding a line or changing the password:
+[docs/ops.md](docs/ops.md#redacted-lines).
 
 ## Ops
 

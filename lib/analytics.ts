@@ -47,6 +47,22 @@ export function isTrackedPath(pathname: string): boolean {
   );
 }
 
+/**
+ * Whether the reader's selection touches an element that opted out of capture
+ * (`ph-no-capture`: an opened redacted line). PostHog checks a copy only where
+ * the selection starts, so one that starts above the line would send its words.
+ */
+export function selectsUncaptured(
+  selection: Pick<Selection, 'rangeCount' | 'getRangeAt'> | null,
+  page: Pick<Document, 'querySelectorAll'>
+): boolean {
+  if (!selection) return false;
+  const secrets = [...page.querySelectorAll('.ph-no-capture')];
+  return Array.from({ length: selection.rangeCount }, (_, i) =>
+    selection.getRangeAt(i)
+  ).some((range) => secrets.some((secret) => range.intersectsNode(secret)));
+}
+
 /** Pathname of an absolute URL, or null when it does not parse. */
 export function pathnameOf(url: unknown): string | null {
   if (typeof url !== 'string') return null;

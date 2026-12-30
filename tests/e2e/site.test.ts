@@ -1,8 +1,8 @@
 // Browser test of the production build: `npm run e2e` (scripts/e2e.mjs).
 //
 // Starts `next start` on localhost with throwaway secrets, then drives a
-// headless browser through the home page, a blog post, the CMS login gate and
-// the diary host as a stranger sees it. Analytics and every third-party host
+// headless browser through the home page, a blog post, the redacted lines, the
+// CMS login gate and the diary host as a stranger sees it. Analytics and every third-party host
 // are answered with an empty 204, so a run sends nothing out and depends on
 // nothing outside the build except the asset host, whose images test 2 checks.
 import { after, afterEach, before, test } from 'node:test';
@@ -144,6 +144,49 @@ test('a post opens from the blog list and its images load', async () => {
 
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(consoleErrors, []);
+  await page.close();
+});
+
+test('one password opens a redacted line and pays for the others on the page', async () => {
+  const { page, pageErrors } = await openPage();
+  type Body = { lines: string[]; password: string; page: string };
+  const bodies: Body[] = [];
+  // The real key is only in production, so the test answers for the route.
+  await page.route('**/api/redact', async (route) => {
+    const body = route.request().postDataJSON() as Body;
+    bodies.push(body);
+    if (body.password !== 'right') {
+      return route.fulfill({ status: 401, json: { error: 'wrong' } });
+    }
+    const texts = Object.fromEntries(
+      body.lines.map((line, i) => [line, i === 0 ? 'clicked words' : `sibling ${i}`])
+    );
+    return route.fulfill({ json: { texts } });
+  });
+  await page.goto('/sidequests');
+  const strips = page.locator('main .redacted-strip');
+  assert.equal(await strips.count(), 5);
+
+  await strips.nth(1).click();
+  const input = page.getByLabel('Password', { exact: true });
+  await input.fill('guess');
+  await input.press('Enter');
+  await page.getByText('nope.').waitFor();
+  await input.fill('right');
+  await input.press('Enter');
+  await page.getByText('clicked words').waitFor();
+  assert.equal(await page.getByText(/^sibling/).count(), 0, 'a sibling opened by itself');
+
+  await page.getByRole('button', { name: 'Unlocked already' }).first().click();
+  await page.getByText(/^sibling/).waitFor();
+  assert.equal(await input.count(), 0, 'the sibling asked for the password again');
+
+  assert.equal(bodies.length, 2);
+  for (const body of bodies) {
+    assert.equal(body.page, '/sidequests');
+    assert.equal(new Set(body.lines).size, 5);
+  }
+  assert.deepEqual(pageErrors, []);
   await page.close();
 });
 

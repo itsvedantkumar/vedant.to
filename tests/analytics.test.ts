@@ -8,6 +8,7 @@ import {
   OWNER_COOKIE,
   ownerCookie,
   pathnameOf,
+  selectsUncaptured,
   shouldInitAnalytics,
   syncSessionRecording,
   UNTRACKED_PREFIXES,
@@ -96,4 +97,24 @@ test('PostHog starts on production builds of the site and never on the diary', (
   assert.equal(shouldInitAnalytics({ ...on, key: '' }), false);
   assert.equal(shouldInitAnalytics({ ...on, deployEnv: 'preview' }), false);
   assert.equal(shouldInitAnalytics({ ...on, deployEnv: undefined }), false);
+});
+
+// PostHog checks `ph-no-capture` only where a copied selection starts, so a
+// copy from the paragraph above an opened redacted line would send its words.
+test('selectsUncaptured: any selected range touching an opted-out element counts', () => {
+  const [open, other] = [{}, {}] as Node[];
+  const page = (secrets: Node[]) =>
+    ({ querySelectorAll: () => secrets }) as unknown as Document;
+  const selecting = (...touched: Node[][]) =>
+    ({
+      rangeCount: touched.length,
+      getRangeAt: (i: number) => ({
+        intersectsNode: (node: Node) => touched[i].includes(node),
+      }),
+    }) as unknown as Selection;
+  assert.equal(selectsUncaptured(selecting([open]), page([other, open])), true);
+  assert.equal(selectsUncaptured(selecting([], [open]), page([open])), true);
+  assert.equal(selectsUncaptured(selecting([other]), page([open])), false);
+  assert.equal(selectsUncaptured(selecting([open]), page([])), false);
+  assert.equal(selectsUncaptured(null, page([open])), false);
 });

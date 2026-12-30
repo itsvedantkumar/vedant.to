@@ -14,16 +14,17 @@ in angle brackets is a name you pick or a value a service gives you.
 | Back office (`admin.` host) | `app/dashboard/`, `docs/admin.md`           | No. The CMS at `/keystatic` and analytics.                      |
 | CMS at `/keystatic`         | `keystatic.config.ts`, passkey gate         | No. Commits to `main` on GitHub in production.                  |
 | `/whisper` (anonymous mail) | `app/(site)/whisper/`, `app/api/whisper/`   | Yes. Fails closed (503) until its variables are set.            |
-| `/sidequests` (locked text) | `app/(site)/sidequests/`, `app/api/redact/` | Yes. Locked lines answer 401 until `REDACTED_LINES` is set.     |
+| `/sidequests`, locked text  | `app/(site)/sidequests/`, `app/api/redact/` | Yes. Locked lines answer 503 until `REDACT_KEY` is set.         |
 | Private diary               | `app/diary/`, `lib/diary/`, `diary.` host   | Partly. See [Known gaps](#known-gaps).                          |
 | Ops Worker                  | `ops/worker/`                               | Recommended: daily backups, health checks, deploy-failure mail. |
 | Legacy archive Worker       | `legacy/`, `legacy:*` scripts               | Yes, and it serves the original owner's old site: delete it.    |
 
 To drop `/whisper` or `/sidequests` instead of leaving them closed, delete their route
-folders above, `lib/whisper-quiz.ts` or `lib/redact*.ts`, `components/redacted.tsx`,
-`scripts/redact.mjs` and their tests (`tests/whisper-*.test.ts`, `tests/redact*.test.ts`),
-then run `npm run verify` and fix what it names (the `/sidequests` link in
-`app/(site)/page.tsx`, `app/og/cards.ts`). To drop the legacy archive, see
+folders above, `lib/whisper-quiz.ts` or `lib/redact*`, `lib/cms-redacted.mjs`,
+`components/redacted.tsx`, `scripts/redact*.mjs` and their tests (`tests/whisper-*.test.ts`,
+`tests/redact*.test.ts`), then run `npm run verify` and fix what it names (the `/sidequests`
+link in `app/(site)/page.tsx`, `app/og/cards.ts`, the redacted block in `keystatic.config.ts`,
+`lib/cms-fields.mjs` and `lib/renderers.tsx`). To drop the legacy archive, see
 [Known gaps](#known-gaps).
 
 ## Prerequisites
@@ -179,7 +180,7 @@ openssl rand -hex 32
 | `WHISPER_BUCKET_NAME`                   | Production          | `/whisper` (503 without it). Not backed up.                          | `<whisper-bucket>`                                                 |
 | `WHISPER_TO_EMAIL`                      | Production          | `/whisper`: where messages are mailed                                | Your address.                                                      |
 | `PROXYCHECK_API_KEY`                    | Production          | Optional: VPN detection on `/whisper`                                | proxycheck.io key; unkeyed free tier without it.                   |
-| `REDACTED_LINES`                        | Production          | `/sidequests` locked lines (401 without it)                          | Made by `scripts/redact.mjs`; runbook in `docs/ops.md`.            |
+| `REDACT_KEY`                            | Production          | Redacted lines (503 without it)                                      | Made by `scripts/redact-keygen.mjs`; runbook in `docs/ops.md`.     |
 | `NEXT_PUBLIC_POSTHOG_KEY`               | Production          | Optional analytics, inlined at build                                 | PostHog public token. Empty: no analytics.                         |
 | `CLOUDFLARE_API_TOKEN`                  | Your shell          | `wrangler` (`ops:deploy`, secrets, `r2 object get`), `legacy:deploy` | Cloudflare API token.                                              |
 | `LEGACY_SOURCE`, `LEGACY_ORIGIN`        | Your shell          | `legacy:mirror` / `legacy:verify` overrides                          | Unused once `legacy/` is gone.                                     |
@@ -287,7 +288,10 @@ whisper bucket is not backed up. Restore steps are in `README.md`, "Recovery".
 ### 9. Optional
 
 - `/whisper`: set its variables (step 4), redeploy.
-- `/sidequests`: add lines with the runbook in `docs/ops.md` ("Redacted lines").
+- Redacted lines: the public key in the repo is the original owner's. Make your own with
+  `REDACT_PASSWORD` set: `node scripts/redact-keygen.mjs --force`, commit
+  `lib/redact-public-key.mjs`, set the printed value as `REDACT_KEY` (step 4) and keep a copy.
+  Then add lines with the runbook in `docs/ops.md` ("Redacted lines").
 - The diary's second copy on Backblaze B2: create a Backblaze account, generate its master
   application key, then run `node scripts/diary-mirror-setup.mjs <bucket-name> <out.env>` with
   `B2_MASTER_KEY_ID` and `B2_MASTER_APPLICATION_KEY` set. It makes the bucket and two keys (one
@@ -338,7 +342,7 @@ Owner-specific or hard to switch off in code today; not handled by `site.config.
 - **`/cal` redirect**: `next.config.mjs` sends `/cal` to the original owner's booking
   link. Change or delete it.
 - **`/sidequests` prose and `site.links`**: `app/(site)/sidequests/page.tsx` is the
-  original owner's text, with `<Redacted id=…>` lines. `site.links.iafIndia` is read by
+  original owner's text, with `<Redacted line=…>` strips only that owner's key opens. `site.links.iafIndia` is read by
   name in `lib/constants.ts` (`IAF_PROFILE_URL`) and that page. Rewrite both or delete the
   page.
 - **Legacy archive coupling**: removing `legacy/` also means removing

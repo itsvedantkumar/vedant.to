@@ -11,12 +11,20 @@
 // tests/helpers/cms-save.ts mirrors what the admin UI does around them.
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import { SLUG_PATTERN } from '@/lib/cms-fields.mjs';
+import { sealLine } from '@/lib/redact-line.mjs';
 import { stub } from '@/tests/alias-hook.mjs';
 import {
   cmsLoad,
@@ -71,6 +79,13 @@ const img = (filename: string, content: Uint8Array, alt = '', title = ''): Node 
   title,
   children: [{ text: '' }],
 });
+const redacted = (line: string | null, problem: string | null = null): Node => ({
+  type: 'component-block',
+  component: 'redacted',
+  props: { line: { line, problem } },
+  children: [{ type: 'component-inline-prop', children: [{ text: '' }] }],
+});
+const SEALED = await sealLine('nobody may read this in the repo');
 const upload = (filename: string, data: Uint8Array) => ({
   filename,
   data,
@@ -259,6 +274,30 @@ const cases: Case[] = [
     accepted: true,
   },
   {
+    name: 'a post with a redacted line between paragraphs',
+    collection: 'posts',
+    state: post({ content: [p('Before.'), redacted(SEALED), p('After.')] }),
+    accepted: true,
+  },
+  {
+    name: 'a daily entry that is one redacted line',
+    collection: 'daily',
+    state: {
+      slug: { name: '2-may-2026', slug: '2-may-2026' },
+      date: '2026-05-02',
+      draft: false,
+      content: [redacted(SEALED)],
+    },
+    accepted: true,
+  },
+  {
+    name: 'a redacted line that is not sealed',
+    collection: 'posts',
+    state: post({ content: [p('Before.'), redacted(null, 'The reason.')] }),
+    accepted: false,
+    message: /^The reason\.$/,
+  },
+  {
     name: 'a quote',
     collection: 'quotes',
     state: { slug: { name: 'a-quote', slug: 'a-quote' }, quote: 'Something said.' },
@@ -410,6 +449,29 @@ for (const c of cases) {
     );
   });
 }
+
+test('a redacted block in a file opens sealed, or says why it cannot be saved', (t) => {
+  const root = tempRoot(t);
+  cmsSave(root, collections.posts, post({ content: [redacted(SEALED)] }));
+  const path = join(root, 'content/posts/a-post.mdoc');
+  const saved = readFileSync(path, 'utf8');
+  const open = (line: string) => {
+    writeFileSync(path, saved.replace(SEALED, line));
+    const state = cmsLoad(root, collections.posts, 'a-post');
+    const block = (state.content as Node[]).find((n) => n.type === 'component-block');
+    return { value: block?.props, refused: cmsValidate(collections.posts, state) };
+  };
+  assert.deepEqual(open(SEALED), {
+    value: { line: { line: SEALED, problem: null } },
+    refused: null,
+  });
+  assert.match(open('').refused ?? '', /is empty\. Write its words or remove it/);
+
+  // The words of a hand-typed tag must not enter the editor's state.
+  const plain = open('typed by hand');
+  assert.match(plain.refused ?? '', /is not encrypted, so its words are public/);
+  assert.doesNotMatch(JSON.stringify(plain.value), /typed by hand/);
+});
 
 // ── the real content ───────────────────────────────────────────────────────
 

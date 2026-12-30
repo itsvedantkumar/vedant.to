@@ -1,58 +1,57 @@
+// Covers lib/redact.ts: the private key that opens the redacted lines is only
+// ever stored locked under the password.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { encryptLine, decryptLine, parseRedactedLines } from '@/lib/redact';
+import { generateRecoveryKeyPair } from '@/lib/diary/crypto.mjs';
+import { parseWrappedKey, unwrapRedactKey, wrapRedactKey } from '@/lib/redact';
 
-const TEXT = 'the line nobody gets to read without the password';
 const PASSWORD = 'correct horse battery staple';
+const { privateJwk } = await generateRecoveryKeyPair();
+const wrapped = await wrapRedactKey(privateJwk, PASSWORD);
 
-test('round-trips with the right password', async () => {
-  const payload = await encryptLine(TEXT, PASSWORD);
-  assert.equal(await decryptLine(payload, PASSWORD), TEXT);
+test('the right password gives the key back', async () => {
+  assert.deepEqual(await unwrapRedactKey(wrapped, PASSWORD), privateJwk);
 });
 
-test('payload carries no plaintext', async () => {
-  const payload = await encryptLine(TEXT, PASSWORD);
-  const blob = JSON.stringify(payload);
-  assert.ok(!blob.includes('nobody'));
+test('the wrapped key shows neither the key nor the password', () => {
+  const blob = JSON.stringify(wrapped);
+  const bytes = Buffer.from(wrapped.data, 'base64').toString('latin1');
   assert.ok(!blob.includes(PASSWORD));
+  assert.ok(!blob.includes(privateJwk.d!) && !bytes.includes(privateJwk.d!));
 });
 
-test('wrong password resolves to null, not a throw', async () => {
-  const payload = await encryptLine(TEXT, PASSWORD);
-  assert.equal(await decryptLine(payload, 'wrong'), null);
-  assert.equal(await decryptLine(payload, ''), null);
+test('a wrong password resolves to null, not a throw', async () => {
+  assert.equal(await unwrapRedactKey(wrapped, 'wrong'), null);
+  assert.equal(await unwrapRedactKey(wrapped, ''), null);
 });
 
-test('tampered or malformed ciphertext resolves to null', async () => {
-  const payload = await encryptLine(TEXT, PASSWORD);
-  const bytes = Buffer.from(payload.data, 'base64');
+test('a changed byte resolves to null', async () => {
+  const bytes = Buffer.from(wrapped.data, 'base64');
   bytes[0] ^= 0xff;
-  assert.equal(
-    await decryptLine({ ...payload, data: bytes.toString('base64') }, PASSWORD),
-    null
-  );
-  assert.equal(await decryptLine({ ...payload, data: 'AA==' }, PASSWORD), null);
-  assert.equal(await decryptLine({ ...payload, salt: 'AA==' }, PASSWORD), null);
+  const tampered = { ...wrapped, data: bytes.toString('base64') };
+  assert.equal(await unwrapRedactKey(tampered, PASSWORD), null);
 });
 
-test('fresh salt and iv per call', async () => {
-  const a = await encryptLine(TEXT, PASSWORD);
-  const b = await encryptLine(TEXT, PASSWORD);
-  assert.notEqual(a.salt, b.salt);
-  assert.notEqual(a.iv, b.iv);
-  assert.notEqual(a.data, b.data);
+test('fresh salt and iv per wrap', async () => {
+  const again = await wrapRedactKey(privateJwk, PASSWORD);
+  assert.notEqual(again.salt, wrapped.salt);
+  assert.notEqual(again.iv, wrapped.iv);
+  assert.notEqual(again.data, wrapped.data);
 });
 
-test('parseRedactedLines fails closed on garbage', async () => {
-  assert.deepEqual(parseRedactedLines(undefined), {});
-  assert.deepEqual(parseRedactedLines('not json'), {});
-  assert.deepEqual(
-    parseRedactedLines('{"Bad Id!":{"salt":"a","iv":"b","data":"c"}}'),
-    {}
-  );
-  assert.deepEqual(parseRedactedLines('{"x":{"salt":"a"}}'), {});
-  const payload = await encryptLine(TEXT, PASSWORD);
-  assert.deepEqual(parseRedactedLines(JSON.stringify({ birthday: payload })), {
-    birthday: payload,
-  });
+test('parseWrappedKey takes what wrapRedactKey made and nothing else', () => {
+  assert.deepEqual(parseWrappedKey(JSON.stringify(wrapped)), wrapped);
+  for (const raw of [
+    undefined,
+    '',
+    'not json',
+    'null',
+    '{}',
+    JSON.stringify({ ...wrapped, salt: 'AA==' }),
+    JSON.stringify({ ...wrapped, iv: 'AA==' }),
+    JSON.stringify({ ...wrapped, data: 'AA==' }),
+    JSON.stringify({ ...wrapped, data: 'not base64!' }),
+  ]) {
+    assert.equal(parseWrappedKey(raw), null, String(raw).slice(0, 40));
+  }
 });

@@ -3,7 +3,7 @@ import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { DocumentRenderer } from '@keystatic/core/renderer';
 import { getPublishedDailyEntries, getPublishedDailyEntry } from '@/lib/daily';
-import { renderers } from '@/lib/renderers';
+import { componentBlocks, renderers } from '@/lib/renderers';
 import { createMetadata } from '@/lib/metadata';
 import { articleSchema } from '@/lib/json-ld';
 import { normalizeDoc } from '@/lib/normalize-doc';
@@ -80,7 +80,11 @@ export default async function DailyEntry({
       />
       <h1 className="text-2xl font-medium tracking-tight mb-8">{dateLabel}</h1>
       <article>
-        <DocumentRenderer document={content} renderers={renderers} />
+        <DocumentRenderer
+          document={content}
+          renderers={renderers}
+          componentBlocks={componentBlocks}
+        />
       </article>
 
       {(newer || older) && (

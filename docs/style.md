@@ -78,7 +78,7 @@ dark:focus:border-zinc-600`, and always labelled (`<label>` or `aria-label`).
 
 ## Exceptions
 
-- Redacted strips on `/sidequests` (`.redacted-*` in `app/globals.css`).
+- Redacted strips, on any page (`.redacted-*` in `app/globals.css`).
 - Code blocks: always dark (`pre` in `app/globals.css`).
 - The 404's hidden hint: decoration, `aria-hidden` and `select-none`, so the contrast floor
   does not apply.

@@ -7,7 +7,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SITE_URL } from '@/lib/constants';
-import { encryptLine } from '@/lib/redact';
+import { generateRecoveryKeyPair } from '@/lib/diary/crypto.mjs';
+import { wrapRedactKey } from '@/lib/redact';
+import { sealLine } from '@/lib/redact-line.mjs';
 import { stub } from '@/tests/alias-hook.mjs';
 import { limiter, resetLimiter } from '@/tests/fakes/ratelimit';
 import { setRedis } from '@/tests/fakes/redis';
@@ -17,9 +19,9 @@ stub('@/lib/redis', '@/tests/fakes/redis');
 setRedis({ set: async () => null });
 
 const PASSWORD = 'misery loves tests';
-process.env.REDACTED_LINES = JSON.stringify({
-  birthday: await encryptLine('secret line', PASSWORD),
-});
+const { publicJwk, privateJwk } = await generateRecoveryKeyPair();
+const LINE = await sealLine('secret line', publicJwk);
+process.env.REDACT_KEY = JSON.stringify(await wrapRedactKey(privateJwk, PASSWORD));
 
 // Dynamic, not static: the stubs above have to be in place before the route
 // and its imports load, and static imports are hoisted above them.
@@ -27,7 +29,7 @@ const { POST } = await import('@/app/api/redact/route');
 const { NextRequest } = await import('next/server');
 
 function post(): InstanceType<typeof NextRequest> {
-  const raw = JSON.stringify({ id: 'birthday', password: PASSWORD });
+  const raw = JSON.stringify({ lines: [LINE], password: PASSWORD, page: '/daily/x' });
   return new NextRequest(`${SITE_URL}/api/redact`, {
     method: 'POST',
     headers: {
@@ -82,5 +84,5 @@ test('a limiter error in production refuses with 503', async () => {
 test('an allowed budget still opens the line in production', async () => {
   const res = await inProduction({ success: true }, () => POST(post()));
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { texts: { birthday: 'secret line' } });
+  assert.deepEqual(await res.json(), { texts: { [LINE]: 'secret line' } });
 });

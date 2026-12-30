@@ -263,13 +263,13 @@ export function whisperEnv(): z.output<typeof whisperSchema> {
 // --- redacted lines ----------------------------------------------------------
 
 const redactSchema = z.object({
-  /** JSON map of id → { salt, iv, data }; produced by scripts/redact.mjs. */
-  REDACTED_LINES: optional(z.string().min(2).max(65536)),
+  /** JSON { salt, iv, data }; produced by scripts/redact-keygen.mjs. */
+  REDACT_KEY: optional(secret),
 });
 
 /** Raw JSON (validated for shape in lib/redact.ts). Undefined when unset. */
-export function rawRedactedLines(): string | undefined {
-  return parseGroup('redact', redactSchema).REDACTED_LINES;
+export function rawRedactKey(): string | undefined {
+  return parseGroup('redact', redactSchema).REDACT_KEY;
 }
 
 /**

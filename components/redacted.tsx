@@ -6,6 +6,8 @@ import {
   getSealed,
   getShown,
   learn,
+  linesOnPage,
+  register,
   show,
   subscribe,
 } from '@/lib/redacted-store';
@@ -23,7 +25,7 @@ const MISS_TEXT: Record<Miss, string> = {
   down: 'unavailable right now.',
 };
 
-/** `{ texts: { id: line } }` — every line the password opened. */
+/** `{ texts: { [sealed line]: words } }`: every line the password opened. */
 function parseTexts(body: unknown): Record<string, string> | null {
   if (typeof body !== 'object' || body === null || !('texts' in body)) return null;
   const { texts } = body;
@@ -36,30 +38,45 @@ function parseTexts(body: unknown): Record<string, string> | null {
 
 /**
  * The opened line. `ph-no-capture` is PostHog's replay blockClass and
- * autocapture opt-out: the plaintext must never reach a recording.
+ * autocapture opt-out: the plaintext must never reach a recording. A line can
+ * hold several paragraphs, so its line breaks show.
  */
 export function Reveal({ text }: { text: string }) {
-  return <span className="redacted-reveal ph-no-capture">{text}</span>;
+  const paragraphs = text.split(/\n{2,}/);
+  return (
+    <span className="redacted-reveal ph-no-capture whitespace-pre-line">
+      {paragraphs.length === 1
+        ? text
+        : paragraphs.map((paragraph, i) => (
+            <span key={i} className="block mb-3 last:mb-0">
+              {paragraph}
+            </span>
+          ))}
+    </span>
+  );
 }
 
 /**
- * A line that only the server can reveal. The ciphertext is not in the page;
- * the password goes to /api/redact, which answers with every line that
- * password opens, or a 401.
+ * A line that only the server can reveal. `line` is the words sealed to the
+ * site's public key (lib/redact-line.mjs; make one with scripts/redact.mjs or
+ * the CMS). It goes to /api/redact with the password, along with every other
+ * strip on the page, and the route answers with the words, or a 401.
  *
- * Every line shares one password, so one unlock pays for all of them. The
+ * One password opens every line, so one unlock pays for all of them. The
  * others keep their strip, because opening the page in one flash would spoil
  * it, but they stop asking for the password: a click is enough.
  */
-export function Redacted({ id }: { id: string }) {
+export function Redacted({ line }: { line: string }) {
   const [phase, setPhase] = useState<Phase>('sealed');
   const [password, setPassword] = useState('');
   const [miss, setMiss] = useState<Miss | null>(null);
-  const text = useSyncExternalStore(subscribe, () => getShown(id), getSealed);
+  const text = useSyncExternalStore(subscribe, () => getShown(line), getSealed);
   // Already paid for by unlocking a sibling: this strip opens on a click.
-  const paid = useSyncExternalStore(subscribe, () => getKnown(id), getSealed);
+  const paid = useSyncExternalStore(subscribe, () => getKnown(line), getSealed);
   const inputId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => register(line), [line]);
 
   // Focus on open and again after a miss: the input is read-only (not
   // disabled) while checking so it never drops focus mid-flow.
@@ -72,7 +89,11 @@ export function Redacted({ id }: { id: string }) {
       const res = await fetch('/api/redact', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id, password }),
+        body: JSON.stringify({
+          lines: linesOnPage(line),
+          password,
+          page: window.location.pathname,
+        }),
       });
       if (res.status === 401) return { kind: 'missed', miss: 'wrong' };
       if (res.status === 429) return { kind: 'missed', miss: 'slow' };
@@ -91,7 +112,7 @@ export function Redacted({ id }: { id: string }) {
     const outcome = await attempt();
     if (outcome.kind === 'opened') {
       // Banks every line the password opened, shows only this one.
-      learn(outcome.texts, id);
+      learn(outcome.texts, line);
       return;
     }
     setMiss(outcome.miss);
@@ -108,7 +129,7 @@ export function Redacted({ id }: { id: string }) {
     return (
       <button
         type="button"
-        onClick={() => show(id)}
+        onClick={() => show(line)}
         className="redacted-strip"
         aria-label="Redacted. Unlocked already. Click to read."
       >
