@@ -5,6 +5,7 @@ import {
   publishableImage,
   SLUG_PATTERN,
 } from './lib/cms-fields.mjs';
+import { redactedBlock } from './lib/cms-redacted.mjs';
 
 // Derived from site.assetsUrl; both posts and daily collections share this publicPath.
 const ASSETS_PUBLIC_PATH = `${site.assetsUrl}/i/`;
@@ -36,6 +37,7 @@ function makeDocumentField(imageDir: string) {
       dividers: true,
       links: true,
       images: { directory: imageDir, publicPath: ASSETS_PUBLIC_PATH },
+      componentBlocks: { redacted: redactedBlock },
     })
   );
 }

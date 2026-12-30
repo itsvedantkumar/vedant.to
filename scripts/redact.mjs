@@ -1,42 +1,21 @@
-// Encrypts one line for the REDACTED_LINES env var (read by /api/redact).
-// Prints the full JSON map to set; merges into an existing map when
-// REDACTED_LINES is also passed, and refuses a malformed one rather than drop
-// its lines. The password never touches the repo.
+#!/usr/bin/env node
+// Seals one redacted line: the words on stdin, the sealed line on stdout, ready
+// for `{% redacted line="…" /%}` in a content file or `<Redacted line="…" />`
+// in a page (docs/ops.md, "Redacted lines"). It needs no password and no key.
 //
-//   REDACT_PASSWORD (exported, read with `read -rs`) [REDACTED_LINES='{…}']
-//   node scripts/redact.mjs <id> "<text>"; full runbook in docs/ops.md.
-import { encryptLine, redactedLinesSchema } from '../lib/redact.ts';
+//   node scripts/redact.mjs < words.txt
+//
+// The words never go in an argument: arguments end up in shell history.
+import { text } from 'node:stream/consumers';
+import { sealLine } from '../lib/redact-line.mjs';
 
-const [id, ...rest] = process.argv.slice(2);
-const text = rest.join(' ').trim();
-const password = process.env.REDACT_PASSWORD;
-if (!id || !/^[a-z0-9-]{1,64}$/.test(id) || !text || !password) {
-  console.error(
-    'usage: REDACT_PASSWORD=<password> node scripts/redact.mjs <id> "<text>"'
-  );
+if (process.argv.length > 2) {
+  console.error('usage: node scripts/redact.mjs < words.txt (it takes no arguments)');
   process.exit(1);
 }
-const lines = existingLines(process.env.REDACTED_LINES);
-lines[id] = await encryptLine(text, password);
-console.log(JSON.stringify(lines));
-
-// The printed map replaces the Vercel value, which is sensitive and cannot be
-// read back, so a map that fails to parse must stop the run. The errors name
-// the problem and the offending keys, never the value.
-function existingLines(raw) {
-  if (!raw) return {};
-  let json;
-  try {
-    json = JSON.parse(raw);
-  } catch {
-    throw new Error('REDACTED_LINES is not valid JSON');
-  }
-  const result = redactedLinesSchema.safeParse(json);
-  if (!result.success) {
-    const keys = result.error.issues.map((issue) => issue.path.join('.') || '(root)');
-    throw new Error(
-      `REDACTED_LINES does not match { id: payload } at: ${keys.join(', ')}`
-    );
-  }
-  return result.data;
+try {
+  console.log(await sealLine(await text(process.stdin)));
+} catch (err) {
+  console.error(`${err.message}; usage: node scripts/redact.mjs < words.txt`);
+  process.exit(1);
 }

@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { DocumentRenderer } from '@keystatic/core/renderer';
 import { getPublishedPost, getPublishedPosts, postDescription } from '@/lib/posts';
-import { BODY_SIZES, renderers } from '@/lib/renderers';
+import { BODY_SIZES, componentBlocks, renderers } from '@/lib/renderers';
 import { assetUrl } from '@/lib/asset-path.mjs';
 import { createMetadata, coverImageUrl } from '@/lib/metadata';
 import { getReadingStats } from '@/lib/reading-time';
@@ -106,7 +106,11 @@ export default async function BlogPost({
           />
         )}
       <article>
-        <DocumentRenderer document={content} renderers={renderers} />
+        <DocumentRenderer
+          document={content}
+          renderers={renderers}
+          componentBlocks={componentBlocks}
+        />
       </article>
 
       {(newer || older) && (

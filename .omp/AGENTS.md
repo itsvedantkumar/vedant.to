@@ -37,6 +37,9 @@ older training data: read `node_modules/next/dist/docs/` before using a Next API
   `process.env.X`. A new variable goes in `.env.example` too (`tests/env-example.test.ts`).
 - Route input is parsed with the schemas in `lib/validation.ts`.
 - Drafts: use `getPublishedPost(s)` / `getPublishedDailyEntr(y|ies)`; never re-filter `draft`.
+- Redacted lines: the repo is public, so never write the plain words into a file, commit,
+  PR or test here. Pipe them to `node scripts/redact.mjs` and use its output as
+  `{% redacted line="r1.…" /%}` in content or `<Redacted line="r1.…" />` in code.
 - Test first: write the test, see it fail for the stated reason, then fix. Tests never reach
   live services (`tests/setup.mjs` clears their variables).
 - Work in a git worktree per branch, cut from fresh `origin/main`; never in the main checkout.

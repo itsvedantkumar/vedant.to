@@ -186,7 +186,7 @@ npx --yes vercel@59.11.0 redeploy <production deployment url>
 ```
 
 A sensitive value cannot be read back from Vercel; keep any value you will need again (the
-whisper quiz, the redacted-lines map) in the `secrets` catalog. The ops Worker's secrets are
+whisper quiz, `REDACT_KEY`) in the `secrets` catalog. The ops Worker's secrets are
 `RESEND_API_KEY`, `GITHUB_WEBHOOK_SECRET` and `DIARY_BACKUP_TOKEN` (see [Deploy](#deploy)).
 `DIARY_BACKUP_TOKEN` must equal the Vercel Production value of the same name.
 
@@ -207,43 +207,53 @@ Backblaze sign-in is the alert inbox, password `backblaze-account-password` in t
 plus a code Backblaze emails at each sign-in. The master application key was regenerated after
 setup and its new value never saved, so deleting takes that sign-in.
 
-## Redacted lines (/sidequests)
+## Redacted lines
 
-Password-gated bullets are served by `POST /api/redact`. The ciphertext lives
-only in the `REDACTED_LINES` env var (Vercel, production, sensitive), never in
-the repo or the page, so there is nothing to brute force offline. scrypt
-(128 MiB per guess) plus Upstash rate limits (5 attempts per IP per hour,
-60 site-wide, spent atomically before the key derivation) bound online guessing; without
-Redis the route answers 503 in production.
+A redacted line is a black strip that opens with a password, on any page. The repo is public,
+so its words are never in it, only the sealed line: `r1.…`, the words encrypted to the public
+key in `lib/redact-public-key.mjs` (ECDH P-256, HKDF-SHA256, AES-256-GCM, a fresh ephemeral
+key per line). Anyone can seal a line. Opening one takes the private key, which exists only
+in `REDACT_KEY` (Vercel, Production, sensitive), itself encrypted under the password with
+scrypt (128 MiB per guess).
 
-Add or rotate a line, from the linked repo root. `read -s` keeps the password and the
-current map out of shell history; `read` keeps the plaintext out of it too.
+The strip sends the page's sealed lines and the password to `POST /api/redact`, which answers
+with the words. 5 attempts per IP per hour and 60 site-wide are spent before the one key
+derivation; without Redis or `REDACT_KEY` production answers 503. One password opens every
+line on the site. After one unlock the page's other strips open on a click; a reload seals
+everything again. The first unlock of a page by an address each day is mailed to the alert
+address: the page and the number of lines, never the words.
 
-```sh
-read -rs REDACT_PASSWORD && export REDACT_PASSWORD # the gate password
-read -rs REDACTED_LINES && export REDACTED_LINES   # current map (catalog: vedant-to-redacted-lines); empty for the first line
-read -r TEXT                                       # the line's plaintext
-lines=$(node scripts/redact.mjs <id> "$TEXT")
-npx --yes vercel@59.11.0 env rm REDACTED_LINES production -y
-printf '%s' "$lines" | npx --yes vercel@59.11.0 env add REDACTED_LINES production --sensitive
-npx --yes vercel@59.11.0 redeploy <production deployment url>
-printf '%s\n' "$lines"                             # store this map in the catalog under the same name
-unset REDACT_PASSWORD REDACTED_LINES TEXT lines
-```
+### Add a line
 
-`<id>` matches `[a-z0-9-]{1,64}`. The script merges into the existing map and refuses a
-malformed one rather than drop its lines.
+- **In the CMS** (posts and daily entries): the `+` menu of the editor, or `/`, then
+  `Redacted line`. The browser seals the words before anything is saved. The CMS cannot read a
+  saved line back; `Write it again` replaces it.
+- **By hand or in a page written in code**: `node scripts/redact.mjs < words.txt` prints the
+  sealed line; it needs no password. Paste it into a content file as
+  `{% redacted line="r1.…" /%}` or into a component as `<Redacted line="r1.…" />`. Keep the
+  words out of the repo, commit messages and shell history.
 
-The password and the current map are in the `secrets` catalog as `vedant-to-redact-password`
-and `vedant-to-redacted-lines`. A lost map is rebuilt from the live site: one right password
-on `POST /api/redact` returns every line, which are then sealed again.
+A line holds up to 4,000 characters, paragraphs included. Plain words in the tag fail
+`npm run check`, but by then a commit may hold them: seal first. The length of a sealed line
+shows roughly how long its words are.
 
-The page references a line by id: `<Redacted id="birthday" />`. One password
-covers every line: a correct guess returns all of them, so the password is only
-ever typed once. The lines the reader did not click keep their strip and read
-`click to read` instead of `click to unlock`, opening on a click with no second
-prompt. A wrong guess still costs exactly one key derivation, so this cannot be
-used to amplify load.
+### Change the password
+
+The lines stay as they are; only `REDACT_KEY` changes. The catalog holds the password
+(`vedant-to-redact-password`) and the key (`vedant-to-redact-key`, the only readable copy:
+without it no line can be opened again).
+
+1. Store the new password in the catalog under a temporary name.
+2. Run `node scripts/redact-keygen.mjs --rewrap` through the catalog with `REDACT_KEY`,
+   `REDACT_PASSWORD` (old) and `REDACT_NEW_PASSWORD` set, its output going to a file outside
+   the repo that only you can read. It refuses a wrong old password.
+3. Store that file as `vedant-to-redact-key` and the new password as
+   `vedant-to-redact-password`; delete the file and the temporary entry.
+4. Replace `REDACT_KEY` on Vercel (`env rm`, `env add … --sensitive`) and redeploy.
+
+Someone who has the old password and an old copy of `REDACT_KEY` can still open every line. If
+`REDACT_KEY` itself leaked, make a new pair (`scripts/redact-keygen.mjs --force`) and seal every
+line again.
 
 ## Legacy archive Worker (old site)
 

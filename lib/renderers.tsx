@@ -5,6 +5,7 @@ import { highlight } from 'sugar-high';
 import { SITE_URL } from '@/lib/constants';
 import { TEXT_LINK } from '@/lib/styles';
 import { assetUrl } from '@/lib/asset-path.mjs';
+import { Redacted } from '@/components/redacted';
 
 const SITE_ORIGIN = new URL(SITE_URL).origin;
 
@@ -124,6 +125,16 @@ async function BodyImage({
     />
   );
 }
+
+/** The CMS blocks (lib/cms-redacted.mjs) as the site shows them. */
+export const componentBlocks = {
+  // A div, not a p: the strip turns into a form, which a paragraph cannot hold.
+  redacted: ({ line }: { line: string }) => (
+    <div className="text-gray-800 dark:text-zinc-300 leading-relaxed mb-3">
+      <Redacted line={line} />
+    </div>
+  ),
+};
 
 export const renderers = {
   inline: {

@@ -4,7 +4,7 @@
  * The reveal is not sticky: nothing is stored in the browser, so the same
  * reader unlocks the same line again on every reload. Mailing on each of those
  * would turn one visitor into a dozen notifications and the alert into noise,
- * so the first unlock of a line by an address wins and the rest of the day is
+ * so the first unlock of a page by an address wins and the rest of the day is
  * quiet.
  *
  * Dependencies are passed in rather than imported: the whole point of this
@@ -24,18 +24,18 @@ export type NoticeDeps = {
 };
 
 export type UnlockEvent = {
-  /** The line the reader clicked, and the half of the dedup key that is not the address. */
-  id: string;
+  /** Path of the page the line is on, and the half of the dedup key that is not the address. */
+  page: string;
   /** Caller address, the other half of the dedup key. */
   ip: string;
   /** Preformatted request context: address, user agent, timestamp. */
   context: string;
   /**
-   * Every line the password opened, the clicked one included. One password
+   * How many lines the password opened, the clicked one included. One password
    * covers the whole page, so an unlock is one event and one mail, not one
-   * per line. Defaults to just `id`.
+   * per line.
    */
-  opened?: string[];
+  count: number;
 };
 
 export type NoticeOutcome = 'sent' | 'deduped' | 'failed';
@@ -54,14 +54,16 @@ export async function announceUnlock(
       // NX makes claiming the window and checking it one round trip, so two
       // simultaneous unlocks cannot both decide they are the first.
       const claimed = await deps.store.set(
-        `redact:notified:${event.id}:${event.ip}`,
+        `redact:notified:${event.page}:${event.ip}`,
         '1',
         { nx: true, ex: NOTICE_WINDOW_SECONDS }
       );
       if (claimed !== 'OK') return 'deduped';
     }
-    const lines = event.opened?.length ? event.opened : [event.id];
-    await deps.send(SUBJECT, `lines: ${lines.join(', ')}\n${event.context}`);
+    await deps.send(
+      SUBJECT,
+      `page: ${event.page}\nlines: ${event.count}\n${event.context}`
+    );
     return 'sent';
   } catch (err) {
     // Never surface: the reader has already been given the line, and failing

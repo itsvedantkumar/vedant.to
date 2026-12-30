@@ -229,3 +229,12 @@ test('the CLI runs when started through a symlinked path', () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// The repo is public: words typed into the tag by hand must stop the build.
+test('plain words in a redacted tag fail with a readable message', () => {
+  for (const tag of ['{% redacted line="plain words" /%}', '{% redacted /%}']) {
+    const res = audit({ 'content/posts/leak.mdoc': dated() + `\n${tag}\n` });
+    assert.equal(res.status, 1, tag);
+    assert.match(res.stdout, /must hold a sealed line/, tag);
+  }
+});

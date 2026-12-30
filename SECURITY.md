@@ -29,6 +29,9 @@ is supported. There are no released versions to back-port fixes to.
   endpoint: enroll-token checks, passkey enrollment, `/api/whisper`, and `/api/redact`
   (5 attempts per IP per hour, 60 site-wide, spent atomically before key derivation).
   OG cards are static files built at deploy time; there is no runtime image endpoint.
+- **Redacted lines** are public only as ciphertext, sealed to a public key in this repo. The
+  private key lives in Vercel env, encrypted under the reader's password with scrypt. See
+  [docs/ops.md](docs/ops.md#redacted-lines).
 - **Whisper anti-abuse:** submissions need an HMAC proof-of-page-load token
   (30min TTL, 3s minimum age, burned on use), are capped at 3 per IP per 24h and
   50 per day site-wide, and are screened for proxy/VPN origin via proxycheck.io.

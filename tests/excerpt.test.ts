@@ -21,6 +21,19 @@ test('skips leading empty paragraph, uses next non-empty one', () => {
   assert.equal(docToExcerpt(doc), 'hello');
 });
 
+test('skips a leading redacted block, whose sealed line is not text', () => {
+  const doc = [
+    {
+      type: 'component-block',
+      component: 'redacted',
+      props: { line: 'r1.sealed' },
+      children: [{ type: 'component-inline-prop', children: [{ text: '' }] }],
+    },
+    { type: 'paragraph', children: [{ text: 'hello' }] },
+  ];
+  assert.equal(docToExcerpt(doc), 'hello');
+});
+
 test('flattens nested marks and wrapper nodes', () => {
   const doc = [
     {

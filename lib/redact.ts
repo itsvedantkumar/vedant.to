@@ -1,34 +1,36 @@
-// SERVER ONLY. Password-gated lines for /sidequests.
+// SERVER ONLY. The private key that opens every redacted line, itself locked
+// under the reader's password.
 //
-// The ciphertext never leaves the server: it lives in the REDACTED_LINES env
-// var, and app/api/redact/route.ts decrypts it only when the reader's password
-// derives the right key. A reader who never sees the ciphertext cannot brute
-// force it offline, which turns "how strong is the password" into "how many
-// guesses does the rate limiter allow" (a few per IP, a few dozen globally).
+// The sealed lines are public: they sit in the pages and in the repo. The key
+// that opens them exists only in the REDACT_KEY env var, encrypted under the
+// password, and app/api/redact/route.ts unlocks it only when the password
+// derives the right key. A reader never sees that ciphertext, so there is
+// nothing to brute force offline, which turns "how strong is the password" into
+// "how many guesses does the rate limiter allow" (a few per IP, a few dozen
+// globally).
 //
 // KDF is scrypt (memory-hard, ships in node:crypto, so no dependency): 128 MiB
-// per guess makes GPU/ASIC guessing expensive even if the ciphertext leaked.
+// per guess makes GPU/ASIC guessing expensive even if REDACT_KEY leaked.
 // Cipher is AES-256-GCM; the auth tag rejects a wrong password outright, so
 // there is no partial plaintext and no oracle beyond pass/fail.
 import { randomBytes, scrypt, createCipheriv, createDecipheriv } from 'node:crypto';
 import { z } from 'zod';
 
-const redactedPayloadSchema = z.object({
-  /** base64, 16 bytes */
-  salt: z.string().min(1),
-  /** base64, 12 bytes */
-  iv: z.string().min(1),
-  /** base64, ciphertext + 16-byte GCM tag */
-  data: z.string().min(1),
-});
-export type RedactedPayload = z.output<typeof redactedPayloadSchema>;
+const SALT_BYTES = 16;
+const IV_BYTES = 12;
+const TAG_BYTES = 16;
 
-/** `{ [id]: payload }` — the shape of the REDACTED_LINES env var. */
-export const redactedLinesSchema = z.record(
-  z.string().regex(/^[a-z0-9-]{1,64}$/),
-  redactedPayloadSchema
-);
-export type RedactedLines = z.output<typeof redactedLinesSchema>;
+const base64Of = (fits: (bytes: number) => boolean) =>
+  z.base64().refine((text) => fits(Buffer.from(text, 'base64').length));
+
+const wrappedKeySchema = z.object({
+  salt: base64Of((n) => n === SALT_BYTES),
+  iv: base64Of((n) => n === IV_BYTES),
+  /** ciphertext + GCM tag */
+  data: base64Of((n) => n > TAG_BYTES),
+});
+/** The shape of the REDACT_KEY env var, every value base64. */
+export type WrappedKey = z.output<typeof wrappedKeySchema>;
 
 // N=2^17, r=8, p=1 → 128 MiB, ~150 ms on a laptop core. maxmem must exceed
 // 128 * N * r bytes or node refuses.
@@ -43,16 +45,15 @@ function deriveKey(password: string, salt: Buffer): Promise<Buffer> {
   });
 }
 
-export async function encryptLine(
-  text: string,
+export async function wrapRedactKey(
+  privateJwk: JsonWebKey,
   password: string
-): Promise<RedactedPayload> {
-  const salt = randomBytes(16);
-  const iv = randomBytes(12);
-  const key = await deriveKey(password, salt);
-  const cipher = createCipheriv('aes-256-gcm', key, iv);
+): Promise<WrappedKey> {
+  const salt = randomBytes(SALT_BYTES);
+  const iv = randomBytes(IV_BYTES);
+  const cipher = createCipheriv('aes-256-gcm', await deriveKey(password, salt), iv);
   const data = Buffer.concat([
-    cipher.update(text, 'utf8'),
+    cipher.update(JSON.stringify(privateJwk), 'utf8'),
     cipher.final(),
     cipher.getAuthTag(),
   ]);
@@ -63,39 +64,36 @@ export async function encryptLine(
   };
 }
 
-/** Resolves to the plaintext, or null when the password (or payload) is wrong. */
-export async function decryptLine(
-  payload: RedactedPayload,
+/** Resolves to the private key, or null when the password is wrong. */
+export async function unwrapRedactKey(
+  wrapped: WrappedKey,
   password: string
-): Promise<string | null> {
+): Promise<JsonWebKey | null> {
+  const key = await deriveKey(password, Buffer.from(wrapped.salt, 'base64'));
+  const data = Buffer.from(wrapped.data, 'base64');
+  const decipher = createDecipheriv(
+    'aes-256-gcm',
+    key,
+    Buffer.from(wrapped.iv, 'base64')
+  );
+  decipher.setAuthTag(data.subarray(-TAG_BYTES));
   try {
-    const salt = Buffer.from(payload.salt, 'base64');
-    const iv = Buffer.from(payload.iv, 'base64');
-    const data = Buffer.from(payload.data, 'base64');
-    if (salt.length !== 16 || iv.length !== 12 || data.length < 17) return null;
-    const key = await deriveKey(password, salt);
-    const decipher = createDecipheriv('aes-256-gcm', key, iv);
-    decipher.setAuthTag(data.subarray(data.length - 16));
     const plain = Buffer.concat([
-      decipher.update(data.subarray(0, data.length - 16)),
+      decipher.update(data.subarray(0, -TAG_BYTES)),
       decipher.final(),
     ]);
-    return plain.toString('utf8');
+    return JSON.parse(plain.toString('utf8')) as JsonWebKey;
   } catch {
     return null;
   }
 }
 
-/**
- * Parse a REDACTED_LINES value. Malformed input yields an empty map, so the
- * route fails closed (every id unknown → 401) rather than throwing.
- */
-export function parseRedactedLines(raw: string | undefined): RedactedLines {
-  if (!raw) return {};
+/** A REDACT_KEY value, or null when it is unset or malformed. */
+export function parseWrappedKey(raw: string | undefined): WrappedKey | null {
+  if (!raw) return null;
   try {
-    const result = redactedLinesSchema.safeParse(JSON.parse(raw));
-    return result.success ? result.data : {};
+    return wrappedKeySchema.safeParse(JSON.parse(raw)).data ?? null;
   } catch {
-    return {};
+    return null;
   }
 }

@@ -1,6 +1,6 @@
 // Covers app/(site)/sidequests/page.tsx: which bullets are sealed behind a
 // <Redacted> strip, and the order of the public ones around them. The sealed
-// text lives only in REDACTED_LINES, so this file names positions, never text.
+// words are secret and the repo is public, so this file names positions, never text.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createElement } from 'react';

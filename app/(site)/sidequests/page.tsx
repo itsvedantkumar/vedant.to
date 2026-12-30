@@ -25,6 +25,20 @@ const RAGEBAIT_POST = SOCIAL_LINKS.x
 const INSTAGRAM = SOCIAL_LINKS.instagram;
 const YOUTUBE = SOCIAL_LINKS.youtube;
 
+// The locked lines, sealed by scripts/redact.mjs (docs/ops.md, "Redacted lines").
+const SEALED = {
+  grade9:
+    'r1.BLZKd4gy9lvPoWEnEaQO3Ee5u7vM3oJ08c9XwIpKLSuHN_s5xpACDSI3hZwLAWR8Kzqj9Vh1X118zLd9lJcQ-wA.JLzhX9UFm2QSMlbO.UcbOoVpmhPlgF8DlaEVF3bHTG9oczexKylTrEAHl4ZxIjYfcAxV3bFkpMMc-zxBUaAEn3a021pJyaR9ArqZuRCpRZHsKk7pfh3pzldC6jCrD6ERHuHdwxAcXU7WAHlxW5vo6P6oG_xEE9tltAfg',
+  grade10:
+    'r1.BA0aYIUvsQtQqgebpnEbKkKLyZUhbH-ou_vHwmkNraN6g-bLQkPGoy5E1H3DBDDLcvCYpqLNVd2p_HVY_w5nGsk.wnmZeT0oYsohCdgx.tQLoS1XvVADIhhruX-0SIgdkSBgnK0yWdJuBxkpW6P41Z6pn6g-Qkh8IaJt9fgO2LiyHuqMO4xXJulNHvLe29-qSeJe9b5QTb9wyv2AMnfi9jBc0ok-k_9kM4XFooN0N0BjdxbTN41o8w54lvlE',
+  interns:
+    'r1.BK-6Uaj4ueGaQfs5e4GrdcxwMcyS8rggnGUQScs78VIa_oTk8y1PCXEn0ilxK300VNKy1hbbWJ2O03F7xb5E9Bo.00DgMwDIg7kV6qSF.8iFSNFw-GFrcffComUHGZNLbJxDFHt6kvUzducztHSlbR5A',
+  passport:
+    'r1.BDKY1qNQ13djV3JsrnZIDvSMxN_tRazl6HTq63LAzZ3RxLiijYsdfuJLeuhnAUT-SBZkd-ce07rT1b4nSsKL07Q.9-uZjPeLTMq49l8v.qrN0HGrZMy3M1-dQqOPTF9DdLX8TIq5ruCK0wNevydV3djA6J0iihmz_4jtLW4gDyUoLs2CFWpnZ7DVL_IjMJPT0-QXi9bCTZHwXddJDPOki24Kt3IVS4WW9qKzBD8RXE8Sasyl7v7GnsZUv21faEo0',
+  birthday:
+    'r1.BAdcY49rIviW5L11KzrQlpBc1YiO3BPF5A7vQDlNtlzhAWt005FvniI0puNh0IAAQiF1fJIe-bKe_wPmExF0I4g.jaQ_FUoJ10dTgIoq.Wa1zwhS7bOjry-TLgkxWffbAWK_yiZwBmGbOP91yvmfMQd7ojQDWIaPqwM6iSvtNIzHf0CVtv3ir9pHXgOWaAqcNPQx96PtvwzB3snPy5vuLkMTfhpnjoq_O',
+};
+
 function ExternalLink({ href, children }: { href: string; children: React.ReactNode }) {
   return (
     <a href={href} target="_blank" rel="noopener noreferrer" className={TEXT_LINK}>
@@ -70,14 +84,14 @@ export default function CrazyPage() {
             <ExternalLink href={BEFORE_PHOTOS}>me before</ExternalLink>
           </li>
           <li>
-            <Redacted id="grade9" />
+            <Redacted line={SEALED.grade9} />
           </li>
           <li>Became madly obsessed with chess, got 1800 ELO in Blitz</li>
         </Section>
 
         <Section title="In 10th grade (2022):">
           <li>
-            <Redacted id="grade10" />
+            <Redacted line={SEALED.grade10} />
           </li>
           <li>
             Published <ExternalLink href={POETRY}>poetry</ExternalLink> in international
@@ -105,7 +119,7 @@ export default function CrazyPage() {
             of the company
           </li>
           <li>
-            <Redacted id="interns" />
+            <Redacted line={SEALED.interns} />
           </li>
           <li>Almost got sued by IIM Indore, and Amity Noida</li>
         </Section>
@@ -156,7 +170,7 @@ export default function CrazyPage() {
           <li>Exit process for Dublieu (mainquest)</li>
           <li>Led growth at a HF0 company</li>
           <li>
-            <Redacted id="passport" />
+            <Redacted line={SEALED.passport} />
           </li>
           <li>Was backed by an a16z scout for a project, got 2 term sheets for $500k</li>
           <li>
@@ -173,7 +187,7 @@ export default function CrazyPage() {
           </li>
           <li>Earned $50k in two weeks in August (ifykyk)</li>
           <li>
-            <Redacted id="birthday" />
+            <Redacted line={SEALED.birthday} />
           </li>
           <li>
             Made &gt;$500k in profits from a traditional business (non-startup), ran with
