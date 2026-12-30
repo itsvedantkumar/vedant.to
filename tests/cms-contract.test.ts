@@ -79,14 +79,13 @@ const img = (filename: string, content: Uint8Array, alt = '', title = ''): Node 
   title,
   children: [{ text: '' }],
 });
-const redacted = (line: string | null, text: string | null): Node => ({
+const redacted = (line: string | null, problem: string | null = null): Node => ({
   type: 'component-block',
   component: 'redacted',
-  props: { line: { line, text } },
+  props: { line: { line, problem } },
   children: [{ type: 'component-inline-prop', children: [{ text: '' }] }],
 });
-const SECRET = 'nobody may read this in the repo';
-const SEALED = await sealLine(SECRET);
+const SEALED = await sealLine('nobody may read this in the repo');
 const upload = (filename: string, data: Uint8Array) => ({
   filename,
   data,
@@ -275,42 +274,28 @@ const cases: Case[] = [
     accepted: true,
   },
   {
-    name: 'a post with a redacted line, just typed, between paragraphs',
+    name: 'a post with a redacted line between paragraphs',
     collection: 'posts',
-    state: post({ content: [p('Before.'), redacted(SEALED, SECRET), p('After.')] }),
+    state: post({ content: [p('Before.'), redacted(SEALED), p('After.')] }),
     accepted: true,
   },
   {
-    name: 'a daily entry that is one redacted line, loaded from a file',
+    name: 'a daily entry that is one redacted line',
     collection: 'daily',
     state: {
       slug: { name: '2-may-2026', slug: '2-may-2026' },
       date: '2026-05-02',
       draft: false,
-      content: [redacted(SEALED, null)],
+      content: [redacted(SEALED)],
     },
     accepted: true,
   },
   {
-    name: 'an empty redacted line',
+    name: 'a redacted line that is not sealed',
     collection: 'posts',
-    state: post({ content: [p('Before.'), redacted(null, ' \n')] }),
+    state: post({ content: [p('Before.'), redacted(null, 'The reason.')] }),
     accepted: false,
-    message: /^A redacted line is empty\. Write its words or remove it\.$/,
-  },
-  {
-    name: 'a redacted line that is not sealed yet',
-    collection: 'posts',
-    state: post({ content: [redacted(null, SECRET)] }),
-    accepted: false,
-    message: /^A redacted line is still being encrypted\. Press Save again\.$/,
-  },
-  {
-    name: 'a redacted line over the maximum',
-    collection: 'posts',
-    state: post({ content: [redacted(null, 'x'.repeat(4001))] }),
-    accepted: false,
-    message: /longer than 4,000 characters\. Split it into two/,
+    message: /^The reason\.$/,
   },
   {
     name: 'a quote',
@@ -465,28 +450,27 @@ for (const c of cases) {
   });
 }
 
-test('no save, refused or not, can write the words of a redacted line', (t) => {
-  for (const line of [SEALED, null]) {
-    const root = tempRoot(t);
-    cmsSave(root, collections.posts, post({ content: [redacted(line, SECRET)] }));
-    const file = readFileSync(join(root, 'content/posts/a-post.mdoc'), 'utf8');
-    assert.ok(file.includes(`line="${line ?? ''}" /%}`), file);
-    assert.doesNotMatch(file, /nobody|read this/);
-  }
-});
-
-test('a saved redacted line opens in the CMS as sealed, plain words as unsealed', (t) => {
+test('a redacted block in a file opens sealed, or says why it cannot be saved', (t) => {
   const root = tempRoot(t);
-  const open = () => {
-    const { content } = cmsLoad(root, collections.posts, 'a-post');
-    return (content as Node[]).find((n) => n.type === 'component-block')?.props;
-  };
-  cmsSave(root, collections.posts, post({ content: [redacted(SEALED, SECRET)] }));
-  assert.deepEqual(open(), { line: { line: SEALED, text: null } });
-
+  cmsSave(root, collections.posts, post({ content: [redacted(SEALED)] }));
   const path = join(root, 'content/posts/a-post.mdoc');
-  writeFileSync(path, readFileSync(path, 'utf8').replace(SEALED, 'typed by hand'));
-  assert.deepEqual(open(), { line: { line: null, text: 'typed by hand' } });
+  const saved = readFileSync(path, 'utf8');
+  const open = (line: string) => {
+    writeFileSync(path, saved.replace(SEALED, line));
+    const state = cmsLoad(root, collections.posts, 'a-post');
+    const block = (state.content as Node[]).find((n) => n.type === 'component-block');
+    return { value: block?.props, refused: cmsValidate(collections.posts, state) };
+  };
+  assert.deepEqual(open(SEALED), {
+    value: { line: { line: SEALED, problem: null } },
+    refused: null,
+  });
+  assert.match(open('').refused ?? '', /is empty\. Write its words or remove it/);
+
+  // The words of a hand-typed tag must not enter the editor's state.
+  const plain = open('typed by hand');
+  assert.match(plain.refused ?? '', /is not encrypted, so its words are public/);
+  assert.doesNotMatch(JSON.stringify(plain.value), /typed by hand/);
 });
 
 // ── the real content ───────────────────────────────────────────────────────

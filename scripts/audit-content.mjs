@@ -6,7 +6,8 @@
  * keystatic.config.ts with Keystatic's own reader, drafts included, so an
  * entry passes exactly when the build (and the CMS) can read it back. Also
  * fails Markdoc code in a body (`{% $name %}`, `{% fn() %}`), which reads back
- * as an object the page render crashes on, and any image the CMS would
+ * as an object the page render crashes on, a redacted tag that holds more than
+ * its sealed line, and any image the CMS would
  * replace with the text "Missing image" the next time the entry is saved: one
  * that is not a CMS upload, or whose original is missing from public/images/.
  *
@@ -36,6 +37,9 @@ const FIX_HINT =
  * `file` is relative to the audited root, `/`-separated. `fixable` marks a
  * body that Keystatic cannot read back, the only failure `fix-content` repairs.
  */
+
+/** The redacted tag as the CMS writes it: the sealed line and nothing else. */
+const REDACTED_TAG = /\{%\s*redacted\s+line="[^"]*"\s*\/%\}/g;
 
 const errorMessage = (err) => (err instanceof Error ? err.message : String(err));
 
@@ -109,8 +113,10 @@ export async function auditContent(root) {
 
       const srcs = assetKeys.map((key) => entry[key]);
       let markdocCode = false;
+      let redactedBlocks = 0;
       for (const node of nodes(body)) {
         if (node.type === 'image') srcs.push(node.src);
+        if (node.component === 'redacted') redactedBlocks++;
         // A Markdoc variable or function reads back as an object, not text,
         // and the page render crashes on it.
         if (!Array.isArray(node.children) && typeof node.text !== 'string')
@@ -121,6 +127,17 @@ export async function auditContent(root) {
           'Text like {% $name %} or {% fn() %} is Markdoc code, which the page cannot show, ' +
             'so the build would fail. Remove it, or put it in a code block.'
         );
+      }
+      // The reader checks the line but ignores a second attribute and words
+      // between the tags. A tag quoted in a code block only adds to the count.
+      if (redactedBlocks > 0) {
+        const source = fs.readFileSync(path.join(root, file), 'utf8');
+        if (redactedBlocks > (source.match(REDACTED_TAG) ?? []).length) {
+          fail(
+            'A redacted tag may hold only its sealed line: {% redacted line="r1.…" /%}. ' +
+              'Words in another attribute or between its tags are public. Remove them.'
+          );
+        }
       }
       const folders = dirs.map((d) => `${d}/${slug}/`).join(' or ');
       for (const src of srcs) {

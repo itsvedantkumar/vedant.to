@@ -32,6 +32,7 @@ import posthog from 'posthog-js';
 import {
   isTrackedPath,
   pathnameOf,
+  selectsUncaptured,
   shouldInitAnalytics,
   syncSessionRecording,
 } from '@/lib/analytics';
@@ -141,6 +142,12 @@ async function start(key: string): Promise<void> {
       const pathname =
         pathnameOf(event.properties?.$current_url) ?? window.location.pathname;
       if (!isTrackedPath(pathname)) return null;
+      if (
+        event.event === '$copy_autocapture' &&
+        selectsUncaptured(window.getSelection(), document)
+      ) {
+        return null;
+      }
       seen(event.event);
       return event;
     },

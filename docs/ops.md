@@ -226,14 +226,15 @@ address: the page and the number of lines, never the words.
 ### Add a line
 
 - **In the CMS** (posts and daily entries): the `+` menu of the editor, or `/`, then
-  `Redacted line`. The browser seals the words before anything is saved. The CMS cannot read a
-  saved line back; `Write it again` replaces it.
+  `Redacted line`. The browser seals the words before anything is saved. You can edit
+  them until you leave the CMS; after that it cannot read them back, and `Write it again`
+  replaces the line.
 - **By hand or in a page written in code**: `node scripts/redact.mjs < words.txt` prints the
   sealed line; it needs no password. Paste it into a content file as
   `{% redacted line="r1.…" /%}` or into a component as `<Redacted line="r1.…" />`. Keep the
   words out of the repo, commit messages and shell history.
 
-A line holds up to 4,000 characters, paragraphs included. Plain words in the tag fail
+A line holds up to 4,000 characters, paragraphs included. Anything but a sealed line in the tag fails
 `npm run check`, but by then a commit may hold them: seal first. The length of a sealed line
 shows roughly how long its words are.
 

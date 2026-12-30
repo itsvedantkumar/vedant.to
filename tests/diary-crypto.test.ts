@@ -80,6 +80,28 @@ test('the recovery private key alone recovers the data key', async () => {
   assert.notEqual((await wrapForRecovery(publicJwk, raw)).epk, record.epk);
 });
 
+// The record was made by the code that wrote the ones in the database. If this
+// fails, those can no longer be opened with the recovery key.
+test('a recovery record made before sealTo existed still opens', async () => {
+  const privateJwk = {
+    kty: 'EC',
+    crv: 'P-256',
+    x: 'km8l4zXSzy48sMECL2ChtoKKVlmEA-spg46KYJbv88Y',
+    y: 'gj-UXcKyJK-qlKrRm_I37JO0sKLFO2I3QKiqw4k0Rvw',
+    d: 'hqP8UQHuwTqBZcbw-T7qhAbMJBhy224Z2LZGg4NEHKk',
+  };
+  const record = {
+    v: 1,
+    kid: 'cIccIvUYCZgHwkCe',
+    epk: 'BJtmFnUXqjpFQkRWTho3q_ecv1Vb5sBaNbFho0tNDzfnUhS-XGtS7vqgOtK1abe7TVngkpMkYEo3i_7QMLMdmek',
+    iv: 'm8zzzOCaPRaLf_tA',
+    ct: 'FPcUxV7T9YYI5gHxTuyGQ8pKYOweOt_Gm9YQVOhFAVil19EVf5N6XJBq3VkUfpSy',
+    at: 1798647556032,
+  } as const;
+  const raw = Uint8Array.from({ length: 32 }, (_, i) => i);
+  assert.deepEqual(await unwrapWithRecovery(privateJwk, record), raw);
+});
+
 test('another recovery key cannot open the record', async () => {
   const mine = await generateRecoveryKeyPair();
   const other = await generateRecoveryKeyPair();

@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { site } from '@/site.config.mjs';
+import { sealLine } from '@/lib/redact-line.mjs';
 import { auditContent } from '../scripts/audit-content.mjs';
 
 const script = fileURLToPath(new URL('../scripts/audit-content.mjs', import.meta.url));
@@ -237,4 +238,22 @@ test('plain words in a redacted tag fail with a readable message', () => {
     assert.equal(res.status, 1, tag);
     assert.match(res.stdout, /must hold a sealed line/, tag);
   }
+});
+
+test('plain words beside a sealed line fail too, a tag quoted in code does not', async () => {
+  const line = await sealLine('hidden');
+  const good = `{% redacted line="${line}" /%}`;
+  for (const tag of [
+    `{% redacted line="${line}" text="plain words" /%}`,
+    `{% redacted "plain words" line="${line}" /%}`,
+    `{% redacted line="${line}" %}\nplain words\n{% /redacted %}`,
+    `${good}\n\n{% redacted line="${line}" text="plain words" /%}`,
+  ]) {
+    const res = audit({ 'content/posts/leak.mdoc': dated() + `\n${tag}\n` });
+    assert.equal(res.status, 1, tag);
+    assert.match(res.stdout, /may hold only its sealed line/, tag);
+  }
+  const quoted = `\n${good}\n\n\`\`\`\n{% redacted line="…" text="x" /%}\n\`\`\`\n`;
+  const res = audit({ 'content/posts/fine.mdoc': dated() + quoted });
+  assert.equal(res.status, 0, res.stdout);
 });
