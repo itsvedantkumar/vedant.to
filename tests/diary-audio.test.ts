@@ -29,16 +29,25 @@ import {
   webm,
 } from '@/tests/helpers/audio-fixtures';
 
+/**
+ * Milliseconds this thread worked since `start`. Not the wall clock: on a busy
+ * machine the thread waits for its turn, and that wait is not the sniffer's.
+ */
+function cpuMs(start: NodeJS.CpuUsage): number {
+  const { user, system } = process.threadCpuUsage(start);
+  return (user + system) / 1000;
+}
+
 /** sniffAudio, held to its promise: never throws, answers in under 50 ms. */
 function sniff(bytes: Uint8Array): string | null {
-  const start = performance.now();
+  const start = process.threadCpuUsage();
   let t: string | null;
   try {
     t = sniffAudio(bytes);
   } catch (e) {
     assert.fail(`sniffAudio threw: ${String(e)}`);
   }
-  const ms = performance.now() - start;
+  const ms = cpuMs(start);
   assert.ok(ms < 50, `took ${ms.toFixed(1)} ms`);
   assert.ok(
     t === null || (DIARY_AUDIO_TYPES as readonly string[]).includes(t),
@@ -52,14 +61,14 @@ function sniff(bytes: Uint8Array): string | null {
  * only with facts a sealed entry can hold and the timeline can lay out.
  */
 function sniffPicture(bytes: Uint8Array): VideoInfo | null {
-  const start = performance.now();
+  const start = process.threadCpuUsage();
   let info: VideoInfo | null;
   try {
     info = sniffVideo(bytes);
   } catch (e) {
     assert.fail(`sniffVideo threw: ${String(e)}`);
   }
-  const ms = performance.now() - start;
+  const ms = cpuMs(start);
   assert.ok(ms < 50, `took ${ms.toFixed(1)} ms`);
   if (info) {
     const said = JSON.stringify(info);

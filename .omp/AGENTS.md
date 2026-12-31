@@ -16,15 +16,18 @@ older training data: read `node_modules/next/dist/docs/` before using a Next API
   private page) in Chrome and WebKit; needs `redis-server`.
 - `npm run lint` · `npm run typecheck` · `npm run format`.
 - `npm run check`: content audit + identity check + `eslint . --quiet` + unit tests.
-- `npm run verify`: `tsc --noEmit` + `check` + `prettier --check .`. The pre-push hook runs
-  it, then `gitleaks` and `osv-scanner` when installed.
+- `npm run verify`: `tsc --noEmit` + `check` + `prettier --check .`.
+- `npm run verify:quick`: the same without the unit tests. The pre-push hook runs it, then
+  `gitleaks` and `osv-scanner` when installed; the unit tests run in the Vercel build, so run
+  the test files you touched yourself.
 - `npm run e2e`: browser test of the built site (`tests/e2e/site.test.ts`); needs
   `npm run build` first and Google Chrome installed locally.
 - `npm run e2e:diary`: browser test of the diary (`tests/e2e/diary.test.ts`), after
   `npm run build`; needs `redis-server` and Chrome. Diary changes need it green before merge.
   Its timeline layout check also runs WebKit (`npx playwright-core install webkit` once); without it that half shows as skipped.
-- Vercel runs `npm run verify && npm run images:sync && npm run build && npm run e2e`; a
-  red step blocks the deploy. On a pull request that build is the `Vercel` status check,
+- Vercel runs `scripts/verify-build.mjs` (`verify`, skipped on production for a merge whose
+  files already passed on its pull request), `images:sync`, `build` and `e2e`; a red step
+  blocks the deploy. On a pull request that build is the `Vercel` status check,
   the only CI (GitHub Actions is locked by billing). Production builds skip `e2e`.
 
 ## Rules

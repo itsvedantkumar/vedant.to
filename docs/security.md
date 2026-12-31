@@ -16,7 +16,7 @@ What runs where. The repo is public, so treat every gap here as internet-visible
 | nuclei            | manual, after a deploy                                          | `nuclei -u <url> -severity medium,high,critical -silent`                             |
 | ZAP baseline      | manual, after a deploy                                          | `docker run --rm -t zaproxy/zap-stable zap-baseline.py -t <url>`                     |
 
-`.githooks/pre-push` runs `npm run verify` first, then each scanner that is installed; a
+`.githooks/pre-push` runs `npm run verify:quick` first, then each scanner that is installed; a
 missing scanner is skipped with a message, not a failure. Install them with
 `brew install gitleaks osv-scanner`. There is no CI besides the Vercel build, so nothing
 else runs these on a schedule.

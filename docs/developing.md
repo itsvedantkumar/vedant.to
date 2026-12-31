@@ -76,6 +76,7 @@ KEYSTATIC_GITHUB_CLIENT_ID=x KEYSTATIC_GITHUB_CLIENT_SECRET=x KEYSTATIC_SECRET=p
 | `npm run verify`           | `tsc --noEmit`, `check`, `prettier --check .`                 |
 | `npm test`                 | Unit tests (`tests/*.test.ts`)                                |
 | `npm run test:file -- <f>` | One test file                                                 |
+| `npm run verify:quick`     | `verify` without the unit tests                               |
 | `npm run test:integration` | Redis integration tests; needs `redis-server` on `PATH`       |
 | `npm run lighthouse`       | Build, then Lighthouse on 4 pages; fails below 0.9 (manual)   |
 | `npm run e2e`              | Browser test of the build; needs `npm run build` and Chrome   |
@@ -95,11 +96,14 @@ checks agree. Details under [Publishing](#publishing).
 
 Where they run:
 
-- **pre-push** (`.githooks/pre-push`): `npm run verify`, then `gitleaks` over the pushed
-  commits and `osv-scanner` on the lockfile when they are installed ([security.md](security.md)). Skip once with
-  `git push --no-verify`.
-- **Vercel build** (`vercel.json`):
-  `npm run verify && npm run images:sync && npm run build && npm run e2e`. A failing step
+- **pre-push** (`.githooks/pre-push`): `npm run verify:quick`, then `gitleaks` over the pushed
+  commits and `osv-scanner` on the lockfile when they are installed
+  ([security.md](security.md)). The unit tests are left to the Vercel build; run the ones you
+  touched with `npm run test:file`. Skip once with `git push --no-verify`.
+- **Vercel build** (`vercel.json`): `scripts/verify-build.mjs` (that is `npm run verify`),
+  `images:sync`, `build`, then `e2e`. A merge whose files are exactly those of its pull
+  request's head skips `verify` on production: Vercel already reported them green. A merge
+  into a `main` that had moved on, a CMS save or any doubt runs it. A failing step
   stops the deploy and the previous deployment keeps serving. This build is the `Vercel`
   status check every pull request runs. Since 2026-12-10 branch protection makes it a
   required check on `main`; `enforce_admins` is off, so admins and the CMS's direct commits
