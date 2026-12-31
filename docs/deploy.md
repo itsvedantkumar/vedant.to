@@ -58,7 +58,7 @@ link in `app/(site)/page.tsx`, `app/og/cards.ts`, the redacted block in `keystat
    ```
 
    `npm ci` also sets `core.hooksPath` to `.githooks/`, so every push runs
-   `npm run verify` first.
+   `npm run verify:quick` first.
 
 ### 2. Make it yours
 
@@ -108,7 +108,7 @@ link in `app/(site)/page.tsx`, `app/og/cards.ts`, the redacted block in `keystat
    delete the file (_you_). It opens every diary backup and cannot be rotated once the
    diary exists. The new public half is in `lib/diary/recovery-public-key.mjs`.
 
-5. Commit and push (`npm run verify` runs in the hook).
+5. Run `npm run verify`, commit and push.
 
 ### 3. Create the services
 
@@ -194,7 +194,7 @@ openssl rand -hex 32
    command come from `vercel.json`:
 
    ```sh
-   npm run verify && npm run images:sync && npm run build && npm run e2e
+   node scripts/verify-build.mjs && npm run images:sync && npm run build && npm run e2e
    ```
 
    Node comes from `engines` (`24.x`). Production builds skip the browser test; preview

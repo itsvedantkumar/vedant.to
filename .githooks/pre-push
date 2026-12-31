@@ -20,7 +20,9 @@ step() {
   fi
 }
 
-step "npm run verify" npm run --silent verify
+# The unit tests are left to the Vercel build: it runs them on every pull
+# request before the merge, and on every direct commit before it goes live.
+step "npm run verify:quick" npm run --silent verify:quick
 
 # Security scanners are optional locally; each one that is installed runs.
 if command -v gitleaks >/dev/null; then
