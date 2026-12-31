@@ -12,7 +12,10 @@ export const site = {
   name: 'Vedant',
   /** Full name for author fields, JSON-LD and the licence. */
   author: 'Vedant Kumar',
-  /** One line under the name on the homepage and in <meta name="description">. */
+  /**
+   * One line under the name on the homepage and in <meta name="description">. On the
+   * homepage the word `movies` links to Letterboxd and `music` to Spotify.
+   */
   description: 'I love watching movies, listening to music, and absorbing culture.',
   /** Canonical origin, no trailing slash. Also the WebAuthn relying-party id host. */
   url: 'https://vedant.to',
@@ -53,6 +56,7 @@ export const site = {
     github: 'itsvedantkumar',
     linkedin: 'itsvedantkumar',
     letterboxd: 'itsvedantkumar',
+    spotify: 'gh4xje04nt4gjokd86fklfwuw',
     instagram: 'its.vedant.kumar',
     youtube: 'itsvedantkumar',
   },
