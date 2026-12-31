@@ -13,7 +13,7 @@ what, what each party can see, the limits, and the attacks that were tried again
 
 ```mermaid
 flowchart LR
-  agent["AI agent<br/>(Instinct, any MCP client)"]
+  agent["AI agent<br/>(any MCP client)"]
   browser["Owner's browser<br/>diary page"]
   cms["CMS login<br/>(site host)"]
   worker["ops Worker<br/>(Cloudflare, nightly)"]
@@ -132,7 +132,7 @@ flowchart TD
   an agent, or deletes an entry; the server compares its hash in constant time (401
   without it, 403 when wrong). A stolen session cookie alone therefore changes nothing.
 - **Recovery key**: an offline key pair. The public half is in
-  `lib/diary/recovery-public-key.mjs`; the private half is only in the secrets catalog as
+  `lib/diary/recovery-public-key.mjs`; the private half is only in the owner's secret store as
   `vedant-to-diary-recovery-key`. It opens every backup. It cannot be rotated for an
   existing diary.
 - **Agent link**: `<id>.<secret>`. The browser stores SHA-256 of the secret and the data key
@@ -603,10 +603,10 @@ Keys: `scripts/diary-mirror-setup.mjs` creates the bucket (private, no lifecycle
 keys bound to it. The site's key (`diary-mirror-write`, Vercel env `DIARY_MIRROR_KEY_ID` and
 `DIARY_MIRROR_APPLICATION_KEY`) can list and add files. It cannot read a file or remove a
 stored version, but a delete without a version hides a file (tried on the real bucket): B2
-keeps every earlier version, so nothing is lost. The Mac's key (`diary-mirror-read`, catalog
-entries `vedant-to-diary-mirror-read-key-id` and `vedant-to-diary-mirror-read-application-key`)
+keeps every earlier version, so nothing is lost. The Mac's key (`diary-mirror-read`, stored
+as `vedant-to-diary-mirror-read-key-id` and `vedant-to-diary-mirror-read-application-key`)
 can list and read, not write or delete. Only the owner, signed in on Backblaze's website, can
-remove a version; signing in takes the password (catalog entry `backblaze-account-password`)
+remove a version; signing in takes the password (stored as `backblaze-account-password`)
 and a code Backblaze emails to the alert inbox each time.
 
 Decision: Backblaze B2 (region US East) as the second store; the Vercel app copies and the ops
@@ -786,7 +786,7 @@ diary page's delete, one at a time. No tool restores a nightly backup into the s
 - The phone's Export chat: a manual step, no message ids to resume by, and locale-dependent
   text to parse.
 - An hourly launchd job: it needs Full Disk Access on a program that runs unattended, and the
-  owner chose a one-time import (new messages keep going through Instinct).
+  owner chose a one-time import (new messages keep going through the agent link).
 
 ## Local development and tests
 
