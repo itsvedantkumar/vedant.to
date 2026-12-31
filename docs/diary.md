@@ -642,14 +642,14 @@ them, and uploads no entry claimed within an hour.
 
 Without any passkey, with the recovery key:
 
-1. Fetch a backup, through `mcp__secrets_run` with env `CLOUDFLARE_API_TOKEN` and
-   `CLOUDFLARE_ACCOUNT_ID`:
+1. Fetch a backup, with `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` in the
+   environment:
    `npx --yes wrangler@4.169.1 r2 object get <backup bucket>/backups/diary-<date>.json --remote --file /tmp/diary.json`
-2. Decrypt, through `mcp__secrets_run` with env `DIARY_RECOVERY_PRIVATE_KEY` mapped to
-   `vedant-to-diary-recovery-key`:
+2. Decrypt, with `DIARY_RECOVERY_PRIVATE_KEY` in the environment (the owner's copy is
+   stored as `vedant-to-diary-recovery-key`):
    `node scripts/diary-recover.mjs /tmp/diary.json /Users/<you>/Documents/diary-recovered-<date> --tz <zone> [--photos /tmp/diary-photos]`
-   (an absolute path outside any git checkout: `secrets run` does not expand `~`, and the
-   script refuses to write inside a repository).
+   (an absolute path outside any git checkout: the script refuses to write inside a
+   repository).
    One Markdown file per day, each entry under its time. For photos and audio, first download each
    `diary/photos/<id>` named in the export's `photos` records into `/tmp/diary-photos/`
    (file name = photo id) with the same `wrangler r2 object get`; audio files are in the same
@@ -662,9 +662,9 @@ Without any passkey, with the recovery key:
    find are counted, not fatal.
 3. Delete `/tmp/diary.json` and `/tmp/diary-photos/`.
 
-From the second copy on B2 instead of R2: pull with the read key, through `mcp__secrets_run`
-with the five `DIARY_MIRROR_*` mapped (endpoint, region and bucket as plain values,
-`DIARY_MIRROR_KEY_ID` and `DIARY_MIRROR_APPLICATION_KEY` to
+From the second copy on B2 instead of R2: pull with the read key, with the five
+`DIARY_MIRROR_*` in the environment (endpoint, region and bucket are plain values; the
+owner's copies of `DIARY_MIRROR_KEY_ID` and `DIARY_MIRROR_APPLICATION_KEY` are stored as
 `vedant-to-diary-mirror-read-key-id` and `vedant-to-diary-mirror-read-application-key`):
 
 `node scripts/diary-mirror-pull.mjs <dest> [--date YYYY-MM-DD] [--entry <id>]...`

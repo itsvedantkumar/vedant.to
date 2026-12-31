@@ -63,7 +63,7 @@ export const site = {
   email: {
     /** Public contact in the JSON-LD Person schema. */
     contact: 'vedant@simulacrum.world',
-    /** Where /.well-known/security.txt and SECURITY.md send vulnerability reports. */
+    /** Where /.well-known/security.txt and .github/SECURITY.md send vulnerability reports. */
     securityContact: 'vk.work.official@gmail.com',
     /** From-address for security alerts (must be a verified Resend sender). */
     security: 'security@vedant.to',

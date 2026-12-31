@@ -341,3 +341,40 @@ key, so a deploy after a re-mirror invalidates exactly what changed.
 
 There are none: `scripts/legacy-static.mjs` removes them, and the page CSP sets
 `form-action 'none'`. `/api/whisper` accepts the main site's origin only.
+
+## Recovery
+
+**Locked out of `/keystatic`**: follow the recovery runbook in
+[docs/auth.md](auth.md#recovery-runbook-first-device-or-every-device-lost).
+
+**Rotate a secret** (for example `KEYSTATIC_SESSION_SECRET`, which ends every session).
+Production secrets are set for Production only. From a directory linked with
+`npx --yes vercel@59.11.0 link --yes --project <project>`:
+
+```sh
+npx --yes vercel@59.11.0 env rm NAME production -y
+openssl rand -hex 32 | tr -d '\n' | npx --yes vercel@59.11.0 env add NAME production --sensitive
+npx --yes vercel@59.11.0 redeploy <production deployment url>
+```
+
+For a value you already have, pipe it in with `printf '%s' "$VALUE"` instead of `openssl`.
+The new value takes effect with the redeploy. The ops Worker's own secrets are
+`RESEND_API_KEY`, `GITHUB_WEBHOOK_SECRET` and `DIARY_BACKUP_TOKEN`, the last equal to the
+Vercel Production value ([Deploy](#deploy)).
+
+**Restore content from a backup.** Daily snapshots are `backups/repo-YYYY-MM-DD.tar.gz` in
+the private backup bucket, kept 30 days (never fewer than 7).
+
+```sh
+aws s3 cp "s3://$R2_BACKUP_BUCKET_NAME/backups/repo-YYYY-MM-DD.tar.gz" . \
+  --endpoint-url "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com"
+scripts/restore.sh repo-YYYY-MM-DD.tar.gz
+```
+
+`restore.sh` verifies the archive, refuses absolute, `..`, symlink and hardlink entries, restores `content/` and
+`public/images/`, and moves existing copies aside to `*.bak-<timestamp>`. Objects that exist
+only in R2 are mirrored under `r2-assets/` in the same bucket; copy them back with
+`aws s3 sync s3://$R2_BACKUP_BUCKET_NAME/r2-assets/ s3://$R2_BUCKET_NAME/`.
+
+**A failed production deploy** is fixed forward with a new commit; the previous deploy
+serves until then.

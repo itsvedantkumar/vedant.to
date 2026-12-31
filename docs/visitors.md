@@ -144,7 +144,8 @@ visitor id is the not-found page.
 
 ## Data
 
-- **Events and persons** live in PostHog, kept a year on the free plan; there is no second
+- **Events and persons** live in PostHog, recorded on production deploys only; every visitor
+  gets an anonymous profile. They are kept a year on the free plan; there is no second
   copy. The page holds query answers in memory for 60 seconds only.
 - **Person properties**, one writer each:
 

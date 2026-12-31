@@ -8,7 +8,7 @@
 // reader as surely as a literal misleads the build.
 //
 // Allowlisted paths are prose or the owner's content, not code that a fork
-// runs: README, docs, LICENSE, SECURITY.md, content/, CMS uploads in
+// runs: README, docs, LICENSE, .github/SECURITY.md, content/, CMS uploads in
 // public/images/{posts,daily}/ and package metadata.
 import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -18,7 +18,7 @@ import { site, siteHost, assetsHost } from '../site.config.mjs';
 const ALLOW = [
   /^site\.config\.mjs$/,
   /^README\.md$/,
-  /^SECURITY\.md$/,
+  /^\.github\/SECURITY\.md$/,
   /^LICENSE$/,
   /^CHANGELOG\.md$/,
   /^docs\//,
