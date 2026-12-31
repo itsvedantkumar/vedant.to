@@ -14,7 +14,7 @@ An **AI agent** writes the [private diary](docs/diary.md) through a private link
 
 ## Run it on your computer
 
-You need Node 24. The blog and its editor need no accounts.
+You need Node 24. The blog needs no accounts.
 
 ```sh
 git clone https://github.com/itsvedantkumar/vedant.to.git
@@ -23,7 +23,7 @@ npm ci
 npm run dev
 ```
 
-Open http://localhost:3000. The editor is at http://localhost:3000/keystatic and saves to `content/` on your computer.
+Open http://localhost:3000. The posts are the files in `content/` on your computer. The editor needs a passkey and a free database here too: [set it up](docs/developing.md#the-editor-on-your-computer).
 
 ## Make it yours
 

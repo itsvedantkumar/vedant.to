@@ -48,6 +48,20 @@ local mode and writes straight to `content/`; no GitHub credentials are needed.
 `.env.example` lists every variable with what it does. `npm ci` also points
 `core.hooksPath` at `.githooks/`.
 
+### The editor on your computer
+
+The passkey gate runs in dev too: without its settings `/keystatic` answers 503.
+
+1. In `.env.local`, set `KEYSTATIC_SESSION_SECRET` and `KEYSTATIC_ENROLL_TOKEN`, each to its
+   own `openssl rand -hex 32`, and `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`
+   to a Redis database at Upstash (it stores the passkey). Use one of your own, never the
+   production one. Restart `npm run dev`.
+2. Open `http://localhost:3000/auth/keystatic/enroll`, paste the enroll token, name the
+   device and add it.
+3. Open `http://localhost:3000/keystatic` and unlock with the passkey.
+
+### Build
+
 A production build needs three Keystatic variables, and placeholders are enough:
 
 ```sh
