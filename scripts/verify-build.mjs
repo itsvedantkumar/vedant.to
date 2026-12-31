@@ -33,7 +33,8 @@ function mergedHead(root) {
 }
 
 /**
- * Whether Vercel's newest word on the commit is a green build.
+ * Whether Vercel's newest word on the commit is a green build that ran: a build
+ * its settings told it to skip is a success as well, with another description.
  * @param {string} sha
  * @param {(url: string, init: RequestInit) => Promise<Response>} fetch
  */
@@ -49,7 +50,9 @@ async function passed(sha, fetch) {
     const newest = (await res.json()).find(
       (s) => s.context === 'Vercel' && s.creator?.login === 'vercel[bot]'
     );
-    return newest?.state === 'success';
+    return (
+      newest?.state === 'success' && newest.description === 'Deployment has completed'
+    );
   } catch {
     // No answer is no proof: the caller runs the checks.
     return false;
