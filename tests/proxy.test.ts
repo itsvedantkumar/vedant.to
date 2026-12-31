@@ -88,7 +88,7 @@ async function settled(): Promise<void> {
   await Promise.all(waiting.splice(0));
 }
 
-test('matcher runs on the admin paths and on public pages, never on assets, APIs or tracking', () => {
+test('matcher runs on the admin paths, public pages and tracking, never on assets or APIs', () => {
   const matches = (url: string, headers: Record<string, string> = {}) =>
     unstable_doesMiddlewareMatch({ config, nextConfig: {}, url, headers });
   for (const url of [
@@ -113,11 +113,12 @@ test('matcher runs on the admin paths and on public pages, never on assets, APIs
   for (const url of ['/', '/blog', '/blog/some-post', '/quotes', '/whisper']) {
     assert.equal(matches(url), true, url);
   }
+  // PostHog's proxy, for the cookies it must not carry.
+  for (const url of ['/mx/e/', '/mx/static/array.js', '/mx/array/phc_x/config.js']) {
+    assert.equal(matches(url), true, url);
+  }
   for (const url of [
     '/api/whisper',
-    '/mx/e/',
-    '/mx/static/array.js',
-    '/mx/array/phc_x/config',
     '/_next/static/chunks/a.js',
     '/_next/image',
     '/images/a.png',
@@ -139,6 +140,46 @@ test('matcher runs on the admin paths and on public pages, never on assets, APIs
   // A router or browser prefetch is not a reader on the page.
   assert.equal(matches('/blog', { 'next-router-prefetch': '1' }), false);
   assert.equal(matches('/blog', { purpose: 'prefetch' }), false);
+});
+
+test('a request on its way to PostHog carries no cookie, and every other header', async () => {
+  const session = await signSession({ m: 'passkey', cid: 'abc' }, SECRET);
+  const sent = {
+    cookie: `${SESSION_COOKIE}=${session}; ${OWNER_COOKIE}=mark; vid=x`,
+    'content-type': 'text/plain',
+    'user-agent': 'a-browser',
+  };
+  for (const [path, method, extra] of [
+    ['/mx/e/?ip=0', 'POST', {}],
+    ['/mx/s/', 'POST', {}],
+    ['/mx/static/array.js', 'GET', {}],
+    // Opened as a page, or in a spelling the router reads as the same path.
+    ['/mx/static/array.js', 'GET', NAVIGATE],
+    ['/%6Dx/e/', 'POST', {}],
+    ['/MX/e/', 'POST', {}],
+  ] as const) {
+    for (const env of [undefined, 'production']) {
+      if (env) process.env.VERCEL_ENV = env;
+      try {
+        const res = await proxy(request(path, { ...sent, ...extra }, method));
+        assert.equal(res.headers.get('x-middleware-next'), '1', path);
+        assert.deepEqual(res.headers.getSetCookie(), [], path);
+        // Next replaces the request's headers with exactly the ones named here.
+        const kept = res.headers.get('x-middleware-override-headers')?.split(',') ?? [];
+        assert.equal(kept.includes('cookie'), false, path);
+        for (const name of ['content-type', 'user-agent', 'x-vercel-forwarded-for']) {
+          assert.ok(kept.includes(name), `${path}: ${name}`);
+        }
+      } finally {
+        delete process.env.VERCEL_ENV;
+      }
+    }
+  }
+});
+
+test('a tracking prefix in front of a gated path does not skip the gate', async () => {
+  const res = await proxy(request('/mx/..%2Fdashboard', { accept: '*/*' }));
+  assert.equal(res.status, 401);
 });
 
 test('outside production the login pages and APIs pass through untouched', async () => {

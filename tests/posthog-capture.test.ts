@@ -510,6 +510,22 @@ test('reports and page views share one address’s hourly cap', async (t) => {
   assert.equal(calls.length, 100);
 });
 
+test('an address over the cap costs no further Redis commands', async () => {
+  const store = countingRedis();
+  let commands = 0;
+  setRedis({
+    ...store,
+    incr: (key: string) => {
+      commands++;
+      return store.incr(key);
+    },
+  });
+  for (let i = 0; i < 150; i++) await underCap('203.0.113.88');
+  assert.equal(commands, 121);
+  assert.equal(await underCap('203.0.113.88'), false);
+  assert.equal(await underCap('203.0.113.89'), true);
+});
+
 test('an address the client sent is never used', async (t) => {
   process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
   const calls = mockFetch(t, () => Response.json({ status: 'Ok' }));

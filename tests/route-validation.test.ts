@@ -50,8 +50,12 @@ const SESSION = `${SESSION_COOKIE}=${await signSession(
 
 // --- /api/auth/webauthn/register/verify -------------------------------------
 
+// Shaped like a real one (lib/webauthn/store.ts newNonce), so what refuses these
+// requests is the body.
+const NONCE = '0123456789abcdef'.repeat(2);
+
 function withChallenge(url: string, body: unknown): Req {
-  return jsonReq(url, body, { cookie: `${CHALLENGE_COOKIE}=test-nonce` });
+  return jsonReq(url, body, { cookie: `${CHALLENGE_COOKIE}=${NONCE}` });
 }
 
 test('register/verify: a credential-shaped body missing required fields is rejected', async () => {

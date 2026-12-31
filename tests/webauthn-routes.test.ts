@@ -21,9 +21,9 @@
 // the default suite, including on the Vercel build, where redis-server does not
 // exist.
 //
-// @upstash/ratelimit always admits (metering is tests/guard-meter.test.ts's
-// subject), and next/server's after() records the task: the real one throws
-// outside a Next request scope.
+// @upstash/ratelimit admits unless a test says otherwise (the enroll token's
+// metering is tests/guard-meter.test.ts's subject), and next/server's after()
+// records the task: the real one throws outside a Next request scope.
 import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import type {
@@ -34,6 +34,7 @@ import { stub } from '@/tests/alias-hook.mjs';
 import { clearOwnerCookie, OWNER_COOKIE, ownerCookie } from '@/lib/analytics';
 import { ADMIN_HOST, ADMIN_URL, SITE_HOST, SITE_URL } from '@/lib/constants';
 import { afterTasks } from '@/tests/fakes/next-server';
+import { limiter, resetLimiter } from '@/tests/fakes/ratelimit';
 import { setRedis } from '@/tests/fakes/redis';
 import { FakeRedis } from '@/tests/helpers/fake-upstash';
 import {
@@ -735,3 +736,90 @@ test('a refused sign-in on the admin host sets no owner cookie', async () => {
   assert.notEqual(res.status, 200);
   assert.equal(setCookies(res).has(OWNER_COOKIE), false);
 });
+
+// --- (9) the verify routes: one budget per address, spent before the challenge ------
+
+const VERIFY_IP = '203.0.113.7';
+
+/** Both verify routes, called from one address with a body their schemas accept. */
+const VERIFY_ROUTES = [
+  {
+    name: 'authenticate/verify',
+    prefix: 'keystatic:wa-verify',
+    kind: 'auth',
+    call: (nonce: string) =>
+      authVerify.POST(
+        fromAddress(
+          '/api/auth/webauthn/authenticate/verify',
+          assertion(newAuthenticator(1), 'x', 2),
+          nonce
+        )
+      ),
+  },
+  {
+    name: 'register/verify',
+    prefix: 'keystatic:enroll-verify',
+    kind: 'reg',
+    call: (nonce: string) =>
+      regVerify.POST(
+        fromAddress(
+          '/api/auth/webauthn/register/verify',
+          { response: attest(newAuthenticator(0), 'x'), label: 'test key' },
+          nonce
+        )
+      ),
+  },
+] as const;
+
+function fromAddress(path: string, body: unknown, nonce: string) {
+  const req = post(path, body, { nonce });
+  req.headers.set('x-vercel-forwarded-for', VERIFY_IP);
+  return req;
+}
+
+for (const { name, prefix, kind, call } of VERIFY_ROUTES) {
+  test(`${name}: an address over its budget is refused before the challenge is spent`, async (t) => {
+    t.after(resetLimiter);
+    const nonce = store.newNonce();
+    await store.putChallenge(nonce, { kind, challenge: 'y', ip: VERIFY_IP });
+    fake.calls.length = 0;
+    const asked: [string, string][] = [];
+    limiter.answer = (bucket, id) => {
+      asked.push([bucket, id]);
+      return { success: false };
+    };
+
+    const res = await call(nonce);
+    assert.equal(res.status, 429);
+    assert.deepEqual(await res.json(), { error: 'too many attempts' });
+    // The address's own bucket, and no other: strangers cannot spend the owner's.
+    assert.deepEqual(asked, [[prefix, VERIFY_IP]]);
+    assert.deepEqual(fake.calls, []);
+    assert.ok(fake.strings.has(`ks:wa:chal:${nonce}`), 'the challenge was spent');
+  });
+
+  test(`${name}: a limiter that cannot answer is a 503, and nothing is spent`, async (t) => {
+    t.after(resetLimiter);
+    limiter.answer = () => {
+      throw new Error('upstash unreachable');
+    };
+    assert.equal((await call(store.newNonce())).status, 503);
+    assert.deepEqual(fake.calls, []);
+  });
+
+  test(`${name}: a cookie no options route could have set never reaches the store`, async () => {
+    const before = limiter.calls;
+    const real = store.newNonce();
+    for (const nonce of [
+      'x',
+      real.slice(1),
+      `${real}0`,
+      real.toUpperCase().replace(/^./, 'G'),
+      crypto.randomUUID(),
+    ]) {
+      assert.equal((await call(nonce)).status, 400, nonce);
+    }
+    assert.deepEqual(fake.calls, []);
+    assert.equal(limiter.calls, before);
+  });
+}

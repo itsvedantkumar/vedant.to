@@ -1,7 +1,7 @@
 // Covers the static headers, redirects and rewrites in next.config.mjs as Next
 // itself loads and matches them: the CMS gets the same Permissions-Policy as
 // the public site, and the diary host gets its own off-the-record set.
-import { afterEach, test } from 'node:test';
+import { afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import nextConfig from '../next.config.mjs';
@@ -45,7 +45,15 @@ async function headersFor(
   return out;
 }
 
+/** The site's own PostHog project, as the deployment names it. */
+const PROJECT = 'phc_abc123';
+
+beforeEach(() => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = PROJECT;
+});
+
 afterEach(() => {
+  delete process.env.NEXT_PUBLIC_POSTHOG_KEY;
   delete process.env.VERCEL_ENV;
 });
 
@@ -258,6 +266,25 @@ test('only the paths posthog-js sends to are forwarded; the rest of PostHog is n
   ]) {
     assert.equal(forwarded(path), undefined, path);
   }
+});
+
+test('the config script is forwarded for the site’s own project only', async () => {
+  const forwarded = async (path: string) => {
+    const { rewrites } = await loadCustomRoutes({ ...nextConfig });
+    return [...rewrites.beforeFiles, ...rewrites.afterFiles, ...rewrites.fallback].some(
+      (r: object) => applies(buildCustomRoute('rewrite', r, '', false), path, SITE_HOST)
+    );
+  };
+  assert.equal(await forwarded(`/mx/array/${PROJECT}/config.js`), true);
+  for (const other of ['phc_someone_else', `${PROJECT}x`, `x${PROJECT}`]) {
+    assert.equal(await forwarded(`/mx/array/${other}/config.js`), false, other);
+  }
+  // No project: no config script at all, and the event paths as they were.
+  delete process.env.NEXT_PUBLIC_POSTHOG_KEY;
+  for (const token of [PROJECT, 'undefined']) {
+    assert.equal(await forwarded(`/mx/array/${token}/config.js`), false, token);
+  }
+  assert.equal(await forwarded('/mx/e/'), true);
 });
 
 test('the remote config is left to its own route, which no rewrite shadows', async () => {

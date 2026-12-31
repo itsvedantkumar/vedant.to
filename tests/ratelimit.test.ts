@@ -61,6 +61,19 @@ test('the bucket is keyed by the client entry of x-forwarded-for', async () => {
   assert.deepEqual(ids, ['203.0.113.7']);
 });
 
+test('the addresses of one IPv6 /64 share a bucket', async () => {
+  const limit = bucket();
+  const ids = new Set<string>();
+  limiter.answer = (_prefix, id) => {
+    ids.add(id);
+    return { success: true };
+  };
+  for (const ip of ['2001:db8:1:2::1', '2001:db8:1:2:aaaa::9', '2001:db8:1:3::1']) {
+    await limitByIP(limit, req({ 'x-forwarded-for': ip }));
+  }
+  assert.deepEqual([...ids], ['2001:db8:1:2::/64', '2001:db8:1:3::/64']);
+});
+
 test('a store error throws, so the caller decides how to fail', async () => {
   const limit = bucket();
   limiter.answer = () => {

@@ -9,11 +9,8 @@ import {
   sessionSecret,
 } from '@/lib/auth/guard';
 import { notifySecurityEvent, requestContext } from '@/lib/auth/notify';
-import {
-  CHALLENGE_COOKIE,
-  bytesToB64Url,
-  clearChallengeCookie,
-} from '@/lib/auth/session';
+import { bytesToB64Url, clearChallengeCookie } from '@/lib/auth/session';
+import { limitByIP, makeRatelimit } from '@/lib/ratelimit';
 import { getRelyingParty } from '@/lib/webauthn/config';
 import {
   burnChallenge,
@@ -23,11 +20,15 @@ import {
   saveCredential,
 } from '@/lib/webauthn/store';
 import { parseJson, registerVerifyBodySchema } from '@/lib/validation';
+import { challengeNonce } from '../../challenge';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const MAX_LABEL = 64;
+
+// Capped per IP before the challenge is spent, as in the diary's enroll/verify.
+const ratelimit = makeRatelimit('keystatic:enroll-verify', 30, '10 m');
 
 // The schema guarantees a string of bounded length; what it cannot express is
 // the fallback name and the control-character strip, so those stay here.
@@ -43,7 +44,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   if (!checkContentType(req)) return jsonError(415, 'expected application/json');
   if (!sessionSecret()) return jsonError(503, 'auth misconfigured');
 
-  const nonce = req.cookies.get(CHALLENGE_COOKIE)?.value;
+  const nonce = challengeNonce(req);
   if (!nonce) return jsonError(400, 'registration failed');
 
   // Generic on purpose, and without the issue list: this endpoint's wording is
@@ -65,6 +66,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     );
 
   try {
+    if (!(await limitByIP(ratelimit, req))) return failed(429, 'too many attempts');
+
     // Validate the challenge BEFORE comparing any caller-supplied secret, so a
     // forged challenge cookie can never be used to probe the enroll token.
     const challenge = await burnChallenge(nonce);

@@ -67,12 +67,16 @@ const DIARY_PERMISSIONS_POLICY =
 //   (@posthog/browser-common logs.js:393, :449);
 // - `i/v1/metrics`: the SDK's metrics (posthog-metrics.js:24, sent at :231);
 // - `array/<token>/config.js`: the config script, for site apps
-//   (entrypoints/external-scripts-loader.js:175).
+//   (entrypoints/external-scripts-loader.js:175), for the site's own project
+//   only, as app/mx/array/[token]/config; none without a project.
 // Not forwarded: surveys, early access, product tours, web experiments,
 // conversations and site apps (all under /api/), which this site turns off or
 // never enables.
-const POSTHOG_PATHS =
-  'e/|i/v0/e/|flags/|s/|i/v1/logs|i/v1/metrics|array/[^/]+/config\\.js';
+function posthogPaths() {
+  const key = process.env.NEXT_PUBLIC_POSTHOG_KEY;
+  const events = 'e/|i/v0/e/|flags/|s/|i/v1/logs|i/v1/metrics';
+  return key ? `${events}|array/${escapeRegExp(key)}/config\\.js` : events;
+}
 
 // Production only: a local `next start` over http must not pin localhost to https.
 const HSTS = isProd
@@ -138,8 +142,9 @@ export default {
   // here and is forwarded server-side, so the browser only ever talks to this
   // origin: connect-src 'self' covers it. A short prefix of our own, because
   // tracker lists name PostHog's usual /ingest paths. Only the paths
-  // posthog-js sends to are forwarded (POSTHOG_PATHS); anything else under
+  // posthog-js sends to are forwarded (posthogPaths); anything else under
   // /mx, such as PostHog's own /api, is a 404 here, not an open relay.
+  // proxy.ts takes the cookies off first.
   skipTrailingSlashRedirect: true,
   async rewrites() {
     return {
@@ -167,7 +172,7 @@ export default {
           // Not the remote config's JSON, which app/mx/array/[token]/config
           // serves: these rewrites are tried before dynamic routes, so the
           // route is only reached when no rewrite takes its path.
-          source: `/mx/:path(${POSTHOG_PATHS})`,
+          source: `/mx/:path(${posthogPaths()})`,
           destination: 'https://us.i.posthog.com/:path',
           missing: OWN_HEADER_HOSTS,
         },

@@ -121,6 +121,13 @@ type CapStore = {
 };
 
 /**
+ * Keys over the cap that this process has seen, so that a flood stops costing
+ * Redis commands. Emptied when the hour changes, and when full.
+ */
+const spent = { store: redis as CapStore | null, hour: '', keys: new Set<string>() };
+const SPENT_MAX = 10_000;
+
+/**
  * False once `ip` has sent more than HOURLY_CAP page views and reports this
  * UTC hour. True without Redis, or when it fails or takes longer than a
  * second: a lost count is better than a lost reader.
@@ -128,7 +135,14 @@ type CapStore = {
 export async function underCap(ip: string): Promise<boolean> {
   const store = redis as CapStore | null;
   if (!store) return true;
-  const key = `visitors:spv:${addressHolder(ip)}:${new Date().toISOString().slice(0, 13)}`;
+  const hour = new Date().toISOString().slice(0, 13);
+  const key = `visitors:spv:${addressHolder(ip)}:${hour}`;
+  if (spent.store !== store || spent.hour !== hour || spent.keys.size >= SPENT_MAX) {
+    spent.store = store;
+    spent.hour = hour;
+    spent.keys.clear();
+  }
+  if (spent.keys.has(key)) return false;
   const timeout = Promise.withResolvers<'timeout'>();
   const timer = setTimeout(() => timeout.resolve('timeout'), CAP_WAIT_MS);
   try {
@@ -143,7 +157,9 @@ export async function underCap(ip: string): Promise<boolean> {
       console.error('analytics: server page view cap not checked (timeout)');
       return true;
     }
-    return n <= HOURLY_CAP;
+    if (n <= HOURLY_CAP) return true;
+    spent.keys.add(key);
+    return false;
   } catch (err) {
     console.error(
       `analytics: server page view cap not checked (${err instanceof Error ? err.name : 'error'})`

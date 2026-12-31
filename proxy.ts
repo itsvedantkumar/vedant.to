@@ -177,6 +177,9 @@ const MOVED_PAGE = /^\/(?:keystatic|auth\/keystatic|dashboard)(?:\/|$)/i;
 /** Their APIs: on the site host in production they do not exist. */
 const MOVED_API = /^\/api\/(?:keystatic|auth|dashboard)(?:\/|$)/i;
 
+/** PostHog's proxy (next.config.mjs rewrites, app/mx). */
+const POSTHOG_PATH = /^\/mx\//i;
+
 /**
  * The admin host (docs/admin.md), production only. `/` is the dashboard home,
  * which next.config.mjs rewrites `/` to on this host; the editor and the
@@ -299,6 +302,18 @@ function isNavigation(req: NextRequest): boolean {
   return (req.headers.get('accept') ?? '').includes('text/html');
 }
 
+/**
+ * A request next.config.mjs forwards to PostHog, without its cookies: a
+ * rewrite passes on every header it gets, and the HttpOnly ones among this
+ * site's cookies are for this server alone. The page script puts all PostHog
+ * needs in the URL and the body.
+ */
+function withoutCookies(req: NextRequest): NextResponse {
+  const headers = new Headers(req.headers);
+  headers.delete('cookie');
+  return NextResponse.next({ request: { headers } });
+}
+
 /** The ways the router may read one request path; see routePaths(). */
 type RoutePaths = readonly [resolved: string, decoded: string];
 
@@ -342,6 +357,7 @@ export async function proxy(
   // look-alike host can land here on any path; the gate is for GATED_PATH only.
   const gated = matching(GATED_PATH, paths);
   if (gated) return canonical(req) ?? gate(req, gated);
+  if (matching(POSTHOG_PATH, paths)) return withoutCookies(req);
   if (isPageLoad(req, paths)) return visit(req, event);
   return NextResponse.next();
 }
@@ -515,6 +531,8 @@ export const config = {
     '/auth/keystatic',
     '/auth/keystatic/:path*',
     '/api/auth/:path*',
+    // PostHog's proxy: matched so no cookie is forwarded (withoutCookies()).
+    '/mx/:path*',
     // Any percent-encoded path: routing decodes it, so `/%64ashboard` is the
     // dashboard; routePaths() decodes it here too and the rules above apply.
     '/((?!_next/static|_next/image).*%.*)',
@@ -532,7 +550,7 @@ export const config = {
       has: [{ type: 'host', value: 'admin\\..+' }],
     },
     // Public pages, for the visitor id (visit()): not build output, APIs,
-    // PostHog's /mx, the social-card images under /og (fetched by link
+    // PostHog's /mx (above), the social-card images under /og (fetched by link
     // previews, not read), images or /.well-known, nor any path with a dot,
     // which is a file (no page route has one), nor a router or browser prefetch.
     {

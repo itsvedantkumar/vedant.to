@@ -8,23 +8,28 @@ import {
   sessionSecret,
 } from '@/lib/auth/guard';
 import {
-  CHALLENGE_COOKIE,
   SESSION_TTL_SEC,
   clearChallengeCookie,
   sessionCookie,
   signOwnerMark,
   signSession,
 } from '@/lib/auth/session';
+import { limitByIP, makeRatelimit } from '@/lib/ratelimit';
 import { ASSERTION_FAILED, verifyPasskeyAssertion } from '@/lib/webauthn/assertion';
 import { getRelyingParty } from '@/lib/webauthn/config';
 import { recordOwnerAddress } from '@/lib/visitors/owner';
 import { burnChallenge, getSessionEpoch, isRedisUnavailable } from '@/lib/webauthn/store';
 import { authenticationResponseSchema, parseJson } from '@/lib/validation';
+import { challengeNonce } from '../../challenge';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const GENERIC = ASSERTION_FAILED;
+
+// Capped per IP before the challenge is spent, as in the diary's unlock/verify.
+// Its own bucket, so asking for options leaves it whole.
+const ratelimit = makeRatelimit('keystatic:wa-verify', 30, '10 m');
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
   if (!checkOrigin(req)) return jsonError(403, 'bad origin');
@@ -33,7 +38,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   const secret = sessionSecret();
   if (!secret) return jsonError(503, 'auth misconfigured');
 
-  const nonce = req.cookies.get(CHALLENGE_COOKIE)?.value;
+  const nonce = challengeNonce(req);
   if (!nonce) return jsonError(400, GENERIC);
 
   // GENERIC, and no issue list: the reason a body was rejected must not be
@@ -54,6 +59,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     );
 
   try {
+    if (!(await limitByIP(ratelimit, req))) return failed(429, 'too many attempts');
+
     // Atomic read+delete — a replayed assertion finds no challenge. A diary
     // challenge is refused here, as a CMS one is by the diary.
     const challenge = await burnChallenge(nonce);
