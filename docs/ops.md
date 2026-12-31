@@ -186,7 +186,7 @@ npx --yes vercel@59.11.0 redeploy <production deployment url>
 ```
 
 A sensitive value cannot be read back from Vercel; keep any value you will need again (the
-whisper quiz, `REDACT_KEY`) in the `secrets` catalog. The ops Worker's secrets are
+whisper quiz, `REDACT_KEY`) in your secret store. The ops Worker's secrets are
 `RESEND_API_KEY`, `GITHUB_WEBHOOK_SECRET` and `DIARY_BACKUP_TOKEN` (see [Deploy](#deploy)).
 `DIARY_BACKUP_TOKEN` must equal the Vercel Production value of the same name.
 
@@ -197,13 +197,13 @@ Without the key both run keyless under the same caps.
 
 The diary's second copy adds five Vercel Production variables: `DIARY_MIRROR_ENDPOINT`,
 `DIARY_MIRROR_REGION`, `DIARY_MIRROR_BUCKET`, `DIARY_MIRROR_KEY_ID` and
-`DIARY_MIRROR_APPLICATION_KEY` (the last two are the add-only key, catalog entries
+`DIARY_MIRROR_APPLICATION_KEY` (the last two are the add-only key, stored as
 `vedant-to-diary-mirror-key-id` and `vedant-to-diary-mirror-application-key`). The Mac's read
 key is `vedant-to-diary-mirror-read-key-id` and `vedant-to-diary-mirror-read-application-key`.
 `scripts/diary-mirror-setup.mjs` makes both keys. Rotate the site's key like any app secret
 above. The three plain values are endpoint `https://s3.us-east-005.backblazeb2.com`, region
 `us-east-005` and bucket `diary-mirror-5f06b4cd`; the pull script needs them too. The
-Backblaze sign-in is the alert inbox, password `backblaze-account-password` in the catalog,
+Backblaze sign-in is the alert inbox, password stored as `backblaze-account-password`,
 plus a code Backblaze emails at each sign-in. The master application key was regenerated after
 setup and its new value never saved, so deleting takes that sign-in.
 
@@ -240,13 +240,13 @@ shows roughly how long its words are.
 
 ### Change the password
 
-The lines stay as they are; only `REDACT_KEY` changes. The catalog holds the password
+The lines stay as they are; only `REDACT_KEY` changes. The owner's secret store holds the password
 (`vedant-to-redact-password`) and the key (`vedant-to-redact-key`, the only readable copy:
 without it no line can be opened again).
 
-1. Store the new password in the catalog under a temporary name.
-2. Run `node scripts/redact-keygen.mjs --rewrap` through the catalog with `REDACT_KEY`,
-   `REDACT_PASSWORD` (old) and `REDACT_NEW_PASSWORD` set, its output going to a file outside
+1. Store the new password under a temporary name.
+2. Run `node scripts/redact-keygen.mjs --rewrap` with `REDACT_KEY`, `REDACT_PASSWORD` (old)
+   and `REDACT_NEW_PASSWORD` in the environment, never typed into the command, its output going to a file outside
    the repo that only you can read. It refuses a wrong old password.
 3. Store that file as `vedant-to-redact-key` and the new password as
    `vedant-to-redact-password`; delete the file and the temporary entry.
