@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Browser, BrowserContext, Page, Route } from 'playwright-core';
-import { ASSETS_URL, SITE_NAME } from '@/lib/constants';
+import { ASSETS_URL, SITE_DESCRIPTION, SITE_NAME, SOCIAL_LINKS } from '@/lib/constants';
 import { getPublishedPosts } from '@/lib/posts';
 import { freePort, launchBrowser, startServer, type Server } from '@/tests/e2e/server';
 
@@ -87,6 +87,18 @@ test('home page renders', async () => {
   await page.getByRole('heading', { level: 1, name: SITE_NAME, exact: true }).waitFor();
   await page.getByRole('heading', { name: 'Recent Posts' }).waitFor();
   assert.ok((await page.locator('a[href^="/blog/"]').count()) > 0, 'no post links');
+  // The menu holds this site's own pages; the profiles hang on the words of the intro.
+  const menu = page.getByRole('navigation', { name: 'Main' }).getByRole('link');
+  assert.deepEqual(await menu.allInnerTexts(), ['home', 'blog', 'daily', 'quotes']);
+  assert.equal(await page.getByText(SITE_DESCRIPTION, { exact: true }).count(), 1);
+  for (const [name, url] of [
+    ['movies on Letterboxd', SOCIAL_LINKS.letterboxd],
+    ['music on Spotify', SOCIAL_LINKS.spotify],
+  ]) {
+    const link = page.getByRole('main').getByRole('link', { name: name!, exact: true });
+    assert.equal(await link.getAttribute('href'), url);
+    assert.equal(await link.innerText(), name!.split(' ')[0]);
+  }
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(consoleErrors, []);
   await page.close();
