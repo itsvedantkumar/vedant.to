@@ -132,7 +132,7 @@ const keyCalls = (calls: Call[]) =>
     (c) => c.body as { keyName: string; capabilities: string[]; bucketIds: string[] }
   );
 
-/** Sets the master key variables for one test, as `secrets run` would. */
+/** Sets the master key variables for one test. */
 function masterEnv(t: { after: (fn: () => void) => void }): void {
   process.env.B2_MASTER_KEY_ID = MASTER_ID;
   process.env.B2_MASTER_APPLICATION_KEY = MASTER_KEY;
@@ -439,7 +439,7 @@ test('the CLI refuses a relative, existing or in-checkout out path before callin
 
 test('the CLI stops on bad usage and on missing master keys', (t) => {
   const dir = tempDir(t);
-  // The child sees only PATH, as under `secrets run` with nothing mapped. The
+  // The child sees only PATH, as when no secret is set. The
   // cast is for Next's ProcessEnv typing, which makes NODE_ENV required.
   const env: Record<string, string> = { PATH: process.env.PATH ?? '' };
   const run = (args: string[]) =>

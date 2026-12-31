@@ -359,7 +359,7 @@ test('the CLI exits 1 when the night asked for has no export', async (t) => {
 
 test('the CLI asks for the mirror variables when they are not set', (t) => {
   const dest = join(tempDir(t), 'b2');
-  // The child sees only PATH, as under `secrets run` with nothing mapped. The
+  // The child sees only PATH, as when no secret is set. The
   // cast is for Next's ProcessEnv typing, which makes NODE_ENV required.
   const env: Record<string, string> = { PATH: process.env.PATH ?? '' };
   const run = spawnSync(process.execPath, [SCRIPT, dest], {

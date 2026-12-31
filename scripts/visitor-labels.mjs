@@ -28,8 +28,8 @@
 // has each; and `$unset` of the old labels `visitor_mine`, `visitor_why` and
 // `visitor_script`. Nothing is deleted, and a person already right gets nothing,
 // so a second run sends nothing (once PostHog has taken the first, a few
-// minutes). Run it through the secrets catalog with POSTHOG_PERSONAL_API_KEY
-// mapped to the personal key. Ids are printed as their last 8 characters: the
+// minutes). Run it with POSTHOG_PERSONAL_API_KEY set from your secret store
+// to the personal key. Ids are printed as their last 8 characters: the
 // first 8 of a UUIDv7 are its time, shared by ids made within a minute.
 
 import { realpathSync } from 'node:fs';

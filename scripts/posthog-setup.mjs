@@ -19,8 +19,8 @@
 //
 //   node scripts/posthog-setup.mjs --project <id> [--apply]
 //
-// Run it through the secrets catalog with POSTHOG_PERSONAL_API_KEY mapped to
-// the personal key. It first prints the current filters and modifiers on one
+// Run it with POSTHOG_PERSONAL_API_KEY set from your secret store to the
+// personal key. It first prints the current filters and modifiers on one
 // line, to put back if the change is rolled back; without --apply it then
 // prints what it would change, writing nothing. It only adds or patches: nothing is
 // deleted but its own earlier filter entries, and an existing bot-filter

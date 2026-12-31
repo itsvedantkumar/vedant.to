@@ -165,9 +165,8 @@ async function setup(t: { after: (fn: () => void) => void }, exportObj: unknown)
   return { exportPath, outDir };
 }
 
-// The child sees only PATH, the key and what a test adds, as under
-// `secrets run`. The cast is for Next's ProcessEnv typing, which makes
-// NODE_ENV required.
+// The child sees only PATH, the key and what a test adds. The cast is for
+// Next's ProcessEnv typing, which makes NODE_ENV required.
 function runCli(
   args: string[],
   privateJwk?: JsonWebKey,

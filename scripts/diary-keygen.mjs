@@ -8,9 +8,8 @@
 //                                            prints `match` if it is the private
 //                                            half of the committed public key
 //
-// Run the first form only through the secrets catalog, so the private key goes
-// straight into the Keychain and never reaches a terminal, a file or a log:
-//   secrets store … fromCommand ["node","scripts/diary-keygen.mjs"]
+// Send the first form's output straight into your secret store, so the private
+// key never reaches a terminal or a log.
 // A new pair cannot open an existing diary: the diary key is wrapped to the
 // public key once, when the diary is first unlocked. Hence the refusal below.
 
@@ -47,7 +46,7 @@ async function generate(force) {
   writeFileSync(
     PUBLIC_MODULE,
     `// Public half of the diary recovery key, written by scripts/diary-keygen.mjs.
-// The private half lives only in the secrets catalog (docs/diary.md).
+// The private half lives only in the owner's secret store (docs/diary.md).
 // kid ${await recoveryKeyId(publicJwk)}
 export const RECOVERY_PUBLIC_KEY = ${JSON.stringify(publicJwk, null, 2)};
 `

@@ -12,7 +12,7 @@
 // (24.x, engines) strips the types of the lib/diary .ts modules it imports.
 //
 // Fetch a backup (the nightly ones live in R2_BACKUP_BUCKET_NAME), with
-// CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID injected by `secrets run`:
+// CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID in the environment:
 //   npx --yes wrangler@4.169.1 r2 object get <backup bucket>/backups/diary-<date>.json \
 //     --remote --file /tmp/diary.json
 // Photos, audio files and video parts are separate objects in the same
@@ -28,11 +28,10 @@
 // and joined in the order its entry lists them. A video's poster (its first
 // frame, an ordinary photo object) is not written.
 //
-// Run it only through the secrets catalog, so the private key never reaches a
-// terminal, a file or a log: `secrets run` with env
-// DIARY_RECOVERY_PRIVATE_KEY mapped to the recovery key's catalog secret
-// (named in docs/diary.md, "Recovery runbook"), argv
-//   ["node","scripts/diary-recover.mjs","/tmp/diary.json","<out-dir outside any checkout>"]
+// Set DIARY_RECOVERY_PRIVATE_KEY from your secret store (its name is in
+// docs/diary.md, "Recovery runbook"), never by typing it, so the private key
+// never reaches a terminal, a file or a log:
+//   node scripts/diary-recover.mjs /tmp/diary.json <out-dir outside any checkout>
 //
 // The repo is public, so the out dir must be outside it and outside any git
 // checkout, and empty. Only counts and ids are printed, never entry text.

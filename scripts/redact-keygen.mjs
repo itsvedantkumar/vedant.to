@@ -11,9 +11,9 @@
 //                                            REDACT_NEW_PASSWORD; prints the new
 //                                            REDACT_KEY. The lines stay as they are.
 //
-// Run both only through the secrets catalog, so no password and no key reaches
-// a terminal or a log. A new pair cannot open the lines already on the site,
-// hence the refusal below.
+// Set the inputs of both from your secret store and send the output back into
+// it, so no password and no key reaches a terminal or a log. A new pair cannot
+// open the lines already on the site, hence the refusal below.
 import { existsSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { generateRecoveryKeyPair } from '../lib/diary/crypto.mjs';
