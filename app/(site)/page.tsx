@@ -1,7 +1,7 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import { ListRow } from '@/components/list-row';
-import { SITE_NAME, SITE_DESCRIPTION } from '@/lib/constants';
+import { SITE_NAME, SITE_DESCRIPTION, SOCIAL_LINKS } from '@/lib/constants';
 import { getPublishedPosts } from '@/lib/posts';
 import { getDailyPreviews } from '@/lib/daily';
 import { createMetadata } from '@/lib/metadata';
@@ -20,6 +20,31 @@ export const metadata: Metadata = {
 
 export const revalidate = false;
 
+/** The words of the description that link to a profile. */
+const PROFILES: Record<string, { on: string; href: string | null } | undefined> = {
+  movies: { on: 'Letterboxd', href: SOCIAL_LINKS.letterboxd },
+  music: { on: 'Spotify', href: SOCIAL_LINKS.spotify },
+};
+
+function Description() {
+  return SITE_DESCRIPTION.split(/\b(movies|music)\b/).map((part) => {
+    const profile = PROFILES[part];
+    if (!profile?.href) return part;
+    return (
+      <a
+        key={part}
+        href={profile.href}
+        target="_blank"
+        rel="noopener noreferrer"
+        aria-label={`${part} on ${profile.on}`}
+        className={`${TEXT_LINK} ${FOCUS_RING}`}
+      >
+        {part}
+      </a>
+    );
+  });
+}
+
 export default async function Home() {
   const [recentPosts, recentDaily] = await Promise.all([
     getPublishedPosts().then((p) => p.slice(0, 3)),
@@ -30,7 +55,9 @@ export default async function Home() {
     <section className="space-y-8">
       <div>
         <h1 className="font-medium text-2xl tracking-tight mb-2">{SITE_NAME}</h1>
-        <p className="text-gray-600 dark:text-zinc-400">{SITE_DESCRIPTION}</p>
+        <p className="text-gray-600 dark:text-zinc-400">
+          <Description />
+        </p>
         <p className="mt-2">
           <Link href="/sidequests" className={TEXT_LINK}>
             My Sidequests

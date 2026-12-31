@@ -31,6 +31,9 @@ export const SOCIAL_LINKS = {
   letterboxd: site.social.letterboxd
     ? `https://letterboxd.com/${site.social.letterboxd}/`
     : null,
+  spotify: site.social.spotify
+    ? `https://open.spotify.com/user/${site.social.spotify}`
+    : null,
   instagram: site.social.instagram
     ? `https://www.instagram.com/${site.social.instagram}`
     : null,

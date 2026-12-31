@@ -8,14 +8,6 @@ const navLinks = [
   { name: 'blog', href: '/blog' },
   { name: 'daily', href: '/daily' },
   { name: 'quotes', href: '/quotes' },
-  ...(SOCIAL_LINKS.letterboxd
-    ? [{ name: 'letterboxd', href: SOCIAL_LINKS.letterboxd, external: true }]
-    : []),
-  {
-    name: 'spotify',
-    href: 'https://open.spotify.com/user/gh4xje04nt4gjokd86fklfwuw',
-    external: true,
-  },
 ];
 
 // Two-letter visible labels ("x") say nothing out of context, so each link
@@ -61,27 +53,15 @@ export default function SiteLayout({ children }: { children: React.ReactNode }) 
             aria-label="Main"
             className="flex flex-wrap gap-3 mb-12 text-sm md:text-base md:gap-4"
           >
-            {navLinks.map((link) =>
-              link.external ? (
-                <a
-                  key={link.name}
-                  href={link.href}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className={`text-gray-500 dark:text-zinc-400 hover:text-blue-600 dark:hover:text-blue-400 ${FOCUS_RING} transition-colors duration-200 tracking-tight`}
-                >
-                  {link.name}
-                </a>
-              ) : (
-                <Link
-                  key={link.name}
-                  href={link.href}
-                  className={`text-gray-500 dark:text-zinc-400 hover:text-blue-600 dark:hover:text-blue-400 ${FOCUS_RING} transition-colors duration-200 tracking-tight`}
-                >
-                  {link.name}
-                </Link>
-              )
-            )}
+            {navLinks.map((link) => (
+              <Link
+                key={link.name}
+                href={link.href}
+                className={`text-gray-500 dark:text-zinc-400 hover:text-blue-600 dark:hover:text-blue-400 ${FOCUS_RING} transition-colors duration-200 tracking-tight`}
+              >
+                {link.name}
+              </Link>
+            ))}
           </nav>
         </header>
         <main id="main" className="space-y-6 flex-1">
