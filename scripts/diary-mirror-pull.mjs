@@ -8,9 +8,9 @@
 //
 //   node scripts/diary-mirror-pull.mjs <dest-dir> [--date YYYY-MM-DD] [--entry <entry id>]...
 //
-// Run it through the secrets catalog with DIARY_MIRROR_ENDPOINT, _REGION and
-// _BUCKET set and DIARY_MIRROR_KEY_ID / _APPLICATION_KEY mapped to the
-// read-only key (its catalog entries are named in docs/diary.md). <dest-dir> must be absent or
+// Run it with DIARY_MIRROR_ENDPOINT, _REGION and _BUCKET in the environment
+// and DIARY_MIRROR_KEY_ID / _APPLICATION_KEY set from your secret store to the
+// read-only key (its names are in docs/diary.md). <dest-dir> must be absent or
 // empty; dirs are made 0700 and files 0600. Prints the export key and counts;
 // exits 1 when an object is missing, 2 on bad usage or an --entry with no
 // files in the export.

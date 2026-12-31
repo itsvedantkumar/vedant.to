@@ -10,8 +10,8 @@
 //
 //   node scripts/diary-mirror-setup.mjs <bucket-name> <out.env>
 //
-// Run it through the secrets catalog with B2_MASTER_KEY_ID and
-// B2_MASTER_APPLICATION_KEY mapped to the master application key. An existing
+// Run it with B2_MASTER_KEY_ID and B2_MASTER_APPLICATION_KEY set from your
+// secret store to the master application key. An existing
 // bucket of that name is reused when it is private and keeps every version.
 // The keys are written only to <out.env>, a new 0600 file at an absolute path
 // outside any git checkout, as ENDPOINT, REGION, BUCKET, WRITE_KEY_ID,
