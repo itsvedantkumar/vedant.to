@@ -41,6 +41,7 @@ function mergedRepo(t: T, { behind = false } = {}): { root: string; head: string
 const GREEN = {
   context: 'Vercel',
   state: 'success',
+  description: 'Deployment has completed',
   creator: { login: 'vercel[bot]' },
 };
 
@@ -109,6 +110,8 @@ test('without a green Vercel status from Vercel itself the merge is checked', as
     [{ ...GREEN, state: 'pending' }],
     // Newest first: a green build that later failed on a rebuild.
     [{ ...GREEN, state: 'failure' }, GREEN],
+    // Vercel reports a build it skipped as a success too.
+    [{ ...GREEN, description: 'Canceled by Ignored Build Step' }],
     [{ ...GREEN, context: 'Vercel Preview Comments' }],
     [{ ...GREEN, creator: { login: 'someone' } }],
     403,

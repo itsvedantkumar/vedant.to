@@ -417,7 +417,11 @@ function tempDir(t: { after: (fn: () => void) => void }): string {
 async function setup(
   t: { after: (fn: () => void) => void },
   chats: Chat[],
-  opts: { keepOpen?: boolean; config?: Record<string, unknown> } = {}
+  opts: {
+    keepOpen?: boolean;
+    config?: Record<string, unknown>;
+    nodeArgs?: string[];
+  } = {}
 ): Promise<Setup> {
   const root = tempDir(t);
   const source = join(root, 'whatsapp');
@@ -454,7 +458,7 @@ async function setup(
   async function run(args: string[]): Promise<Result> {
     const child = spawn(
       process.execPath,
-      [SCRIPT, ...args, '--home', home, '--config', configPath],
+      [...(opts.nodeArgs ?? []), SCRIPT, ...args, '--home', home, '--config', configPath],
       {
         cwd: root,
         env: childEnv(root),
@@ -1017,18 +1021,33 @@ test('abuse: a diary that keeps answering "too many" stops the run after limitWa
   assert.equal(s.state().filter((l) => l.t === 'uncertain' || l.t === 'saved').length, 0);
 });
 
-test('abuse: requests to the diary are at least requestMs apart', async (t) => {
-  const requestMs = 1000;
-  const s = await setup(t, [twoDumps(T_RECENT)], { config: { requestMs } });
+// A clock that only the script's own waits move, so a busy machine changes
+// nothing. Every request writes the time it was sent to stderr.
+const PACED_CLOCK = `
+import timers from 'node:timers/promises';
+import { syncBuiltinESMExports } from 'node:module';
+let now = Date.now();
+Date.now = () => now;
+timers.setTimeout = async (ms) => { now += ms; };
+syncBuiltinESMExports();
+const send = globalThis.fetch;
+globalThis.fetch = (...args) => {
+  console.error('sent at ' + now);
+  return send(...args);
+};`;
+
+test('abuse: requests to the diary are requestMs apart', async (t) => {
+  const requestMs = 10_500;
+  const s = await setup(t, [twoDumps(T_RECENT)], {
+    config: { requestMs },
+    nodeArgs: ['--import', `data:text/javascript,${encodeURIComponent(PACED_CLOCK)}`],
+  });
   const r = await s.run([...FIRST_IMPORT, '--max', '2']);
   assert.equal(r.code, 0, r.stderr);
-  const times = s.diary.received.map((x) => x.at);
-  assert.equal(times.length, 3);
-  // Pacing counts from when a request starts, and a busy machine delivers the
-  // first one late, which shortens the first gap here. Three requests are two
-  // waits apart; one whole wait is left for that delay.
-  const span = times[2] - times[0];
-  assert.ok(span >= requestMs, `three requests within ${span} ms`);
+  assert.equal(s.diary.received.length, 3);
+  const sent = [...r.stderr.matchAll(/^sent at (\d+)$/gm)].map((m) => Number(m[1]));
+  const gaps = sent.slice(1).map((at, i) => at - sent[i]);
+  assert.deepEqual(gaps, [requestMs, requestMs]);
 });
 
 test("abuse: WhatsApp's files are only copied, never changed", async (t) => {

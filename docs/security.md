@@ -6,7 +6,7 @@ What runs where. The repo is public, so treat every gap here as internet-visible
 
 | Tool              | Where                                                           | Command                                                                              |
 | ----------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| eslint (security) | pre-push and Vercel build, via `npm run check`                  | `npm run lint`                                                                       |
+| eslint (security) | pre-push (`verify:quick`) and Vercel build (`verify`)           | `npm run lint`                                                                       |
 | gitleaks          | pre-push, over the pushed commits (`$base..HEAD`), if installed | by hand, the full history: `gitleaks git --config .gitleaks.toml --log-opts="--all"` |
 | osv-scanner       | pre-push, if installed                                          | `osv-scanner scan --lockfile package-lock.json`                                      |
 | Secret scanning   | GitHub, with push protection                                    | repository settings                                                                  |
