@@ -283,7 +283,7 @@ function readAnswers(
   const everyone = [...owners, ...people, ...bots, ...others];
   return [
     [activitySql(range), everyone.map(activityRow)],
-    [peopleSql(), everyone.filter((w) => w.kind !== null).map(personRow)],
+    [peopleSql(range), everyone.filter((w) => w.kind !== null).map(personRow)],
     [arrivalsSql(range), everyone.map(arrivalRow)],
   ];
 }
@@ -300,7 +300,7 @@ function cardSql(range: AnalyticsRange, audience = leaveMine): string[] {
 function everySql(range: AnalyticsRange, audience = leaveMine): string[] {
   return [
     activitySql(range),
-    peopleSql(),
+    peopleSql(range),
     arrivalsSql(range),
     ...cardSql(range, audience),
   ];

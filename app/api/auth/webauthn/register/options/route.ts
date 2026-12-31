@@ -8,6 +8,7 @@ import {
   requireAdmin,
   sessionSecret,
 } from '@/lib/auth/guard';
+import { signInAgainReason } from '@/lib/auth/enrollment';
 import { CHALLENGE_TTL_SEC, challengeCookie } from '@/lib/auth/session';
 import {
   WEBAUTHN_USER_DISPLAY_NAME,
@@ -53,6 +54,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
     const blocked = enrollmentBlockedReason(auth, existing.length);
     if (blocked) return jsonError(403, blocked);
+    const signInAgain = signInAgainReason(auth);
+    if (signInAgain) return jsonError(401, signInAgain);
 
     const options = await generateRegistrationOptions({
       rpName: getRelyingParty(req).rpName,

@@ -7,7 +7,7 @@ const allow = (): Answer => ({ success: true });
 
 export const limiter = {
   calls: 0,
-  answer: allow as (prefix: string, id: string) => Answer,
+  answer: allow as (prefix: string, id: string, rate: number) => Answer,
 };
 
 /** Back to "allow everything". */
@@ -26,8 +26,8 @@ export class Ratelimit {
     this.prefix = opts.prefix ?? '';
   }
 
-  async limit(id: string): Promise<Answer> {
+  async limit(id: string, { rate = 1 }: { rate?: number } = {}): Promise<Answer> {
     limiter.calls++;
-    return limiter.answer(this.prefix, id);
+    return limiter.answer(this.prefix, id, rate);
   }
 }

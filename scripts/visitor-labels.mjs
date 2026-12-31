@@ -243,9 +243,15 @@ function verdictOf(e, p = {}) {
   }
   return {
     id: e.id,
-    stored: blank(p.visitor_kind) ? '(none)' : p.visitor_kind,
+    stored: blank(p.visitor_kind) ? '(none)' : printable(p.visitor_kind),
     kind,
-    why: owner ? (stamped ? 'owner mark' : 'legacy flag') : (network ?? 'no network'),
+    why: owner
+      ? stamped
+        ? 'owner mark'
+        : 'legacy flag'
+      : network === null
+        ? 'no network'
+        : printable(network),
     current: n('current') > 0,
     currentViews: n('currentViews'),
     lost: stamped && !blank(p.net_ip) && network === null,
@@ -253,6 +259,17 @@ function verdictOf(e, p = {}) {
     unset: OLD_LABELS.filter((key) => p[key] !== null && p[key] !== undefined),
   };
 }
+
+/**
+ * A stored label or network as it may be printed: any browser can write one
+ * with the public token, so words no label ever had (control characters, long
+ * texts) are `(other)`.
+ * @param {string} v
+ */
+const printable = (v) => (/^[a-z -]{1,20}$/.test(v) ? v : '(other)');
+
+/** The end of an id, as printed. @param {string} id */
+const tail = (id) => id.slice(-8).replace(/[^\w.-]/g, '?');
 
 /** A refused or odd PostHog answer: the status and PostHog's short reason. */
 class PostHogError extends Error {
@@ -406,7 +423,7 @@ export async function main(args, io = {}) {
   const owners = differ.filter((v) => v.stored === 'you' || v.kind === 'you');
   const others = differ.filter((v) => v.stored !== 'you' && v.kind !== 'you');
   for (const v of [...owners, ...others.slice(0, LISTED)]) {
-    log(`  …${v.id.slice(-8)}  ${v.stored} → ${v.kind} (${v.why})`);
+    log(`  …${tail(v.id)}  ${v.stored} → ${v.kind} (${v.why})`);
   }
   if (others.length > LISTED) log(`  … ${others.length - LISTED} more`);
 
@@ -414,7 +431,7 @@ export async function main(args, io = {}) {
   // answered; the relabel fills `net_ip` of older ids without one.
   const lost = verdicts.filter((v) => v.lost);
   log(`no network: ${lost.length} stamped ids have net_ip but no net_kind`);
-  for (const v of lost.slice(0, LISTED)) log(`  …${v.id.slice(-8)}`);
+  for (const v of lost.slice(0, LISTED)) log(`  …${tail(v.id)}`);
   if (lost.length > LISTED) log(`  … ${lost.length - LISTED} more`);
 
   if (range) {

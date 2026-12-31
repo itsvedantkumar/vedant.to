@@ -4,6 +4,7 @@ import { checkContentType } from '@/lib/auth/guard';
 import { consentState } from '@/lib/consent';
 import { runtimeEnv } from '@/lib/env';
 import { captureVisitorReport, underCap } from '@/lib/posthog/capture';
+import { readCapped } from '@/lib/request';
 import { seenReportSchema } from '@/lib/validation';
 import {
   adoptedId,
@@ -41,29 +42,6 @@ function fromThisSite(req: NextRequest): boolean {
   const site = req.headers.get('sec-fetch-site');
   if (site !== null) return site === 'same-origin';
   return req.headers.get('origin') === req.nextUrl.origin;
-}
-
-/**
- * The body as text, or null as soon as it passes `max` bytes. Content-Length
- * is the client's claim and may be absent, so the cap is applied to the bytes
- * as they arrive, and reading stops there instead of buffering the rest.
- */
-async function readCapped(req: NextRequest, max: number): Promise<string | null> {
-  if (!req.body) return '';
-  const reader = req.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > max) {
-      await reader.cancel();
-      return null;
-    }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks).toString('utf8');
 }
 
 /** The body as a report, or null when it is too long, not JSON or not one. */

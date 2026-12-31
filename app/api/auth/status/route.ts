@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { SESSION_COOKIE, verifySession } from '@/lib/auth/session';
+import { signedInRecently } from '@/lib/auth/enrollment';
 import { jsonError, sessionSecret, sessionStanding } from '@/lib/auth/guard';
 import { isPasskeysAvailable } from '@/lib/webauthn/config';
 import { countCredentials } from '@/lib/webauthn/store';
@@ -49,11 +50,12 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       passkeysAvailable,
       enrolledCount,
       sessionActive: session !== null,
-      // What a passkey session may do, mirroring enrollmentBlockedReason():
-      // add a device only when one already exists. Says nothing about the
+      // What a passkey session may do, mirroring lib/auth/enrollment.ts: add a
+      // device only when one already exists, right after a sign-in. Says nothing about the
       // enroll token, so the probe never reveals whether recovery is open. A
       // Redis failure (null) is never read as zero credentials.
-      canEnroll: session !== null && (enrolledCount ?? 0) > 0,
+      canEnroll:
+        session !== null && signedInRecently(session) && (enrolledCount ?? 0) > 0,
     },
     { headers: { 'Cache-Control': 'no-store' } }
   );

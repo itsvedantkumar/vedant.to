@@ -259,7 +259,7 @@ test('flow reads as the plan’s SQL', () => {
   // The filter belongs to the inner query, where each event still has its id.
   assert.equal(
     pinned(flowSql('30d', OTHERS)),
-    "SELECT src, p[1] AS p1, p[2] AS p2, p[3] AS p3, count() AS visits FROM (SELECT properties.$session_id AS sid, arrayCompact(arrayMap(x -> x.2, arraySort(x -> x.1, groupArray((timestamp, properties.$pathname))))) AS p, argMin(coalesce(properties.$referring_domain, '$direct'), timestamp) AS src FROM events WHERE event = '$pageview' AND timestamp >= now() - INTERVAL 30 DAY AND properties.$session_id IS NOT NULL AND properties.$pathname IS NOT NULL" +
+    "SELECT src, p[1] AS p1, p[2] AS p2, p[3] AS p3, count() AS visits FROM (SELECT properties.$session_id AS sid, arrayCompact(arrayMap(x -> x.2, arraySort(x -> x.1, groupArray((timestamp, substringUTF8(properties.$pathname, 1, 500)))))) AS p, argMin(coalesce(substringUTF8(properties.$referring_domain, 1, 500), '$direct'), timestamp) AS src FROM events WHERE event = '$pageview' AND timestamp >= now() - INTERVAL 30 DAY AND properties.$session_id IS NOT NULL AND properties.$pathname IS NOT NULL" +
       KEEP +
       ' GROUP BY sid) GROUP BY src, p1, p2, p3 ORDER BY visits DESC LIMIT 2000'
   );

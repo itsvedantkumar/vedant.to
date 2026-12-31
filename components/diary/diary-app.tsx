@@ -20,7 +20,7 @@ import {
   wrapForPasskey,
   wrapForRecovery,
 } from '@/lib/diary/crypto.mjs';
-import { IDLE_CHECK_MS, idleExpired } from '@/lib/diary/idle';
+import { watchIdle } from '@/lib/diary/idle';
 import { RECOVERY_PUBLIC_KEY } from '@/lib/diary/recovery-public-key.mjs';
 import {
   EnrollError,
@@ -279,37 +279,26 @@ export function DiaryApp({ start = 'timeline' }: { start?: 'timeline' | 'record'
 
   const isOpen = state.phase === 'open';
 
-  // Idle lock: any key, click, scroll or touch counts as activity.
+  // Idle lock. Coming back to the page also asks the server, so a session
+  // ended elsewhere (its passkey removed) locks here before anything is typed.
   useEffect(() => {
     if (!isOpen) return;
-    const touch = () => {
-      lastActivity.current = Date.now();
-    };
-    const events = ['keydown', 'pointerdown', 'wheel', 'touchstart', 'input'] as const;
-    for (const e of events)
-      window.addEventListener(e, touch, { capture: true, passive: true });
-
-    const check = () => {
-      if (!recordBusy.current && idleExpired(lastActivity.current, Date.now()))
-        lock('idle');
-    };
-    const timer = window.setInterval(check, IDLE_CHECK_MS);
-    // Coming back to the page also asks the server, so a session ended
-    // elsewhere (its passkey removed) locks here before anything is typed.
     let live = true;
-    const onVisible = () => {
-      if (document.visibilityState !== 'visible') return;
-      check();
-      void sessionEnded().then((ended) => {
-        if (ended && live) lock('ended');
-      });
-    };
-    document.addEventListener('visibilitychange', onVisible);
+    const stop = watchIdle({
+      win: window,
+      doc: document,
+      lastActivity,
+      busy: () => recordBusy.current,
+      onIdle: () => lock('idle'),
+      onReturn: () => {
+        void sessionEnded().then((ended) => {
+          if (ended && live) lock('ended');
+        });
+      },
+    });
     return () => {
       live = false;
-      for (const e of events) window.removeEventListener(e, touch, { capture: true });
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVisible);
+      stop();
     };
   }, [isOpen, lock]);
 

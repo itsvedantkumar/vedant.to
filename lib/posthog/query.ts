@@ -160,6 +160,19 @@ export function fragments(range: AnalyticsRange, col: string) {
   return { start, cur, prev, both: `(${cur} OR ${prev})`, bucket };
 }
 
+/**
+ * The most characters read of any text a visitor's browser wrote (paths, user
+ * agents, device words): anyone can send events with the public token, so no
+ * length but this one bounds it. Real values are far shorter.
+ */
+export const TEXT_MAX = 500;
+
+/** A cell as text, at most `TEXT_MAX` characters of it. */
+export const cut = (value: unknown): string => String(value).slice(0, TEXT_MAX);
+
+/** The same cut inside a query, so a long text is never sent here. */
+export const cutSql = (text: string): string => `substringUTF8(${text}, 1, ${TEXT_MAX})`;
+
 const EVENTS = 'timestamp';
 
 /** SITE_HOST comes from site.config.mjs; quotes are escaped all the same. */
@@ -198,8 +211,8 @@ export function flowSql(range: AnalyticsRange, audience: Audience): string {
   return `SELECT src, p[1] AS p1, p[2] AS p2, p[3] AS p3, count() AS visits
 FROM (
   SELECT properties.$session_id AS sid,
-    arrayCompact(arrayMap(x -> x.2, arraySort(x -> x.1, groupArray((timestamp, properties.$pathname))))) AS p,
-    argMin(coalesce(properties.$referring_domain, '$direct'), timestamp) AS src
+    arrayCompact(arrayMap(x -> x.2, arraySort(x -> x.1, groupArray((timestamp, ${cutSql('properties.$pathname')}))))) AS p,
+    argMin(coalesce(${cutSql('properties.$referring_domain')}, '$direct'), timestamp) AS src
   FROM events
   WHERE event = '$pageview' AND ${cur} AND properties.$session_id IS NOT NULL AND properties.$pathname IS NOT NULL${keep(audience)}
   GROUP BY sid
@@ -211,7 +224,7 @@ LIMIT 2000`;
 
 /** Every page view of the last 30 minutes: minutes ago, who, and where. */
 export function liveSql(audience: Audience): string {
-  return `SELECT dateDiff('minute', timestamp, now()) AS ago, distinct_id, properties.$pathname
+  return `SELECT dateDiff('minute', timestamp, now()) AS ago, distinct_id, ${cutSql('properties.$pathname')}
 FROM events
 WHERE event = '$pageview' AND timestamp >= now() - INTERVAL 30 MINUTE${keep(audience)}
 LIMIT 5000`;
@@ -393,7 +406,7 @@ export function mapLive(rows: unknown[][]): Live {
     everyone.add(person);
     minutes[29 - Math.min(Math.max(Math.trunc(num(ago)), 0), 29)].add(person);
     if (path === null || path === undefined) continue;
-    const key = String(path);
+    const key = cut(path);
     const people = byPath.get(key) ?? new Set<string>();
     people.add(person);
     byPath.set(key, people);
@@ -518,7 +531,7 @@ export function mapTech(rows: unknown[][]): Tech {
 }
 
 const flowPage = (value: unknown): string | null =>
-  value === null || value === undefined || value === '' ? null : String(value);
+  value === null || value === undefined || value === '' ? null : cut(value);
 
 /**
  * Rows `[src, p1, p2, p3, visits]`; a visit without a first page is dropped.
@@ -530,7 +543,7 @@ export function mapFlow(rows: unknown[][]): FlowRow[] {
   for (const [src, p1, p2, p3, visits] of rows) {
     const first = flowPage(p1);
     if (first === null) continue;
-    const site = String(src);
+    const site = cut(src);
     const source = site === '$direct' || site === SITE_HOST ? 'direct' : siteLabel(site);
     const pages: FlowRow['pages'] = [first, flowPage(p2), flowPage(p3)];
     const key = JSON.stringify([source, ...pages]);

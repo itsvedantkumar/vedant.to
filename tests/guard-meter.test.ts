@@ -90,3 +90,56 @@ test('a limiter timeout fails closed in production', async () => {
     Object.assign(process.env, { NODE_ENV: nodeEnv });
   }
 });
+
+/** Only the site-wide bucket is spent; every address still has its own budget. */
+async function withGlobalSpent<T>(run: () => Promise<T>): Promise<T> {
+  limiter.answer = (prefix) => ({ success: prefix !== 'keystatic:token-global' });
+  try {
+    return await run();
+  } finally {
+    resetLimiter();
+  }
+}
+
+test('attempts by others never refuse the correct token', async () => {
+  await withGlobalSpent(async () => {
+    assert.equal((await requireAdmin(req({ 'x-enroll-token': TOKEN }))).ok, true);
+    assert.deepEqual(await requireAdmin(req({ 'x-enroll-token': 'wrong-token' })), {
+      ok: false,
+      status: 429,
+      error: 'too many attempts',
+    });
+  });
+});
+
+test('a short token stays under the site-wide budget', async () => {
+  const short = 'short-token';
+  process.env.KEYSTATIC_ENROLL_TOKEN = short;
+  try {
+    const auth = () => requireAdmin(req({ 'x-enroll-token': short }));
+    assert.equal((await auth()).ok, true);
+    assert.deepEqual(await withGlobalSpent(auth), {
+      ok: false,
+      status: 429,
+      error: 'too many attempts',
+    });
+  } finally {
+    process.env.KEYSTATIC_ENROLL_TOKEN = TOKEN;
+  }
+});
+
+test('the addresses of one IPv6 /64 share a token budget', async () => {
+  const ids = new Set<string>();
+  limiter.answer = (prefix, id) => {
+    if (prefix === 'keystatic:token') ids.add(id);
+    return { success: true };
+  };
+  try {
+    for (const ip of ['2001:db8:1:2::1', '2001:db8:1:2:aaaa::9']) {
+      await requireAdmin(req({ 'x-enroll-token': TOKEN, 'x-vercel-forwarded-for': ip }));
+    }
+  } finally {
+    resetLimiter();
+  }
+  assert.deepEqual([...ids], ['2001:db8:1:2::/64']);
+});

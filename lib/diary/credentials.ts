@@ -11,7 +11,8 @@
  *   diary:cred-cids    hash    credential hash → id, for each passkey that is
  *                              neither removed nor suspended: what every diary
  *                              session (it carries the hash) is checked against
- *   diary:setup:<hash> string  a one-time setup code's expiry, 10 minutes
+ *   diary:setup:<hash> string  a one-time setup code's expiry, 10 minutes, and
+ *                              the CMS session epoch it was minted under
  *
  * The counter, last use and suspension live beside the record, not in it, for
  * the reason lib/webauthn/store.ts gives: the scripts below change them
@@ -33,6 +34,7 @@ import {
 } from '@/lib/validation';
 import { ASSERTION_FAILED } from '@/lib/webauthn/assertion';
 import type { RelyingParty } from '@/lib/webauthn/config';
+import { getSessionEpoch } from '@/lib/webauthn/store';
 
 const CREDS = 'diary:creds';
 const CIDS = 'diary:cred-cids';
@@ -315,20 +317,26 @@ export const setupCodeHash = (code: string) =>
   createHash('sha256').update(code).digest('base64url');
 
 /**
- * Stores a code for SETUP_TTL_SEC. The record carries its own expiry too, so
- * a code is refused on time even if the key outlives its TTL.
+ * Stores a code for SETUP_TTL_SEC, minted by a CMS session of epoch `ep`. The
+ * record carries its own expiry too, so a code is refused on time even if the
+ * key outlives its TTL.
  */
-export async function putSetupCode(code: string): Promise<void> {
+export async function putSetupCode(code: string, ep: number): Promise<void> {
   const exp = Date.now() + SETUP_TTL_SEC * 1000;
-  await db().set(setupKey(setupCodeHash(code)), { exp }, { ex: SETUP_TTL_SEC });
+  await db().set(setupKey(setupCodeHash(code)), { exp, ep }, { ex: SETUP_TTL_SEC });
 }
 
-const current = (value: unknown) => {
+/** Unexpired, and the CMS sessions have not been revoked since it was minted. */
+async function current(value: unknown): Promise<boolean> {
   const parsed = diarySetupRecordSchema.safeParse(value);
-  return parsed.success && parsed.data.exp > Date.now();
-};
+  return (
+    parsed.success &&
+    parsed.data.exp > Date.now() &&
+    parsed.data.ep === (await getSessionEpoch())
+  );
+}
 
-/** Whether the code exists and has not expired; it stays usable. */
+/** Whether the code exists and still works; it stays usable. */
 export async function setupCodeValid(code: string): Promise<boolean> {
   return current(await db().get(setupKey(setupCodeHash(code))));
 }

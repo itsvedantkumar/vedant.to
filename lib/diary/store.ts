@@ -413,11 +413,31 @@ return math.max(last, tonumber(ARGV[4]))
 /**
  * Removes a connection from all three keys: 1 removed, 0 there was none.
  * With ARGV[2] (and its made-at ARGV[3]), only while it is still idle past
- * that cutoff, so a use or keep a moment ago saves it.
+ * that cutoff: -1 when a use or keep a moment ago saved it.
  */
 export const REMOVE_AGENT_LUA = `${AGENT_ACTIVITY_LUA}
-if ARGV[2] and lastActive() >= tonumber(ARGV[2]) then return 0 end
+if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0 then return 0 end
+if ARGV[2] and lastActive() >= tonumber(ARGV[2]) then return -1 end
 return remove()
+`;
+
+/**
+ * The values of fields ARGV[2..] of a hash, in their order, false for one it
+ * lacks. Stops before the value that would take the reply past ARGV[1] bytes
+ * (the first value always fits), so a caller reads on from the reply's length.
+ */
+export const READ_FIELDS_LUA = `
+local out = {}
+local bytes = 0
+for i = 2, #ARGV do
+  local value = redis.call('HGET', KEYS[1], ARGV[i])
+  if value then
+    bytes = bytes + #value
+    if bytes > tonumber(ARGV[1]) and bytes > #value then break end
+  end
+  out[i - 1] = value
+end
+return out
 `;
 
 export async function getRecovery(): Promise<RecoveryRecord | null> {
@@ -733,20 +753,61 @@ export async function purgePhotos(ids: string[], now: number): Promise<number> {
   return Number(result);
 }
 
+/**
+ * Bytes one read of stored values answers at most: a timeline page stays well
+ * under the platform's response size limit, and no reply grows with the diary.
+ */
+const READ_BYTES_MAX = 2_000_000;
+/** Fields one read asks for at most, so a single script never holds Redis for long. */
+const READ_FIELDS_MAX = 2_000;
+
+/**
+ * The values of hash `key`'s `fields`, in order, null for one it lacks: as
+ * many from the start as fit READ_BYTES_MAX (at least one), so a shorter
+ * answer means the rest were not read.
+ */
+async function readFields(key: string, fields: string[]): Promise<unknown[]> {
+  if (fields.length === 0) return [];
+  return db().eval<string[], unknown[]>(
+    READ_FIELDS_LUA,
+    [key],
+    [String(READ_BYTES_MAX), ...fields]
+  );
+}
+
+/**
+ * Every field of hash `key` that `read` accepts, in the hash's order, a
+ * bounded read at a time. A field added or deleted meanwhile may be missing.
+ */
+async function readHash<T>(
+  key: string,
+  read: (id: string, value: unknown) => T | null
+): Promise<T[]> {
+  const ids = (await db().hkeys(key)).map(String);
+  const out: T[] = [];
+  for (let at = 0; at < ids.length;) {
+    const values = await readFields(key, ids.slice(at, at + READ_FIELDS_MAX));
+    for (const value of values) {
+      const item = read(ids[at++], value);
+      if (item !== null) out.push(item);
+    }
+  }
+  return out;
+}
+
 /** Every readable photo record, with its id. */
 async function allPhotos(): Promise<ListedPhoto[]> {
-  const all = (await db().hgetall<Record<string, unknown>>(PHOTOS)) ?? {};
-  return Object.entries(all).flatMap(([id, value]) => {
+  return readHash(PHOTOS, (id, value) => {
     const raw = typeof value === 'string' ? safeJson(value) : value;
     const result = diaryPhotoRecordSchema.safeParse(raw);
-    return result.success ? [{ id, ...result.data }] : [];
+    return result.success ? { id, ...result.data } : null;
   });
 }
 
 /**
  * The ids of every photo, audio and video file an entry claims, live or in
- * the trash (one HGETALL): the files the second copy keeps. Uploads no entry
- * claimed are left out.
+ * the trash: the files the second copy keeps. Uploads no entry claimed are
+ * left out.
  */
 export async function claimedPhotoIds(): Promise<string[]> {
   return (await allPhotos()).filter((p) => p.e !== null).map((p) => p.id);
@@ -764,26 +825,23 @@ function listed(id: string, value: unknown): ListedEntry | null {
   return result.success ? { id, ...result.data } : null;
 }
 
-/** The stored entries for `ids`, in that order; ids with no readable entry are skipped. */
-async function entriesFor(ids: string[]): Promise<ListedEntry[]> {
-  if (ids.length === 0) return [];
-  const values = (await db().hmget<Record<string, unknown>>(ENTRIES, ...ids)) ?? {};
-  return ids.flatMap((id) => {
-    const entry = values[id] == null ? null : listed(id, values[id]);
-    return entry ? [entry] : [];
-  });
+/**
+ * The stored entries for `ids`, in that order, ids with no readable entry
+ * skipped, from the first `read` ids: all of them unless their entries pass
+ * READ_BYTES_MAX.
+ */
+async function entriesFor(
+  ids: string[]
+): Promise<{ entries: ListedEntry[]; read: number }> {
+  const values = await readFields(ENTRIES, ids);
+  const entries = values.flatMap((value, i) => listed(ids[i], value) ?? []);
+  return { entries, read: values.length };
 }
 
 /**
- * Ciphertext a timeline page carries at most, so a page of long entries
- * stays well under the platform's response size limit.
- */
-const PAGE_BYTES_MAX = 2_000_000;
-
-/**
  * Up to `limit` entries dated before `before` (ms, exclusive) and from
- * `since` (ms, inclusive), newest first, and at most PAGE_BYTES_MAX of
- * ciphertext (never fewer than one entry). `next` is where the following
+ * `since` (ms, inclusive), newest first, and at most READ_BYTES_MAX of
+ * stored entries (never fewer than one). `next` is where the following
  * page starts, or null on the last page; it comes from the timeline itself,
  * so skipped or just-deleted entries never end the paging early.
  */
@@ -804,30 +862,29 @@ export async function listTimeline(opts: {
   });
   const ids: string[] = [];
   for (let i = 0; i < flat.length; i += 2) ids.push(String(flat[i]));
-  const entries = await entriesFor(ids);
-  let bytes = 0;
-  for (let i = 0; i < entries.length; i++) {
-    bytes += entries[i].ct.length;
-    if (bytes > PAGE_BYTES_MAX && i > 0) {
-      return { entries: entries.slice(0, i), next: entries[i - 1].a };
-    }
-  }
-  const next = ids.length === opts.limit ? Number(flat[flat.length - 1]) : null;
-  return { entries, next };
+  const { entries, read } = await entriesFor(ids);
+  const more = read < ids.length || ids.length === opts.limit;
+  // flat is [id, score, id, score, …]: the score of the last id read.
+  return { entries, next: more ? Number(flat[2 * read - 1]) : null };
 }
 
-/** Entries dated in [start, end) ms, oldest first, at most `limit`. */
+/**
+ * Entries dated in [start, end) ms, oldest first, at most `limit` and at most
+ * READ_BYTES_MAX of stored entries; `cut` when either left some out.
+ */
 export async function entriesBetween(
   start: number,
   end: number,
   limit: number
-): Promise<ListedEntry[]> {
-  const ids = await db().zrange<string[]>(TIMELINE, start, `(${end}`, {
+): Promise<{ entries: ListedEntry[]; cut: boolean }> {
+  const found = await db().zrange<(string | number)[]>(TIMELINE, start, `(${end}`, {
     byScore: true,
     offset: 0,
-    count: limit,
+    count: limit + 1,
   });
-  return entriesFor(ids);
+  const ids = found.slice(0, limit).map(String);
+  const { entries, read } = await entriesFor(ids);
+  return { entries, cut: read < found.length };
 }
 
 /** The instants (ms) of entries dated in [start, end), oldest first; no ciphertext read. */
@@ -843,13 +900,8 @@ export async function instantsBetween(start: number, end: number): Promise<numbe
 
 /** Every readable entry, oldest first. */
 export async function allEntries(): Promise<ListedEntry[]> {
-  const all = (await db().hgetall<Record<string, unknown>>(ENTRIES)) ?? {};
-  return Object.entries(all)
-    .flatMap(([id, value]) => {
-      const entry = listed(id, value);
-      return entry ? [entry] : [];
-    })
-    .sort((x, y) => x.a - y.a || (x.id < y.id ? -1 : 1));
+  const all = await readHash(ENTRIES, listed);
+  return all.sort((x, y) => x.a - y.a || (x.id < y.id ? -1 : 1));
 }
 
 export async function addAgent(
@@ -944,55 +996,51 @@ export async function removeAgent(id: string): Promise<boolean> {
 
 /**
  * Removes a connection made at `at` that is past its idle days at `now`,
- * judged on its latest use and keep in the same script: false when it is
- * gone already or was used or kept meanwhile.
+ * judged on its latest use and keep in the same script: 'active' when it was
+ * used or kept meanwhile, the only answer that leaves the link working;
+ * 'gone' when another request removed it first.
  */
 export async function removeExpiredAgent(
   id: string,
   at: number,
   now: number
-): Promise<boolean> {
+): Promise<'removed' | 'gone' | 'active'> {
   const result = await db().eval(
     REMOVE_AGENT_LUA,
     [AGENTS, AGENT_USED, AGENT_KEPT],
     [id, String(now - AGENT_IDLE_MS), String(at)]
   );
-  return result === 1;
+  if (result === -1) return 'active';
+  return result === 1 ? 'removed' : 'gone';
 }
 
 export type DiaryExport = {
   v: 2;
   exportedAt: string;
   recovery: RecoveryRecord | null;
-  keys: Record<string, KeyWrap>;
+  /** Always empty, kept so the format stays v2: no wrap is exported (exportAll). */
+  keys: Record<string, never>;
   entries: ListedEntry[];
   /** Which R2 photo object belongs to which entry; the bytes stay in R2. */
   photos: ListedPhoto[];
 };
 
 /**
- * The whole diary, ciphertext only, for the nightly backup. Agent
- * connections stay out: a backup plus an old, turned-off link must not open
- * the diary. The recovery key opens everything in it.
+ * The whole diary, ciphertext only, for the nightly backup, read in bounded
+ * pieces. Agent connections and passkey wraps stay out: a backup plus a
+ * turned-off link or a removed passkey must not open the diary. The recovery
+ * key opens everything in it. The files' records are read after the entries,
+ * so each entry's files are listed as its own.
  */
 export async function exportAll(): Promise<DiaryExport> {
-  const client = db();
-  const [recovery, keys, entries, photos] = await Promise.all([
-    client.get(RECOVERY),
-    client.hgetall<Record<string, unknown>>(KEYS),
-    allEntries(),
-    allPhotos(),
-  ]);
+  const recovery = await db().get(RECOVERY);
+  const entries = await allEntries();
+  const photos = await allPhotos();
   return {
     v: 2,
     exportedAt: new Date().toISOString(),
     recovery: recovery === null ? null : parse(diaryRecoverySchema, recovery, 'recovery'),
-    keys: Object.fromEntries(
-      Object.entries(keys ?? {}).map(([k, v]) => [
-        k,
-        parse(diaryKeyWrapSchema, v, `key wrap ${k}`),
-      ])
-    ),
+    keys: {},
     entries,
     photos,
   };

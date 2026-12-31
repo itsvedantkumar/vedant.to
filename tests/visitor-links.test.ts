@@ -98,8 +98,8 @@ test('the owner’s visitors link only to each other by fingerprint', () => {
   assert.deepEqual(sameAsOf(links, 'guest'), []);
 });
 
-test('800 ids on one fingerprint and one address link in under a second', () => {
-  const nodes = Array.from({ length: 800 }, (_, i) =>
+test('5,000 ids on one fingerprint and one address link in under a second, each naming its nearest 50', () => {
+  const nodes = Array.from({ length: 5000 }, (_, i) =>
     node(`id-${i}`, {
       fpId: 'fp1',
       addresses: ['203.0.113.1'],
@@ -115,10 +115,10 @@ test('800 ids on one fingerprint and one address link in under a second', () => 
   const used = process.cpuUsage(started);
   const ms = (used.user + used.system) / 1000;
   assert.ok(ms < 1000, `took ${Math.round(ms)} ms`);
-  assert.equal(links.size, 800);
-  for (const id of ['id-0', 'id-799']) {
+  assert.equal(links.size, 5000);
+  for (const id of ['id-0', 'id-4999']) {
     const { sameAs, days } = links.get(id)!;
-    assert.equal(sameAs.length, 799, id);
+    assert.equal(sameAs.length, 50, id);
     assert.ok(sameAs.every((s) => s.why === 'fingerprint+address'));
     assert.equal(days, 28);
   }
@@ -129,6 +129,24 @@ test('800 ids on one fingerprint and one address link in under a second', () => 
       .map((s) => s.id),
     ['id-0', 'id-1', 'id-2']
   );
+});
+
+test('at the limit, shared addresses still come before the shared line, in the read’s order', () => {
+  const line = 'example broadband';
+  const nodes = [
+    node('me', { fpId: 'fp1', addresses: ['203.0.113.1', '203.0.113.2'], line }),
+    ...Array.from({ length: 60 }, (_, i) =>
+      node(`line-${i}`, { fpId: 'fp1', addresses: [`198.51.100.${i}`], line })
+    ),
+    ...Array.from({ length: 30 }, (_, i) =>
+      node(`addr-${i}`, { fpId: 'fp1', addresses: [`203.0.113.${2 - (i % 2)}`] })
+    ),
+  ];
+  const ids = sameAsOf(linkVisitors(nodes), 'me').map((s) => s.id);
+  assert.deepEqual(ids, [
+    ...Array.from({ length: 30 }, (_, i) => `addr-${i}`),
+    ...Array.from({ length: 20 }, (_, i) => `line-${i}`),
+  ]);
 });
 
 test('an unlinked visitor keeps its own days', () => {

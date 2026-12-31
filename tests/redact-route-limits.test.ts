@@ -28,7 +28,7 @@ process.env.REDACT_KEY = JSON.stringify(await wrapRedactKey(privateJwk, PASSWORD
 const { POST } = await import('@/app/api/redact/route');
 const { NextRequest } = await import('next/server');
 
-function post(): InstanceType<typeof NextRequest> {
+function post(ip = '1.2.3.4'): InstanceType<typeof NextRequest> {
   const raw = JSON.stringify({ lines: [LINE], password: PASSWORD, page: '/daily/x' });
   return new NextRequest(`${SITE_URL}/api/redact`, {
     method: 'POST',
@@ -36,7 +36,7 @@ function post(): InstanceType<typeof NextRequest> {
       'content-type': 'application/json',
       'content-length': String(Buffer.byteLength(raw)),
       origin: SITE_URL,
-      'x-vercel-forwarded-for': '1.2.3.4',
+      'x-vercel-forwarded-for': ip,
     },
     body: raw,
   });
@@ -85,4 +85,17 @@ test('an allowed budget still opens the line in production', async () => {
   const res = await inProduction({ success: true }, () => POST(post()));
   assert.equal(res.status, 200);
   assert.deepEqual(await res.json(), { texts: { [LINE]: 'secret line' } });
+});
+
+test('the addresses of one IPv6 /64 share a budget', async (t) => {
+  t.after(resetLimiter);
+  const ids = new Set<string>();
+  limiter.answer = (prefix, id) => {
+    if (prefix === 'redact') ids.add(id);
+    return { success: false };
+  };
+  for (const ip of ['2001:db8:1:2::1', '2001:db8:1:2:aaaa::9']) {
+    assert.equal((await POST(post(ip))).status, 429);
+  }
+  assert.deepEqual([...ids], ['2001:db8:1:2::/64']);
 });

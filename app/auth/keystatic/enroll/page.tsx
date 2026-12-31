@@ -3,6 +3,7 @@
 import { startRegistration, browserSupportsWebAuthn } from '@simplewebauthn/browser';
 import Link from 'next/link';
 import { useCallback, useEffect, useState } from 'react';
+import { ENROLL_PATH } from '@/lib/auth/next-param';
 import { formatDate } from '@/lib/date';
 import { FOCUS_RING, TEXT_LINK } from '@/lib/styles';
 
@@ -25,6 +26,7 @@ type Credential = {
   suspended: boolean;
 };
 
+const SIGN_IN = `/auth/keystatic?next=${encodeURIComponent(ENROLL_PATH)}`;
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 
 function when(ts: number | null): string {
@@ -105,6 +107,8 @@ export default function EnrollPage() {
       } else {
         setError(err instanceof Error ? err.message : 'could not enroll');
       }
+      // The sign-in may have become too old since the page loaded.
+      refresh().catch(() => {});
     }
   }
 
@@ -120,6 +124,7 @@ export default function EnrollPage() {
       if (!res.ok) {
         setState('error');
         setError((await res.json()).error ?? 'could not remove');
+        refresh().catch(() => {});
         return;
       }
       await refresh();
@@ -194,10 +199,18 @@ export default function EnrollPage() {
         <p className="text-sm text-gray-500 dark:text-zinc-400">
           {status.enrolledCount === 0 ? (
             'no passkey exists yet: the first device needs the enroll token.'
+          ) : status.sessionActive && status.enrolledCount !== null ? (
+            <>
+              adding or removing a device needs a sign-in from the last 5 minutes.{' '}
+              <Link href={SIGN_IN} className={TEXT_LINK}>
+                sign in again
+              </Link>
+              , or enter the enroll token to add one.
+            </>
           ) : (
             <>
               adding a device needs an existing passkey.{' '}
-              <Link href="/auth/keystatic" className={TEXT_LINK}>
+              <Link href={SIGN_IN} className={TEXT_LINK}>
                 unlock with a passkey
               </Link>
               , then come back — or enter the enroll token.

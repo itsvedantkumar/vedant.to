@@ -92,6 +92,7 @@ import {
   readCapped,
   readPhotoObject,
   savePhoto,
+  slots,
   type PhotoStorage,
 } from '@/lib/diary/photos';
 import {
@@ -157,10 +158,11 @@ export const AGENT_READ_DAYS = 30;
 /**
  * The connection a token names, with the data key unwrapped; 'expired' when
  * its secret is right but it went AGENT_IDLE_DAYS unused (it is removed,
- * wrap and all); or null for any other auth failure: malformed, unknown id,
- * wrong secret, or a wrap that does not open. Only the secret's holder learns
- * a link expired. A store outage throws, so the caller answers 503 rather
- * than 404. The secret and the raw key bytes are zeroed before this returns.
+ * wrap and all, by this request or one beside it); or null for any other
+ * auth failure: malformed, unknown id, wrong secret, or a wrap that does not
+ * open. Only the secret's holder learns a link expired. A store outage throws,
+ * so the caller answers 503 rather than 404. The secret and the raw key bytes
+ * are zeroed before this returns.
  */
 export async function authenticateAgent(
   token: string
@@ -179,7 +181,7 @@ export async function authenticateAgent(
     if (
       now > agentExpiresAt({ at: record.at, ...(await agentActivity(id)) }) &&
       // Removed only if still idle: a use or keep just now saves it.
-      (await removeExpiredAgent(id, record.at, now))
+      (await removeExpiredAgent(id, record.at, now)) !== 'active'
     ) {
       return 'expired';
     }
@@ -217,6 +219,18 @@ const ADDS_PER_HOUR = 200;
 const DELETES_PER_DAY = 20;
 const addLimit = makeRatelimit('diary-agent-add', ADDS_PER_HOUR, '1 h');
 const deleteLimit = makeRatelimit('diary-agent-delete', DELETES_PER_DAY, '24 h');
+/**
+ * Sealed bytes of entry text a connection adds in a day, as files have their
+ * own budget: all connections and the owner share DIARY_BYTES_MAX, which one
+ * link then takes weeks to fill, not hours. About 150 entries of the longest
+ * plain text.
+ */
+const ENTRY_BYTES_PER_DAY = 4_000_000;
+const entryBytesLimit = makeRatelimit(
+  'diary-agent-entry-bytes',
+  ENTRY_BYTES_PER_DAY,
+  '24 h'
+);
 // Photos, audio files and videos a connection stores, uploaded or downloaded,
 // counted together: each costs R2 space and server work.
 const FILES_PER_HOUR = 60;
@@ -617,24 +631,35 @@ async function entryFiles(
   // Settled, not raced: every file a link stored is in `linked` before this
   // returns or throws, so none is left pending behind a refusal.
   const fetched = await Promise.allSettled(
-    links.map(async ({ i, url }) => {
-      const file = await download(kind, url);
-      if (typeof file === 'string') return `${label} ${i + 1}: ${file}.`;
-      const saved = await savePhoto(storage, ctx.key, file, ctx.id);
-      if (!saved.ok) return saveRefused(kind, saved.why);
-      linked.push(saved.ref.id);
-      refs[i] = refOf(saved.ref.id, saved.ref);
-      return null;
-    })
+    links.map(({ i, url }) =>
+      linkSlot(async () => {
+        const file = await download(kind, url);
+        if (typeof file === 'string') return `${label} ${i + 1}: ${file}.`;
+        const saved = await savePhoto(storage, ctx.key, file, ctx.id);
+        if (!saved.ok) return saveRefused(kind, saved.why);
+        linked.push(saved.ref.id);
+        refs[i] = refOf(saved.ref.id, saved.ref);
+        return null;
+      })
+    )
   );
   for (const result of fetched) {
-    if (result.status === 'rejected') throw result.reason;
+    if (result.status === 'fulfilled') continue;
+    if (result.reason instanceof PhotoQueueBusy) return LINKS_BUSY;
+    throw result.reason;
   }
   for (const result of fetched) {
     if (result.status === 'fulfilled' && result.value !== null) return result.value;
   }
   return refs;
 }
+
+/**
+ * A linked file's turn on this instance, from its download until it is
+ * stored: each holds up to 25 MB, a few times over while it is sealed.
+ */
+const linkSlot = slots(4);
+const LINKS_BUSY = 'The diary is busy with other files; try again in a moment.';
 
 /** What sealing adds to a stored file: sealBytes' 12-byte iv and 16-byte tag. */
 const SEAL_OVERHEAD = 28;
@@ -714,19 +739,29 @@ async function entryVideo(
     let parts: string[];
     if ('url' in file) {
       if (fileLimit && !(await limitStrict(fileLimit, ctx.id))) return TOO_MANY_FILES;
-      const got = await fetchVideo(file.url);
-      if (!got.ok) return `Video ${n}: ${got.reason}.`;
-      info = got.t;
-      // The record is in the clear, so it leaves the size to the sealed entry.
-      const saved = await savePhoto(
-        storage,
-        ctx.key,
-        { bytes: got.bytes, t: info.t, w: 0, h: 0, k: 'v' },
-        ctx.id
-      );
-      if (!saved.ok) return saveRefused('video', saved.why);
-      linked.push(saved.ref.id);
-      parts = [saved.ref.id];
+      let stored: { info: VideoInfo; id: string } | string;
+      try {
+        stored = await linkSlot(async () => {
+          const got = await fetchVideo(file.url);
+          if (!got.ok) return `Video ${n}: ${got.reason}.`;
+          // The record is in the clear, so it leaves the size to the sealed entry.
+          const saved = await savePhoto(
+            storage,
+            ctx.key,
+            { bytes: got.bytes, t: got.t.t, w: 0, h: 0, k: 'v' },
+            ctx.id
+          );
+          if (!saved.ok) return saveRefused('video', saved.why);
+          linked.push(saved.ref.id);
+          return { info: got.t, id: saved.ref.id };
+        });
+      } catch (err) {
+        if (!(err instanceof PhotoQueueBusy)) throw err;
+        return LINKS_BUSY;
+      }
+      if (typeof stored === 'string') return stored;
+      info = stored.info;
+      parts = [stored.id];
     } else {
       parts = file.upload;
       const records = await pendingUploads(parts, ctx.id);
@@ -843,12 +878,19 @@ async function saveEntry(
     ...(audio.length > 0 && { audio }),
     ...(video.length > 0 && { video }),
   };
-  const result = await addEntry(
-    id,
-    ms,
-    await seal(ctx.key, JSON.stringify(plain), entryAad(id)),
-    [...[...photos, ...audio].map((file) => file.id), ...video.flatMap((v) => v.parts)]
-  );
+  const sealed = await seal(ctx.key, JSON.stringify(plain), entryAad(id));
+  if (
+    entryBytesLimit &&
+    !(await limitStrict(entryBytesLimit, ctx.id, sealed.ct.length))
+  ) {
+    return toolError(
+      `This connection has added ${ENTRY_BYTES_PER_DAY / 1_000_000} MB of text in the last 24 hours; nothing was saved. Try again tomorrow.`
+    );
+  }
+  const result = await addEntry(id, ms, sealed, [
+    ...[...photos, ...audio].map((file) => file.id),
+    ...video.flatMap((v) => v.parts),
+  ]);
   if (result === 'too-long') {
     return toolError(
       'The entry is too long once encrypted (unusual control characters count six times); nothing was saved. Split it or remove them.'
@@ -923,10 +965,13 @@ async function readEntriesTool(
       structuredContent: { from, to, timeZone: ctx.tz, entries: [], more: false },
     };
   }
-  const listed = await entriesBetween(Math.max(start, floor), end, limit + 1);
-  const opened = await Promise.all(listed.slice(0, limit).map((e) => openEntry(ctx, e)));
-  const entries = withinBudget(opened);
-  const more = listed.length > entries.length;
+  const { entries: listed, cut } = await entriesBetween(
+    Math.max(start, floor),
+    end,
+    limit
+  );
+  const entries = withinBudget(await Promise.all(listed.map((e) => openEntry(ctx, e))));
+  const more = cut || listed.length > entries.length;
   const range = from === to ? from : `${from} to ${to}`;
   const clipped = start < floor;
   const text =
@@ -976,10 +1021,18 @@ async function listDaysTool(
 
 /** Entries opened per round while searching, newest first. */
 const SEARCH_BATCH = 100;
+/**
+ * What one search reads at most: rounds (3 000 entries), and ciphertext, give
+ * or take a page. The store it reads from also holds the CMS login and every
+ * rate limit, and has a quota.
+ */
+const SEARCH_ROUNDS = 30;
+const SEARCH_BYTES = 8_000_000;
 
 /**
  * Searches the window alone, a timeline page at a time, newest first: an
- * entry older than AGENT_READ_DAYS is never fetched, let alone decrypted.
+ * entry older than AGENT_READ_DAYS is never fetched, let alone decrypted. A
+ * search that reaches its limit says how far back it got.
  */
 async function searchTool(
   ctx: AgentContext,
@@ -991,9 +1044,13 @@ async function searchTool(
   const found: OpenedEntry[] = [];
   let unreadable = 0;
   let truncated = false;
+  let rounds = 0;
+  let bytes = 0;
   let before: number | undefined;
   do {
     const page = await listTimeline({ before, since, limit: SEARCH_BATCH });
+    rounds++;
+    bytes += page.entries.reduce((sum, entry) => sum + entry.ct.length, 0);
     for (const e of await Promise.all(
       page.entries.map((entry) => openEntry(ctx, entry))
     )) {
@@ -1007,18 +1064,32 @@ async function searchTool(
       truncated = true;
     }
     before = page.next ?? undefined;
-  } while (before !== undefined && found.length < limit && !truncated);
+  } while (
+    before !== undefined &&
+    found.length < limit &&
+    !truncated &&
+    rounds < SEARCH_ROUNDS &&
+    bytes < SEARCH_BYTES
+  );
+  // Stopped by its own limit, not by the window's end or enough matches.
+  const reached =
+    before !== undefined && found.length < limit && !truncated
+      ? dayIn(before, ctx.tz)
+      : null;
   const skipped = unreadable
     ? `\n(${unreadable} entries could not be decrypted and were skipped.)`
     : '';
   const cut = truncated
     ? '\n(More entries match than fit in one answer; search for something more specific.)'
     : '';
-  const window = `in the last ${AGENT_READ_DAYS} days`;
+  const partial = reached
+    ? `\n(Only entries back to ${reached} were searched. For older ones, use read_entries with "from" and "to".)`
+    : '';
+  const window = reached ? `since ${reached}` : `in the last ${AGENT_READ_DAYS} days`;
   const text =
     found.length === 0
-      ? `No entries ${window} contain "${args.query}".${skipped}`
-      : `${found.length} entries ${window} contain "${args.query}", newest first:\n${renderEntries(found)}${cut}${skipped}`;
+      ? `No entries ${window} contain "${args.query}".${partial}${skipped}`
+      : `${found.length} entries ${window} contain "${args.query}", newest first:\n${renderEntries(found)}${cut}${partial}${skipped}`;
   return {
     content: [{ type: 'text', text }],
     structuredContent: { timeZone: ctx.tz, entries: found },

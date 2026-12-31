@@ -47,10 +47,13 @@ const record = (id: string, e: string | null, extra: Record<string, unknown> = {
   ...extra,
 });
 
+/** The diary's recovery record: written once, so every true export holds it. */
+const RECOVERY = { v: 1, kid: 'k', epk: 'e', iv: 'i', ct: 'the data key', at: 1 };
+
 const NEWEST = JSON.stringify({
   v: 2,
   exportedAt: '2026-12-12T03:17:00.000Z',
-  recovery: null,
+  recovery: RECOVERY,
   keys: {},
   entries: [],
   photos: [
@@ -64,7 +67,7 @@ const NEWEST = JSON.stringify({
 const OLDER = JSON.stringify({
   v: 2,
   exportedAt: '2026-12-10T03:17:00.000Z',
-  recovery: null,
+  recovery: RECOVERY,
   keys: {},
   entries: [],
   photos: [record(PHOTO, E1)],
@@ -136,6 +139,7 @@ test('pull writes the newest export and every file of an entry, byte for byte, a
     wanted: 3,
     missing: [],
     unusual: [],
+    passedOver: [],
   });
   assert.equal(readFileSync(join(dest, 'diary.json'), 'utf8'), NEWEST);
   assert.deepEqual(
@@ -180,6 +184,52 @@ test('an export dated after today is not the newest', async (t) => {
   const dest = join(tempDir(t), 'b2');
   const result = await pull(storage, dest, { today: TODAY });
   assert.equal(result.exportKey, 'backups/diary-2026-12-12.json');
+  assert.equal(readFileSync(join(dest, 'diary.json'), 'utf8'), NEWEST);
+});
+
+const PLANTED = JSON.stringify({
+  ...JSON.parse(NEWEST),
+  recovery: { ...RECOVERY, ct: 'another data key' },
+  photos: [],
+});
+
+test('an export that is not of this diary is passed over for the newest that is, and named', async (t) => {
+  const { put, storage } = await mirror();
+  await put('backups/diary-2026-12-13.json', PLANTED);
+  // Planted over a true night too, and one dated before the first copy.
+  await put('backups/diary-2026-12-12.json', PLANTED);
+  await put('backups/diary-2020-01-01.json', PLANTED);
+  const dest = join(tempDir(t), 'b2');
+  const out = quiet(t);
+  assert.equal(await main([dest], () => storage, '2026-12-13'), 1);
+  assert.equal(readFileSync(join(dest, 'diary.json'), 'utf8'), NEWEST);
+  assert.ok(out.includes('pulled backups/diary-2026-12-12.json and 3 of 3 files'));
+  const passed = out.filter((line) => line.includes('passed over'));
+  assert.equal(passed.length, 2, out.join('\n'));
+  assert.match(passed[0], /^backups\/diary-2026-12-13\.json: /);
+  assert.match(passed[1], /^backups\/diary-2026-12-12\.json: /);
+});
+
+test('--date takes the true version of its night, and refuses a night that has none', async (t) => {
+  const { put, storage } = await mirror();
+  await put('backups/diary-2026-12-10.json', PLANTED);
+  await put('backups/diary-2026-12-11.json', PLANTED);
+  const dest = join(tempDir(t), 'b2');
+  const out = quiet(t);
+  assert.equal(await main([dest, '--date', '2026-12-10'], () => storage, TODAY), 1);
+  assert.equal(readFileSync(join(dest, 'diary.json'), 'utf8'), OLDER);
+  const none = join(tempDir(t), 'b2');
+  assert.equal(await main([none, '--date', '2026-12-11'], () => storage, TODAY), 1);
+  assert.equal(existsSync(none), false);
+  assert.match(out.join('\n'), /cannot pull: no export of this diary/);
+});
+
+test('an unreadable export is passed over too', async (t) => {
+  const { put, storage } = await mirror();
+  await put('backups/diary-2026-12-12.json', 'not json');
+  const dest = join(tempDir(t), 'b2');
+  quiet(t);
+  assert.equal(await main([dest], () => storage, TODAY), 1);
   assert.equal(readFileSync(join(dest, 'diary.json'), 'utf8'), NEWEST);
 });
 

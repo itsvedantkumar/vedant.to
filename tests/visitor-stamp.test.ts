@@ -367,19 +367,42 @@ test('a sender past its 6 a day gets no new lookups, but its cached answers stil
   assert.deepEqual(asked.at(-1), '1.1.2.20');
 });
 
-test('an IPv6 sender’s allowance is its /64’s', async (t) => {
+test('an IPv6 sender’s allowance for claimed addresses is its /48’s', async (t) => {
   const asked = noLookups(t);
-  known('2606:4700:10:20::/64', VPN);
   for (let i = 1; i <= 4; i++) {
+    known(`2606:4700:10:${i}::/64`, VPN);
     await stampOf({
-      headers: from(`2606:4700:10:20::${i}`),
+      headers: from(`2606:4700:10:${i}::1`),
       ownerMark: undefined,
       did: '',
       realIps: [`1.1.3.${2 * i - 1}`, `1.1.3.${2 * i}`],
     });
   }
   assert.equal(asked.length, 3);
-  assert.equal(redis.store.get(`visitors:net:real-by:2606:4700:10:20::/64:${DAY()}`), 8);
+  assert.equal(redis.store.get(`visitors:net:real-by:2606:4700:10::/48:${DAY()}`), 8);
+});
+
+test('one sender’s own addresses are looked up at most 20 times a day; the next sender still is', async (t) => {
+  const asked = noLookups(t);
+  const visit = (ip: string) =>
+    stampOf({ headers: from(ip), ownerMark: undefined, did: '', realIps: [] });
+  for (let i = 1; i <= 30; i++) await visit(`2606:4700:10:${i.toString(16)}::1`);
+  assert.equal(asked.length, 20);
+  // Only what is asked spends the day's budget.
+  assert.equal(redis.store.get(`visitors:net:spent:${DAY()}`), 20);
+  assert.deepEqual(
+    redis.expires.filter((e) => e.key.includes(':by:')),
+    [{ key: `visitors:net:by:2606:4700:10::/48:${DAY()}`, seconds: 2 * 86_400 }]
+  );
+
+  await visit('2606:4700:11:1::1');
+  await visit('1.1.4.1');
+  assert.deepEqual(asked.slice(20), ['2606:4700:11:1::1', '1.1.4.1']);
+
+  // A sender past its allowance still reads what is cached, and spends nothing for it.
+  known('2606:4700:10:99::/64', HOME);
+  assert.equal((await visit('2606:4700:10:99::1')).set.net_kind, 'line');
+  assert.equal(redis.store.get(`visitors:net:by:2606:4700:10::/48:${DAY()}`), 30);
 });
 
 test('a data centre with a real address behind it takes that network’s kind', async (t) => {

@@ -6,10 +6,12 @@
 //   ks:wa:ctr:*     the WebAuthn signature-counter CAS, by the store's own
 //                   counterAdvances()
 //   ks:wa:creds     the credential removal
+//   ks:wa:cred:*    the metadata write, refused for a passkey not in the set
 //   diary:*         INIT_LUA, LINK_LUA, ADD_ENTRY_LUA (with its photos),
 //                   DELETE_ENTRY_LUA, ADD_PHOTO_LUA, DROP_PHOTO_LUA,
-//                   PURGE_PHOTOS_LUA, ADD_AGENT_LUA, KEEP_AGENT_LUA and
-//                   REMOVE_AGENT_LUA, matched by their text in lib/diary/store
+//                   PURGE_PHOTOS_LUA, ADD_AGENT_LUA, KEEP_AGENT_LUA,
+//                   REMOVE_AGENT_LUA and READ_FIELDS_LUA, matched by their
+//                   text in lib/diary/store
 //
 // tests/integration/*.test.ts lock each emulated contract against the real
 // script on redis-server.
@@ -109,6 +111,11 @@ export class FakeRedis {
     return this.sets.get(key)?.size ?? 0;
   }
 
+  async sismember(key: string, member: string): Promise<number> {
+    this.calls.push('sismember');
+    return this.sets.get(key)?.has(member) ? 1 : 0;
+  }
+
   async smembers(key: string): Promise<string[]> {
     this.calls.push('smembers');
     return [...(this.sets.get(key) ?? [])];
@@ -150,6 +157,11 @@ export class FakeRedis {
     const hash = this.hashes.get(key);
     if (!hash || hash.size === 0) return null;
     return Object.fromEntries([...hash].map(([f, raw]) => [f, deserialize(raw)]));
+  }
+
+  async hkeys(key: string): Promise<string[]> {
+    this.calls.push('hkeys');
+    return [...(this.hashes.get(key)?.keys() ?? [])];
   }
 
   async hset(key: string, values: Record<string, Json>): Promise<number> {
@@ -264,6 +276,7 @@ export class FakeRedis {
     const tx = {
       set: (key: string, value: Json) => (queued.push(() => this.set(key, value)), tx),
       del: (...keys: string[]) => (queued.push(() => this.del(...keys)), tx),
+      incr: (key: string) => (queued.push(() => this.incr(key)), tx),
       sadd: (key: string, ...members: string[]) => (
         queued.push(() => this.sadd(key, ...members)),
         tx
@@ -298,6 +311,12 @@ export class FakeRedis {
       const epoch = owned.length > 3 ? owned.pop() : undefined;
       await this.del(...owned);
       if (epoch) await this.incr(epoch);
+      return 1;
+    }
+    if (key.startsWith('ks:wa:cred:')) {
+      // UPDATE_CREDENTIAL_LUA: 0 not in the set, 1 written.
+      if (!this.sets.get(keys[1])?.has(args[0])) return 0;
+      this.strings.set(key, args[1]);
       return 1;
     }
     if (key.startsWith('ks:wa:ctr:') && this.counterAdvances) {
@@ -501,10 +520,24 @@ export class FakeRedis {
       }
       case diary.REMOVE_AGENT_LUA: {
         const [id, cutoff] = args;
+        if (!this.hashes.get(keys[0])?.has(id)) return 0;
         if (cutoff !== undefined && this.agentLastActive(keys, args) >= Number(cutoff)) {
-          return 0;
+          return -1;
         }
         return this.removeAgentFields(keys, id);
+      }
+      case diary.READ_FIELDS_LUA: {
+        const [max, ...fields] = args;
+        const out: Json[] = [];
+        let bytes = 0;
+        for (const field of fields) {
+          const raw = this.hashes.get(keys[0])?.get(field);
+          const size = Buffer.byteLength(raw ?? '');
+          bytes += size;
+          if (raw !== undefined && bytes > Number(max) && bytes > size) break;
+          out.push(raw === undefined ? null : deserialize(raw));
+        }
+        return out;
       }
       default:
         throw new Error(`fake redis: no script emulation for ${keys.join(' ')}`);

@@ -13,10 +13,14 @@ import { SECURITY_EMAIL, SITE_HOST } from '@/lib/constants';
 const apiKey = mailEnv().RESEND_API_KEY;
 const resend = apiKey ? new Resend(apiKey) : null;
 
-export async function notifySecurityEvent(subject: string, text: string): Promise<void> {
+/** Whether the mail service accepted the alert. False too when mail is not set up. */
+export async function notifySecurityEvent(
+  subject: string,
+  text: string
+): Promise<boolean> {
   const mail = mailEnv();
   const toEmail = mail.KEYSTATIC_ALERT_EMAIL ?? mail.WHISPER_TO_EMAIL;
-  if (!resend || !toEmail) return;
+  if (!resend || !toEmail) return false;
   // Resend reports API failures (bad key, unverified domain, quota) as a
   // returned `error`, not a rejection. Only its name and status are logged.
   const { error } = await resend.emails
@@ -31,6 +35,7 @@ export async function notifySecurityEvent(subject: string, text: string): Promis
     const { name, statusCode } = error as { name?: unknown; statusCode?: unknown };
     console.error('[keystatic-auth] alert email failed:', { name, statusCode });
   }
+  return !error;
 }
 
 /**

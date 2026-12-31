@@ -7,6 +7,7 @@
 // design: anyone can send events with it), never the personal key. A page is
 // right without these writes, so a failure is logged and the next load tries
 // again.
+import { isUntrackedUrl } from '@/lib/analytics';
 import { redis } from '@/lib/redis';
 import { NOT_A_READER, type Did } from '@/lib/visitors/kind.mjs';
 import { addressHolder } from '@/lib/visitors/network';
@@ -105,9 +106,12 @@ function decoded(value: string): string {
   }
 }
 
-/** The referrer and its host as posthog-js names them, `$direct` for none. */
-function referrerOf(referer: string | null): [string, string] {
-  if (!referer) return ['$direct', '$direct'];
+/**
+ * The referrer and its host as posthog-js names them, `$direct` for none and
+ * for a page of this site (`hostname`) that analytics never sees.
+ */
+function referrerOf(referer: string | null, hostname: string): [string, string] {
+  if (!referer || isUntrackedUrl(referer, hostname)) return ['$direct', '$direct'];
   try {
     return [cut(referer), new URL(referer).hostname];
   } catch {
@@ -238,7 +242,10 @@ export async function captureServerPageview(view: ServerPageview): Promise<void>
     if (value) edge[name] = cut(name === 'edge_city' ? decoded(value) : value);
   }
   const url = new URL(view.url);
-  const [referrer, referringDomain] = referrerOf(view.headers.get('referer'));
+  const [referrer, referringDomain] = referrerOf(
+    view.headers.get('referer'),
+    url.hostname
+  );
   const language = view.headers.get('accept-language');
   const ja4 = view.headers.get('x-vercel-ja4-digest');
   const set = {

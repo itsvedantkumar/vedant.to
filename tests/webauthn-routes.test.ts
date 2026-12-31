@@ -13,10 +13,11 @@
 //
 // The real lib/webauthn/store.ts runs too. Only the Upstash client under it
 // (@/lib/redis) is replaced, by an in-memory fake that JSON round-trips values
-// the way Upstash does and answers GETDEL atomically. The two Lua scripts these
+// the way Upstash does and answers GETDEL atomically. The Lua scripts these
 // routes reach are emulated: the signature-counter CAS with the store's own
-// counterAdvances(), and the credential removal by its documented contract.
-// tests/integration/redis-cas.test.ts locks both against the real scripts on
+// counterAdvances(), the metadata write and the credential removal by their
+// documented contracts.
+// tests/integration/redis-cas.test.ts locks them against the real scripts on
 // redis-server. A real redis-server is not used here because this file runs in
 // the default suite, including on the Vercel build, where redis-server does not
 // exist.
@@ -24,7 +25,7 @@
 // @upstash/ratelimit admits unless a test says otherwise (the enroll token's
 // metering is tests/guard-meter.test.ts's subject), and next/server's after()
 // records the task: the real one throws outside a Next request scope.
-import { beforeEach, test } from 'node:test';
+import { beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import type {
   AuthenticationResponseJSON,
@@ -823,3 +824,199 @@ for (const { name, prefix, kind, call } of VERIFY_ROUTES) {
     assert.equal(limiter.calls, before);
   });
 }
+
+test('both verify routes stop reading a body that is too long', async () => {
+  for (const { name, path, route } of [
+    {
+      name: 'authenticate/verify',
+      path: '/api/auth/webauthn/authenticate/verify',
+      route: authVerify,
+    },
+    {
+      name: 'register/verify',
+      path: '/api/auth/webauthn/register/verify',
+      route: regVerify,
+    },
+  ]) {
+    const before = limiter.calls;
+    const res = await route.POST(
+      post(path, { padding: 'x'.repeat(200_001) }, { nonce: store.newNonce() })
+    );
+    assert.equal(res.status, 413, name);
+    assert.deepEqual(fake.calls, [], name);
+    assert.equal(limiter.calls, before, name);
+  }
+});
+
+// --- (10) changing the passkeys through a session needs a recent sign-in ------------
+
+const STALE_SECONDS = 5 * 60 + 1;
+
+/** A session under the current epoch whose sign-in was `seconds` ago. */
+async function sessionAged(t: TestContext, seconds: number): Promise<string> {
+  const ep = await store.getSessionEpoch();
+  const at = Date.now() - seconds * 1000;
+  const clock = t.mock.method(Date, 'now', () => at);
+  try {
+    return await signSession({ m: 'passkey', ep }, SECRET);
+  } finally {
+    clock.mock.restore();
+  }
+}
+
+async function assertSignInAgain(res: Response, step: string): Promise<void> {
+  assert.equal(res.status, 401, step);
+  assert.match(((await res.json()) as { error: string }).error, /sign in again/, step);
+}
+
+test('an older session cannot add a passkey, at either step', async (t) => {
+  await enroll(newAuthenticator(0));
+  const stale = await sessionAged(t, STALE_SECONDS);
+  await assertSignInAgain(await registerOptions({ session: stale }), 'options');
+
+  const fresh = await sessionAged(t, 60);
+  const { nonce, challenge } = await started(await registerOptions({ session: fresh }));
+  await assertSignInAgain(
+    await registerVerify(attest(newAuthenticator(0), challenge), {
+      session: stale,
+      nonce,
+    }),
+    'verify'
+  );
+  assert.equal(await store.countCredentials(), 1);
+});
+
+test('an older session cannot remove a passkey, but still lists them', async (t) => {
+  const device = newAuthenticator(0);
+  await enroll(device);
+  await enroll(newAuthenticator(0));
+  const stale = await sessionAged(t, STALE_SECONDS);
+
+  await assertSignInAgain(await removeDevice(device, stale), 'remove');
+  assert.equal(await store.countCredentials(), 2);
+  assert.equal(await store.getSessionEpoch(), 0);
+  assert.equal((await listDevices(stale)).status, 200);
+});
+
+test('a recent sign-in adds and removes passkeys', async (t) => {
+  const device = newAuthenticator(0);
+  const added = newAuthenticator(0);
+  await enroll(device);
+  const session = await sessionAged(t, 4 * 60);
+
+  const { nonce, challenge } = await started(await registerOptions({ session }));
+  assert.equal(
+    (await registerVerify(attest(added, challenge), { session, nonce })).status,
+    200
+  );
+  assert.equal((await removeDevice(added, session)).status, 200);
+});
+
+test('the enroll token works from a browser that holds an older session', async (t) => {
+  await enroll(newAuthenticator(0));
+  const caller = { token: TOKEN, session: await sessionAged(t, STALE_SECONDS) };
+  const { nonce, challenge } = await started(await registerOptions(caller));
+  const res = await registerVerify(attest(newAuthenticator(0), challenge), {
+    ...caller,
+    nonce,
+  });
+  assert.equal(res.status, 200);
+});
+
+test('status offers adding a device only to a recent sign-in', async (t) => {
+  await enroll(newAuthenticator(0));
+  for (const [age, canEnroll] of [
+    [60, true],
+    [STALE_SECONDS, false],
+  ] as const) {
+    const res = await statusRoute.GET(
+      new NextRequest(`${ORIGIN}/api/auth/status`, {
+        headers: { cookie: `ks_session=${await sessionAged(t, age)}` },
+      })
+    );
+    const body = (await res.json()) as { sessionActive: boolean; canEnroll: boolean };
+    assert.equal(body.sessionActive, true);
+    assert.equal(body.canEnroll, canEnroll, `${age} s old`);
+  }
+});
+
+// --- (11) a removal or a suspension wins over a login under way ----------------------
+
+test('a passkey removed during its own login stays removed', async (t) => {
+  const kept = newAuthenticator(1);
+  const lost = newAuthenticator(1);
+  await enroll(kept);
+  await enroll(lost);
+  const id = b64u(lost.id);
+
+  // The removal lands between the metadata write's read and its write.
+  const get = fake.get.bind(fake);
+  let armed = false;
+  const evaluate = fake.eval.bind(fake);
+  t.mock.method(fake, 'eval', async (...call: Parameters<typeof evaluate>) => {
+    if (call[1][0].startsWith('ks:wa:ctr:')) armed = true;
+    return evaluate(...call);
+  });
+  t.mock.method(fake, 'get', async (key: string) => {
+    const value = await get(key);
+    if (armed && key === `ks:wa:cred:${id}`) {
+      armed = false;
+      assert.equal(await store.removeCredential(id, false), 'removed');
+    }
+    return value;
+  });
+
+  const res = await login(lost, 2);
+  assert.equal(res.status, 401);
+  assert.ok(!setCookies(res).get('ks_session'), 'a removed passkey was given a session');
+  assert.equal(fake.strings.has(`ks:wa:cred:${id}`), false, 'the record came back');
+  assert.equal((await login(lost, 3)).status, 401);
+});
+
+test('a passkey the device list does not hold cannot sign in', async () => {
+  const device = newAuthenticator(1);
+  await enroll(newAuthenticator(1));
+  await enroll(device);
+  fake.sets.get('ks:wa:creds')?.delete(b64u(device.id));
+
+  assert.equal((await login(device, 2)).status, 401);
+});
+
+test('a removal right after a login’s checks ends the session that login gets', async (t) => {
+  const kept = newAuthenticator(1);
+  const lost = newAuthenticator(1);
+  await enroll(kept);
+  await enroll(lost);
+  const id = b64u(lost.id);
+
+  // The removal lands as soon as the login has written the passkey's last use.
+  let removed = false;
+  const removeOnceUsed = async () => {
+    const record = fake.strings.get(`ks:wa:cred:${id}`);
+    if (removed || !record || JSON.parse(record).lastUsedAt === null) return;
+    removed = true;
+    assert.equal(await store.removeCredential(id, false), 'removed');
+  };
+  for (const method of ['set', 'eval'] as const) {
+    const original = fake[method].bind(fake) as (...args: unknown[]) => Promise<unknown>;
+    t.mock.method(fake, method, async (...args: unknown[]) => {
+      const value = await original(...args);
+      await removeOnceUsed();
+      return value;
+    });
+  }
+
+  const session = setCookies(await login(lost, 2)).get('ks_session');
+  assert.ok(removed, 'the removal never ran');
+  assert.ok(session, 'the login finished before the removal');
+  assert.equal((await listDevices(session)).status, 401);
+});
+
+test('suspending a passkey ends the sessions already open', async () => {
+  const device = newAuthenticator(5);
+  await enroll(device);
+  const session = await sessionFrom(device, 6);
+
+  assert.equal((await login(device, 6)).status, 403);
+  assert.equal((await listDevices(session)).status, 401);
+});

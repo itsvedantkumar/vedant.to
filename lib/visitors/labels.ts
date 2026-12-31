@@ -178,6 +178,24 @@ export const MAC_SCREENS: Readonly<Record<string, string>> = {
   '1470x956': 'macbook air 13',
 };
 
+/**
+ * The chip in a WebGL renderer string: `ANGLE (Qualcomm, Adreno (TM) 740,
+ * OpenGL ES 3.2)` → `adreno 740`, `ANGLE (Apple, ANGLE Metal Renderer: Apple M2,
+ * Unspecified Version)` → `apple m2`.
+ */
+export function gpuWords(raw: string): string {
+  const angle = raw.match(/^ANGLE \((.*)\)$/);
+  let chip = angle ? (angle[1].split(', ')[1] ?? angle[1]) : raw;
+  chip = chip
+    .replace(/^ANGLE [A-Za-z]+ Renderer: /, '')
+    .replace(/\((TM|R)\)/gi, '')
+    .replace(/\s+/g, ' ')
+    .replace(/\(0x[0-9a-f]+\).*$/i, '')
+    .replace(/ (Direct3D|OpenGL|Vulkan|Metal)\b.*$/i, '')
+    .trim();
+  return (chip || raw).toLowerCase();
+}
+
 type DeviceSource = Pick<Visitor, 'os' | 'deviceType' | 'screenWidth' | 'screenHeight'> &
   Partial<Pick<Visitor, 'script' | 'userAgent'>> & {
     facts: Pick<Facts, 'model' | 'gpu' | 'touchPoints'>;
@@ -196,13 +214,14 @@ export type UaParts = {
  * PostHog fills none of them on the server's page views.
  */
 export function uaParts(ua: string): UaParts {
+  const version = ua.search(/\bVersion\/[\d.]/);
   const browser = /\bEdg(?:e|A|iOS)?\//.test(ua)
     ? 'Microsoft Edge'
     : /\b(?:Firefox|FxiOS)\//.test(ua)
       ? 'Firefox'
       : /\b(?:Chrome|CriOS)\//.test(ua)
         ? 'Chrome'
-        : /\bVersion\/[\d.]+.*\bSafari\//.test(ua)
+        : version !== -1 && /\bSafari\//.test(ua.slice(version))
           ? /\b(?:iPhone|iPad|iPod)\b/.test(ua)
             ? 'Mobile Safari'
             : 'Safari'
@@ -379,8 +398,11 @@ const sameRegion = (a: Guess, b: Guess) =>
   same(a.regionCode, b.regionCode) && sameCountry(a, b);
 
 /** proxycheck's district in brackets dropped: `Example City (Industrial Layout)` → `Example City`. */
-const cityName = (city: string | null): string | null =>
-  city?.replace(/\s*\(.*\)\s*$/, '').trim() || null;
+function cityName(city: string | null): string | null {
+  const name = city?.trim() ?? '';
+  const district = name.endsWith(')') ? name.indexOf('(') : -1;
+  return (district === -1 ? name : name.slice(0, district).trim()) || null;
+}
 
 /**
  * What each database says, in the order a name is taken from: PostHog's GeoIP,

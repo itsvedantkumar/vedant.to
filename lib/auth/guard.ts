@@ -10,6 +10,7 @@ import { getTrustedIP } from '@/lib/request';
 import { limitStrict, makeRatelimit } from '@/lib/ratelimit';
 import { authEnv, isProduction, runtimeEnv } from '@/lib/env';
 import { ADMIN_URL, SITE_ORIGIN_RE, SITE_URL, escapeRegExp } from '@/lib/constants';
+import { addressHolder } from '@/lib/visitors/network';
 import { getSessionEpoch } from '@/lib/webauthn/store';
 
 type HeaderBag = { headers: { get(name: string): string | null } };
@@ -31,7 +32,7 @@ export function sessionSecret(): string | undefined {
   return authEnv().KEYSTATIC_SESSION_SECRET;
 }
 
-// Every x-enroll-token comparison is charged here, before it runs, so no
+// Every x-enroll-token attempt is charged here before it is answered, so no
 // endpoint can become an unthrottled brute-force oracle for the token.
 const tokenLimit = makeRatelimit('keystatic:token', 5, '15 m');
 
@@ -42,15 +43,24 @@ const tokenLimit = makeRatelimit('keystatic:token', 5, '15 m');
 // token) and far below a useful brute force.
 const globalTokenLimit = makeRatelimit('keystatic:token-global', 50, '15 m');
 
+// From this length on (`openssl rand -hex 32` makes 64), guessing is hopeless at
+// any rate, so the right token does not depend on the shared bucket: attempts by
+// others must not be able to close recovery. A shorter one stays under it.
+const LONG_TOKEN = 32;
+
 /**
- * False when the caller has exhausted their token attempt budget.
+ * False when the caller has exhausted their token attempt budget: their
+ * address's own and, unless `ownBudgetOnly`, the site-wide one.
  *
  * Fails CLOSED in production — no limiter store, an Upstash error or an Upstash
  * timeout all refuse — because without metering the token is an open
  * brute-force oracle for passkey enrollment. Local dev (no Upstash configured)
  * is unaffected and keeps working.
  */
-async function limitTokenAttempt(req: HeaderBag): Promise<boolean> {
+async function limitTokenAttempt(
+  req: HeaderBag,
+  ownBudgetOnly: boolean
+): Promise<boolean> {
   const inProd = isProduction();
   if (!tokenLimit || !globalTokenLimit) return !inProd;
   try {
@@ -61,8 +71,9 @@ async function limitTokenAttempt(req: HeaderBag): Promise<boolean> {
     // Skip 'unknown' per the convention elsewhere: one shared bucket would let a
     // single bad request lock out everyone behind that fallback key. The global
     // backstop below still meters these.
-    if (ip !== 'unknown' && !(await limitStrict(tokenLimit, ip))) return false;
-    return await limitStrict(globalTokenLimit, 'all');
+    if (ip !== 'unknown' && !(await limitStrict(tokenLimit, addressHolder(ip))))
+      return false;
+    return ownBudgetOnly || (await limitStrict(globalTokenLimit, 'all'));
   } catch {
     return !inProd;
   }
@@ -159,7 +170,8 @@ export function checkContentType(req: HeaderBag): boolean {
  * Accepts exactly one credential per request. A sent `x-enroll-token` header
  * is checked INSTEAD of the session cookie, so recovery works from a browser
  * that still holds a session, and a wrong token never falls back to the cookie.
- * The token is metered before it is compared; a cookie never is, but it must
+ * No answer about a token is given before its attempt is metered; a cookie is
+ * never metered, but it must
  * carry the current session epoch. Denies by default — including when
  * KEYSTATIC_SESSION_SECRET is missing.
  */
@@ -181,14 +193,16 @@ export async function requireAdmin(req: HeaderBag & CookieBag): Promise<AdminAut
     return { ok: false, status: 401, error: 'unauthorized' };
   }
 
+  const enrollToken = authEnv().KEYSTATIC_ENROLL_TOKEN;
+  const right = enrollToken !== undefined && timingSafeEqual(headerToken, enrollToken);
+
   // Metered whether or not a token is configured, so the answer does not
   // reveal whether recovery is open.
-  if (!(await limitTokenAttempt(req))) {
+  if (!(await limitTokenAttempt(req, right && enrollToken.length >= LONG_TOKEN))) {
     return { ok: false, status: 429, error: 'too many attempts' };
   }
 
-  const enrollToken = authEnv().KEYSTATIC_ENROLL_TOKEN;
-  if (enrollToken && timingSafeEqual(headerToken, enrollToken)) {
+  if (right) {
     return { ok: true, via: 'token', session: null };
   }
   return { ok: false, status: 401, error: 'unauthorized' };

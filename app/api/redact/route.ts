@@ -9,6 +9,7 @@ import { SITE_ORIGIN_RE } from '@/lib/constants';
 import { parseWrappedKey, unwrapRedactKey } from '@/lib/redact';
 import { LINE_PATTERN, openLine } from '@/lib/redact-line.mjs';
 import { announceUnlock } from '@/lib/redact-notify';
+import { addressHolder } from '@/lib/visitors/network';
 import { notifySecurityEvent, requestContext } from '@/lib/auth/notify';
 
 // scrypt (128 MiB per guess) needs the Node runtime.
@@ -31,7 +32,7 @@ const bodySchema = z.object({
   /** Sealed lines, the one the reader clicked first. */
   lines: z.array(z.string().regex(LINE_PATTERN)).min(1).max(200),
   password: z.string().min(1).max(256),
-  /** Where the reader is, for the notice. */
+  /** Where the reader says they are, quoted in the notice. */
   page: z.string().regex(/^\/[a-z0-9/-]{0,200}$/),
 });
 
@@ -87,13 +88,9 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     return json({ error: 'unavailable' }, 503);
   }
 
-  // The length header is only a claim, so the cap is checked on the body too.
-  const readBody = async (): Promise<unknown> => {
-    const raw = await req.text();
-    if (raw.length > MAX_BODY_BYTES) throw new Error('too large');
-    return JSON.parse(raw);
-  };
-  const parsed = await parseJson({ json: readBody }, bodySchema, {
+  // The length header is only a claim, so the cap holds while reading too.
+  const parsed = await parseJson(req, bodySchema, {
+    maxBytes: MAX_BODY_BYTES,
     invalid: { status: 400, error: 'bad request', includeIssues: false },
   });
   if (!parsed.ok) return parsed.response;
@@ -107,7 +104,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   let allowed: boolean;
   try {
     allowed =
-      (!ipRatelimit || (await limitStrict(ipRatelimit, ip))) &&
+      (!ipRatelimit || (await limitStrict(ipRatelimit, addressHolder(ip)))) &&
       (!globalRatelimit || (await limitStrict(globalRatelimit, 'all')));
   } catch (err) {
     if (isProduction()) {
@@ -137,11 +134,11 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
   // Read the headers now: by the time the notice runs the request is gone.
   const context = requestContext(req);
-  const count = Object.keys(texts).length;
+  const openedLines = Object.keys(texts);
   afterResponse(() =>
     announceUnlock(
       { store: redis, send: notifySecurityEvent },
-      { page, ip, context, count }
+      { page, lines: openedLines, ip, context }
     )
   );
   return json({ texts }, 200);

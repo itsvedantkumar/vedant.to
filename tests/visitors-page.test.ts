@@ -269,13 +269,13 @@ function readAnswers(visitors: Who[] | number): [string, unknown[][] | number][]
   if (typeof visitors === 'number') {
     return [
       [activitySql('30d'), visitors],
-      [peopleSql(), visitors],
+      [peopleSql('30d'), visitors],
       [arrivalsSql('30d'), visitors],
     ];
   }
   return [
     [activitySql('30d'), visitors.map(activityRow)],
-    [peopleSql(), visitors.filter((w) => w.kind !== null).map(personRow)],
+    [peopleSql('30d'), visitors.filter((w) => w.kind !== null).map(personRow)],
     [arrivalsSql('30d'), visitors.map(arrivalRow)],
   ];
 }

@@ -32,22 +32,29 @@ Object.assign(globalThis, {
 
 const BYTES = new TextEncoder().encode('abcdef');
 let gets = 0;
+let heads = 0;
+/** The bytes read from the bucket into memory. */
 let buffered = 0;
 
 const env = {
   MIRROR_VERSION: 'v1',
   MIRROR: {
-    async get(key: string) {
+    async head(key: string) {
+      heads++;
+      return key === 'fr-mirr/a.js' ? { size: BYTES.length } : null;
+    },
+    async get(key: string, opts?: { range?: { offset: number; length: number } }) {
       gets++;
       if (key !== 'fr-mirr/a.js') return null;
+      const { offset, length } = opts?.range ?? { offset: 0, length: BYTES.length };
       return {
         size: BYTES.length,
         get body() {
           return new Blob([BYTES]).stream();
         },
         async arrayBuffer() {
-          buffered++;
-          return BYTES.slice().buffer;
+          buffered += length;
+          return BYTES.slice(offset, offset + length).buffer;
         },
       };
     },
@@ -86,6 +93,7 @@ async function get(url: string, init?: RequestInit) {
 beforeEach(() => {
   cacheStore.clear();
   gets = 0;
+  heads = 0;
   buffered = 0;
 });
 
@@ -113,11 +121,51 @@ test('a malformed range is refused without an R2 read', async () => {
   assert.equal(gets, 0);
 });
 
+test('one range written two ways is one cache entry', async () => {
+  for (const range of ['0-1,4-5', '00-1,004-05']) {
+    const res = await get(`${ORIGIN}/fr-mirr/a.js?range=${range}`);
+    assert.equal(await res.text(), 'abef');
+  }
+  assert.equal(gets, 1);
+});
+
+test('a range reads only the bytes from its first to its last', async () => {
+  const res = await get(`${ORIGIN}/fr-mirr/a.js?range=3-3,1-1`);
+  assert.equal(await res.text(), 'db');
+  assert.equal(res.headers.get('content-length'), '2');
+  assert.equal(buffered, 3);
+});
+
+test('a range that is backwards, past the end or longer than the file reads nothing', async () => {
+  for (const range of ['3-2', '4-6', '9-9', '0-5,0-5', `0-${'9'.repeat(30)}`]) {
+    const res = await get(`${ORIGIN}/fr-mirr/a.js?range=${range}`);
+    assert.equal(res.status, 400, range);
+  }
+  assert.equal(gets, 0);
+});
+
+test('HEAD answers as GET does, without reading the file', async () => {
+  for (const query of ['', '?range=0-1']) {
+    const head = await get(`${ORIGIN}/fr-mirr/a.js${query}`, { method: 'HEAD' });
+    assert.equal(gets, 0);
+    const full = await get(`${ORIGIN}/fr-mirr/a.js${query}`);
+    assert.equal(await head.text(), '');
+    assert.equal(head.status, 200);
+    assert.deepEqual([...head.headers], [...full.headers]);
+    cacheStore.clear();
+    gets = 0;
+  }
+  const missing = await get(`${ORIGIN}/fr-mirr/none.js`, { method: 'HEAD' });
+  assert.equal(missing.status, 404);
+  assert.equal(gets, 0);
+});
+
 test('a miss without a range streams the object instead of buffering it', async () => {
   const res = await get(`${ORIGIN}/fr-mirr/a.js`);
   assert.equal(await res.text(), 'abcdef');
   assert.equal(res.headers.get('content-length'), '6');
   assert.equal(buffered, 0);
+  assert.equal(heads, 0);
 });
 
 test('mirrored runtime assets are served immutable for a year', async () => {

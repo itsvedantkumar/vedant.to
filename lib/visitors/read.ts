@@ -5,7 +5,7 @@
 // out from the activity, and ids that are probably one person linked
 // (lib/visitors/links.ts). Nothing worked out here is read back to decide who
 // counts.
-import { cachedHogQL, windowOf, type PostHogQueryEnv } from '@/lib/posthog/query';
+import { cachedHogQL, cut, windowOf, type PostHogQueryEnv } from '@/lib/posthog/query';
 import type { AnalyticsRange } from '@/lib/validation';
 import type { VisitorKind } from '@/lib/visitors/kind.mjs';
 import {
@@ -22,6 +22,7 @@ import { linkVisitors, type LinkNode, type SameAs } from '@/lib/visitors/links';
 import { isPublicAddress, type Network, type NetworkKind } from '@/lib/visitors/network';
 import {
   PEOPLE_KEYS,
+  VISITORS_MAX,
   activitySql,
   arrivalsSql,
   peopleSql,
@@ -234,13 +235,14 @@ const KINDS: readonly string[] = ['you', 'automated', 'reader', 'quick look'];
 const READ_TIMEOUT_MS = 20_000;
 
 // --- cells to values ---------------------------------------------------------
+// Every text is cut (`cut`): most of these a visitor's own browser wrote.
 
 export const text = (v: unknown): string | null =>
-  v === null || v === undefined || v === '' ? null : String(v);
+  v === null || v === undefined || v === '' ? null : cut(v);
 
 /** As stored: `''` stays `''`, so a group saved empty is not saved again each load. */
 const raw = (v: unknown): string | null =>
-  v === null || v === undefined ? null : String(v);
+  v === null || v === undefined ? null : cut(v);
 
 export const count = (v: unknown): number => {
   const n = Number(v);
@@ -254,7 +256,9 @@ export const numberOrNull = (v: unknown): number | null => {
 };
 
 const strings = (v: unknown): string[] =>
-  Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x !== '') : [];
+  Array.isArray(v)
+    ? v.flatMap((x) => (typeof x === 'string' && x !== '' ? [cut(x)] : []))
+    : [];
 
 /** A boolean person property: PostHog answers it as `true` or as the text `'true'`. */
 const flag = (v: unknown): boolean => v === true || v === 'true';
@@ -541,9 +545,12 @@ export async function readVisitors(
   const ask = (sql: string) => cachedHogQL(env, sql, {}, READ_TIMEOUT_MS);
   const [activity, people, arrivals] = await Promise.all([
     ask(activitySql(range)),
-    ask(peopleSql()),
+    ask(peopleSql(range)),
     ask(arrivalsSql(range)),
   ]);
+  if (activity.length >= VISITORS_MAX) {
+    console.error(`analytics: only the newest ${VISITORS_MAX} visitors were read`);
+  }
   const propsById = new Map(
     people.map((row) => [
       String(row[0]),

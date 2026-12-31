@@ -257,6 +257,26 @@ test('a dry run prints stored against recounted and what the dashboard should sh
   assert.ok(!text.includes(KEY));
 });
 
+test('what a visitor can write is never printed as it came: other labels, odd ids', async () => {
+  const state = emptyState();
+  const odd = '\u001b]0;x\u0007\u202e';
+  const long = 'x'.repeat(5000);
+  state.evidence.set(`id-${odd}`, seen());
+  state.evidence.set(idOf(1), seen());
+  state.evidence.set(idOf(2), seen());
+  state.persons.set(`id-${odd}`, { visitor_kind: odd, net_kind: odd });
+  state.persons.set(idOf(1), { visitor_kind: long, net_kind: long });
+  state.persons.set(idOf(2), { visitor_kind: 'person', net_kind: 'line' });
+  const { fetch } = fakePostHog(state);
+  const { text } = await run(['--project', PROJECT, '--range', '30d'], fetch);
+  assert.doesNotMatch(text, /[^\P{C}\n]/u);
+  assert.ok(Math.max(...text.split('\n').map((line) => line.length)) < 200);
+  // Words no label ever had count together; an older label keeps its own line.
+  assert.match(text, /^\(other\) +2 +0$/m);
+  assert.match(text, /^person +1 +0$/m);
+  assert.match(text, /…00000001 {2}\(other\) → quick look \(\(other\)\)/);
+});
+
 test('facts are filled only where the person lacks them; old labels are unset; a second run changes nothing', async () => {
   const id = idOf(7);
   const state: State = {

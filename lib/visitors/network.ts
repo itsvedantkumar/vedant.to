@@ -108,6 +108,16 @@ export function addressHolder(ip: string): string {
 }
 
 /**
+ * Whose lookup allowance `ip` spends: an IPv4 address its own; an IPv6 one its
+ * /48's, the block one customer is commonly given, with 65,536 /64s in it.
+ */
+export function addressSender(ip: string): string {
+  const holder = addressHolder(ip);
+  if (!holder.includes(':')) return holder;
+  return `${holder.split(':').slice(0, 3).join(':')}::/48`;
+}
+
+/**
  * One entry per holder: every address of an IPv6 /64 shares its network.
  * `net2`: answers cached under `visitors:net:` hold no place or no point, so
  * they are not read; they expire by their 30-day TTL.

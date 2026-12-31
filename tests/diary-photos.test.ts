@@ -263,6 +263,77 @@ test('a PNG or WebP of more than 50 million pixels is refused before it is decod
   assert.match(await refusal(pngClaiming(7_000, 7_000)), /could not be read/);
 });
 
+test('a JPEG in several scans, which decodes at full size, has the same pixel limit', async () => {
+  const big = (progressive: boolean) =>
+    sharp({ create: { width: 10_000, height: 5_100, channels: 3, background: '#456' } })
+      .jpeg({ progressive })
+      .toBuffer();
+  assert.match(await refusal(await big(true)), /too many pixels/);
+  // One scan shrinks while loading: a large camera photo is still taken.
+  const out = await processed(await big(false));
+  assert.deepEqual([out.w, out.h], [3000, 1530]);
+  const small = await sharp(await jpeg(4000, 3000))
+    .jpeg({ progressive: true })
+    .toBuffer();
+  assert.deepEqual([(await processed(small)).w], [3000]);
+});
+
+/** A still or animated GIF whose header claims `width` × `height`. */
+async function gifClaiming(width: number, height: number): Promise<Buffer> {
+  const gif = await sharp({
+    create: { width: 20, height: 10, channels: 3, background: '#f00' },
+  })
+    .gif()
+    .toBuffer();
+  gif.writeUInt16LE(width, 6);
+  gif.writeUInt16LE(height, 8);
+  return gif;
+}
+
+/** A two-frame WebP with its canvas patched to 16000 × 16000. */
+async function animatedWebpBomb(): Promise<Buffer> {
+  const frame = (background: string) =>
+    sharp({ create: { width: 16, height: 16, channels: 4, background } })
+      .png()
+      .toBuffer();
+  const webp = await sharp([await frame('#f00'), await frame('#00f')], {
+    join: { animated: true },
+  })
+    .webp()
+    .toBuffer();
+  const at = webp.indexOf('VP8X') + 12;
+  webp.writeUIntLE(15_999, at, 3);
+  webp.writeUIntLE(15_999, at + 3, 3);
+  return webp;
+}
+
+/** The HEIC sample's shape with an `ispe` property naming its size. */
+function heifClaiming(width: number, height: number): Buffer {
+  const box = (type: string, ...parts: Buffer[]) => {
+    const body = Buffer.concat(parts);
+    const head = Buffer.alloc(8);
+    head.writeUInt32BE(body.length + 8);
+    head.write(type, 4, 'latin1');
+    return Buffer.concat([head, body]);
+  };
+  const size = Buffer.alloc(12);
+  size.writeUInt32BE(width, 4);
+  size.writeUInt32BE(height, 8);
+  return Buffer.concat([
+    HEIC.subarray(0, 24),
+    box('meta', Buffer.alloc(4), box('iprp', box('ipco', box('ispe', size)))),
+  ]);
+}
+
+test('images stored as received have a pixel limit too', async () => {
+  assert.match(await refusal(await gifClaiming(16_000, 16_000)), /too many pixels/);
+  assert.match(await refusal(await animatedWebpBomb()), /too many pixels/);
+  assert.match(await refusal(heifClaiming(20_000, 20_000)), /too many pixels/);
+  // A GIF as large as a screen, and a phone's 200-megapixel HEIC, are taken.
+  assert.equal((await processed(await gifClaiming(1920, 1080))).t, 'image/gif');
+  assert.equal((await processed(heifClaiming(16_320, 12_240))).t, 'image/heic');
+});
+
 test('oneAtATime runs work one after another and keeps going after a failure', async () => {
   const log: string[] = [];
   const gate = Promise.withResolvers<void>();

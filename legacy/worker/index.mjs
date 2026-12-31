@@ -109,30 +109,37 @@ const bad = (message) =>
   new Response(message, { status: 400, headers: { 'content-type': 'text/plain' } });
 
 /**
- * Inclusive `from-to` pairs of a spec already matched against RANGE_SPEC, in
- * the order given. Returns null when unusable.
+ * Inclusive `[from, to]` pairs of a `?range=`, in the order given, or null when
+ * no file could answer it: not a list of ranges, too many, one backwards, or
+ * more bytes than one answer holds or lies in the span to read.
  */
-function parseRanges(spec, size) {
+function parseRanges(spec) {
+  if (!RANGE_SPEC.test(spec)) return null;
   const pairs = spec.split(',').map((p) => p.split('-').map(Number));
   if (pairs.length > MAX_RANGES) return null;
   let total = 0;
+  let start = Infinity;
+  let end = 0;
   for (const [from, to] of pairs) {
-    if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to)) return null;
-    if (from > to || to >= size) return null;
+    if (!Number.isSafeInteger(to) || from > to) return null;
     total += to - from + 1;
-    if (total > MAX_RANGE_BYTES) return null;
+    start = Math.min(start, from);
+    end = Math.max(end, to + 1);
   }
-  return { pairs, total };
+  if (total > MAX_RANGE_BYTES || end - start > MAX_RANGE_BYTES) return null;
+  return { pairs, total, start, end };
 }
 
 async function serveMirror(request, env, ctx, url) {
   const key = url.pathname.slice(1);
   if (!key || key.includes('..')) return bad('bad key');
   const spec = url.searchParams.get('range');
-  if (spec !== null && !RANGE_SPEC.test(spec)) return bad('bad range');
+  const range = spec === null ? null : parseRanges(spec);
+  if (spec !== null && !range) return bad('bad range');
 
   // Only the path and `range` decide the bytes; any other query parameter
-  // (Framer's `?width=`, or junk) would otherwise force a fresh R2 read each.
+  // (Framer's `?width=`, or junk), or another way to write the same numbers,
+  // would otherwise force a fresh R2 read each.
   // Framer names these files by a hash of *its* content, and the mirror
   // rewrites that content under the same name, so the filename is not a
   // truthful cache key. MIRROR_VERSION is a digest of the mirror manifest, set
@@ -141,7 +148,9 @@ async function serveMirror(request, env, ctx, url) {
   // for a year, which is exactly how the Framer editor-bar leak survived its
   // own fix once already.
   const keyUrl = new URL(url.pathname, url.origin);
-  if (spec !== null) keyUrl.searchParams.set('range', spec);
+  if (range) {
+    keyUrl.searchParams.set('range', range.pairs.map((p) => p.join('-')).join(','));
+  }
   keyUrl.searchParams.set('__v', env.MIRROR_VERSION ?? '0');
   const cacheKey = new Request(keyUrl.toString(), { method: 'GET' });
 
@@ -149,22 +158,30 @@ async function serveMirror(request, env, ctx, url) {
   const hit = await cache.match(cacheKey);
   if (hit) return hit;
 
-  const object = await env.MIRROR.get(key);
+  // A HEAD and a range need the size first; neither may read the file for it.
+  const reading = request.method === 'GET';
+  const object =
+    range || !reading ? await env.MIRROR.head(key) : await env.MIRROR.get(key);
   if (!object) return new Response('not found', { status: 404 });
+  // More bytes than the file has means ranges that overlap; no reader asks for those.
+  if (range && (range.end > object.size || range.total > object.size)) {
+    return bad('bad range');
+  }
 
-  let payload = object.body;
-  let length = object.size;
-  if (spec !== null) {
-    const parsed = parseRanges(spec, object.size);
-    if (!parsed) return bad('bad range');
-    const body = new Uint8Array(await object.arrayBuffer());
-    payload = new Uint8Array(parsed.total);
+  let payload = reading ? object.body : null;
+  if (reading && range) {
+    const { start, end } = range;
+    const part = await env.MIRROR.get(key, {
+      range: { offset: start, length: end - start },
+    });
+    if (!part) return new Response('not found', { status: 404 });
+    const body = new Uint8Array(await part.arrayBuffer());
+    payload = new Uint8Array(range.total);
     let at = 0;
-    for (const [from, to] of parsed.pairs) {
-      payload.set(body.subarray(from, to + 1), at);
+    for (const [from, to] of range.pairs) {
+      payload.set(body.subarray(from - start, to + 1 - start), at);
       at += to - from + 1;
     }
-    length = parsed.total;
   }
 
   const response = new Response(payload, {
@@ -174,11 +191,11 @@ async function serveMirror(request, env, ctx, url) {
       // the versioned icon modules the same way this Worker once did, so the
       // stored metadata is not trustworthy for them.
       'content-type': contentType(key),
-      'content-length': String(length),
+      'content-length': String(range ? range.total : object.size),
       'cache-control': IMMUTABLE,
     },
   });
-  if (request.method === 'GET') ctx.waitUntil(cache.put(cacheKey, response.clone()));
+  if (reading) ctx.waitUntil(cache.put(cacheKey, response.clone()));
   return response;
 }
 

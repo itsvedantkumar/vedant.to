@@ -217,11 +217,14 @@ in `REDACT_KEY` (Vercel, Production, sensitive), itself encrypted under the pass
 scrypt (128 MiB per guess).
 
 The strip sends the page's sealed lines and the password to `POST /api/redact`, which answers
-with the words. 5 attempts per IP per hour and 60 site-wide are spent before the one key
+with the words. 5 attempts per IP (an IPv6 /64 counts as one) per hour and 60 site-wide are spent before the one key
 derivation; without Redis or `REDACT_KEY` production answers 503. One password opens every
 line on the site. After one unlock the page's other strips open on a click; a reload seals
-everything again. The first unlock of a page by an address each day is mailed to the alert
-address: the page and the number of lines, never the words.
+everything again. The first unlock of the same lines by an address each day is mailed to the
+alert address: the page the browser reported and the number of lines, never the words. At most
+20 of these go out a day, so the shared mail quota keeps room for passkey alerts; the 20th says
+it is the last, and later ones are only logged. A mail that fails is tried again at the next
+unlock.
 
 ### Add a line
 
@@ -313,7 +316,8 @@ if (bytes.length !== expectedTotal) throw Error(...)
 ```
 
 R2's native range support answers `206`, so it cannot serve these directly. The Worker reads
-the whole object and slices it instead. A blank blog or poetry page almost always means this
+the span from the first byte asked for to the last and slices it instead. It refuses, with a
+`400`, ranges that overlap, run backwards or past the end, or span more than 8 MiB. A blank blog or poetry page almost always means this
 broke. Check that `GET /fr-mirr/cms/.../<name>-indexes-default-0.framercms?range=6159-8792`
 returns 200 with exactly 2634 bytes.
 

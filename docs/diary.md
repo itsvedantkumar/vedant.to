@@ -137,8 +137,10 @@ flowchart TD
   existing diary.
 - **Agent link**: `<id>.<secret>`. The browser stores SHA-256 of the secret and the data key
   wrapped under a key derived from the secret (`diary:agents`). Turning a connection off
-  deletes its wrap, so the secret opens nothing afterwards. Backups leave connections out,
-  so an old backup plus an old link opens nothing.
+  deletes its wrap, so the secret opens nothing afterwards.
+- **Backups** hold neither the connections nor the passkey wraps, so a backup plus a
+  turned-off link or a removed passkey opens nothing; the recovery key opens it. The export's
+  `keys` field stays, always empty, and recovery ignores it.
 
 ## What is stored
 
@@ -153,7 +155,7 @@ flowchart TD
 | `diary:creds`                                       | diary passkeys: credential id, public key, label, created                                                                                                                                       | yes (no secrets)                  |
 | `diary:cred-state`                                  | per passkey: signature counter, last use, suspended                                                                                                                                             | yes                               |
 | `diary:cred-cids`                                   | credential hash → id of each current passkey                                                                                                                                                    | yes                               |
-| `diary:setup:<hash>`                                | a setup code's expiry, 10 minutes                                                                                                                                                               | a hash of the code                |
+| `diary:setup:<hash>`                                | a setup code's expiry, 10 minutes, and the CMS session epoch it was minted under: a CMS logout ends it                                                                                          | a hash of the code                |
 | `diary:agents`                                      | agent id → secret hash, wrapped data key, name, time zone, at                                                                                                                                   | name and time zone; wrap and hash |
 | `diary:agent-used`                                  | agent id → last use                                                                                                                                                                             | yes                               |
 | `diary:agent-kept`                                  | agent id → when the owner last chose `keep`                                                                                                                                                     | yes                               |
@@ -218,9 +220,11 @@ seat or a log integration to the Vercel project while URL-form links are on.
   (images with transparency) keeps EXIF, ICC and XMP. Re-encoding drops JPEG comments, PNG
   text chunks other than XMP and extra JPEG segments such as iPhone depth and HDR gain
   maps. GIF, animated WebP, HEIC and photos re-encoding would not shrink are stored byte
-  for byte, all metadata included. PNG and WebP over 50 million pixels are refused before
-  decoding, and each instance processes one photo at a time. Link downloads accept public
-  https addresses only: private, loopback,
+  for byte, all metadata included. PNG, WebP, GIF and progressive JPEG over 50 million
+  pixels, and HEIC over 200 million, are refused before decoding; a JPEG in one scan shrinks
+  as it loads and may be larger. Each instance processes one photo at a time, and downloads
+  and stores four linked files at a time (eight more wait, then calls are told to retry).
+  Link downloads accept public https addresses only: private, loopback,
   link-local, CGNAT, multicast and ULA addresses are refused, the connection goes only to
   the address that was checked, redirects (at most 3) are checked again, and the whole
   download has 15 seconds. Agents never get photos back: reads say `(2 photos)`. The
@@ -264,6 +268,10 @@ seat or a log integration to the Vercel project while URL-form links are on.
   whose late save claims them first keeps them whole. When the object cannot be deleted
   either (R2 down), its ciphertext stays in the bucket with no record and counts toward no
   cap.
+- **Size of a read**: one read of the store answers at most 2 MB, for the timeline, an agent
+  and the nightly export alike, so no pile of long entries can make one fail. A search stops
+  after 3 000 entries or 8 MB of ciphertext and says how far back it got; `read_entries`
+  says when there is more.
 - **Read window**: an agent reads, searches and deletes only entries from the last 30 days.
   Older entries are never decrypted for an agent. It can still write an entry dated any
   time back to 2000; once older than 30 days, that entry is the owner's alone.
@@ -273,8 +281,8 @@ seat or a log integration to the Vercel project while URL-form links are on.
   is full.
 - **Expiry**: a link expires 90 days after it was last used, so a link in use never
   expires and a forgotten one dies on its own. The agents list shows each link's expiry,
-  and `keep` restarts the 90 days. An expired link answers that it expired, then opens
-  nothing; the owner connects the agent again.
+  and `keep` restarts the 90 days. An expired link opens nothing: the requests that find it
+  expired are told so, and later ones that it is unknown; the owner connects the agent again.
 - **Turning off**: the agents list, `turn off`. Its wrap is deleted at once.
 
 ## Audio
@@ -428,6 +436,9 @@ host still sends `camera=(), microphone=()`.
 | Agent requests, per connection                  | 60 per 10 minutes                                             |
 | Agent requests, per IP before any lookup        | 120 per 10 minutes                                            |
 | Entries an agent adds                           | 200 per hour                                                  |
+| Text an agent adds                              | 4 MB of ciphertext per 24 hours, each connection              |
+| One agent search                                | 3 000 entries or 8 MB of ciphertext                           |
+| Linked files in memory, per instance            | 4 at a time, 8 waiting                                        |
 | Entries an agent deletes                        | 20 per day                                                    |
 | Photos, audio and linked videos an agent stores | 60 per hour together; 4 photos, 4 audio, 1 video per entry    |
 | Pieces of uploaded video a connection stores    | 120 per hour                                                  |
@@ -438,7 +449,7 @@ host still sends `camera=(), microphone=()`.
 | One recorded video                              | 5 minutes; at most 80 parts of 4 MiB                          |
 | A read link / an upload link                    | 5 minutes / 2 minutes, one object each                        |
 | Videos in one entry                             | 1                                                             |
-| One photo's pixels (PNG, WebP)                  | 50 million                                                    |
+| One photo's pixels                              | 50 million; HEIC 200 million; JPEG in one scan 268 million    |
 | All photos, audio and video                     | 100 GiB stored, not counting deleted ones                     |
 | Text of one entry                               | 20 000 characters                                             |
 | Whole diary                                     | 100 000 entries and 64 MiB of ciphertext                      |
@@ -469,7 +480,8 @@ Revoking CMS sessions also ends diary sessions. Every request checks that the pa
 opened the session is still current (`diary:cred-cids`), so removing or suspending a
 passkey ends its sessions at once; a page still open with one locks the next time it talks
 to the diary or comes back into view. The page forgets the data key and the manage proof on
-reload, on `lock`, when the tab closes and after 15 idle minutes.
+reload, on `lock`, when the tab closes and after 15 idle minutes. Time asleep counts as idle:
+the first key or touch after it locks the page instead of keeping it open.
 
 Removing a passkey is refused for the passkey this session unlocked with, and for the last
 current passkey that holds a wrap of the data key.
@@ -489,6 +501,11 @@ test (unit, real-Redis integration, or browser e2e):
 | Setup code reused, expired or used after creation                                           | refused                                                                                                                                                                                                                                                                                                                                                                                                            |
 | Wrong, short, long or lowercase backup token                                                | 401, no Redis call                                                                                                                                                                                                                                                                                                                                                                                                 |
 | Unknown, wrong or turned-off agent link                                                     | the same 404, constant time                                                                                                                                                                                                                                                                                                                                                                                        |
+| An expired agent link, in one request or many                                               | each is told it expired; none runs (`tests/diary-mcp.test.ts`)                                                                                                                                                                                                                                                                                                                                                     |
+| A removed passkey plus a backup                                                             | the backup holds no passkey wrap (`tests/diary-routes.test.ts`)                                                                                                                                                                                                                                                                                                                                                    |
+| One link fills the diary with text to lock the owner out                                    | 4 MB a day per link, of the 64 MiB (`tests/diary-mcp.test.ts`)                                                                                                                                                                                                                                                                                                                                                     |
+| A diary full of the longest entries                                                         | the timeline and the backup read at most 2 MB at a time (`tests/integration/diary-store.test.ts`)                                                                                                                                                                                                                                                                                                                  |
+| Many links to large files at once, to fill an instance's memory                             | four held at a time (`tests/diary-mcp.test.ts`)                                                                                                                                                                                                                                                                                                                                                                    |
 | Agent link from a browser page (any Origin)                                                 | 403                                                                                                                                                                                                                                                                                                                                                                                                                |
 | One oversized entry to break reads and backups                                              | refused before storage                                                                                                                                                                                                                                                                                                                                                                                             |
 | Entries at the same instant to burn Redis commands                                          | one script call each                                                                                                                                                                                                                                                                                                                                                                                               |
@@ -499,6 +516,7 @@ test (unit, real-Redis integration, or browser e2e):
 | Oversized, endless or non-image photo downloads and uploads                                 | refused (25 MB, 15 s, 4 MB, type sniffed)                                                                                                                                                                                                                                                                                                                                                                          |
 | An agent asks for a photo's bytes                                                           | impossible: reads give a count                                                                                                                                                                                                                                                                                                                                                                                     |
 | A deleted entry's photo through the photo route                                             | 404                                                                                                                                                                                                                                                                                                                                                                                                                |
+| An image of too many pixels, in any format                                                  | refused from its header (`tests/diary-photos.test.ts`)                                                                                                                                                                                                                                                                                                                                                             |
 | A 34-byte image that decodes to 16000 × 16000 pixels                                        | refused before decoding                                                                                                                                                                                                                                                                                                                                                                                            |
 | A stranger, a CMS session or an agent token fetches audio                                   | the audio route answers 401 without the diary session                                                                                                                                                                                                                                                                                                                                                              |
 | An agent asks for audio back                                                                | impossible: reads give a count; GET on the upload path is 405                                                                                                                                                                                                                                                                                                                                                      |
@@ -671,11 +689,16 @@ owner's copies of `DIARY_MIRROR_KEY_ID` and `DIARY_MIRROR_APPLICATION_KEY` are s
 
 It writes the newest export dated today or earlier (or that of `--date`) to
 `<dest>/diary.json` and the files of every entry in it (or only the `--entry` ids) to
-`<dest>/photos/<id>`. `<dest>` must be absent or empty. It reads versions, not just the
+`<dest>/photos/<id>`. `<dest>` must be absent or empty. An export counts only when its
+recovery record is that of the first export ever copied to the bucket: that record never
+changes, and it can't be read with the site's key. Any other is passed over for the next
+newest and named (a diary set up afresh would be too: download its export on Backblaze's
+website). It reads versions, not just the
 latest: a file's first version (the one the mirror wrote) and the export's newest, so a
 hidden or overwritten object still comes back, and every key with more than one version is
-named. It exits 1 when an object is missing or any key had more than one version (check those
-on Backblaze's website), and 2 on bad usage or an `--entry` with no files. Then run step 2 with
+named. It exits 1 when an object is missing, an export was passed over or any key had more
+than one version (check those on Backblaze's website), and 2 on bad usage or an `--entry`
+with no files. Then run step 2 with
 `node scripts/diary-recover.mjs <dest>/diary.json <out> --photos <dest>/photos`.
 
 To erase one file from the second copy by hand: on Backblaze's website open Browse Files and

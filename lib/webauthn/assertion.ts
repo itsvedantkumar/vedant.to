@@ -100,13 +100,15 @@ export async function verifyPasskeyAssertion({
   }
 
   // Metadata only. The counter is NOT re-written here: bumpCounter already
-  // committed it atomically, and this path is a non-atomic get+set that would
-  // clobber a concurrent bump with a stale value.
-  await updateCredential(cred.id, {
+  // committed it atomically, and this path writes back a record it read earlier,
+  // which would clobber a concurrent bump with a stale value.
+  const kept = await updateCredential(cred.id, {
     lastUsedAt: Date.now(),
     backedUp: verification.authenticationInfo.credentialBackedUp,
     deviceType: verification.authenticationInfo.credentialDeviceType,
   });
+  // Removed since it was read above.
+  if (!kept) return failed();
 
   return { ok: true, credentialId: cred.id };
 }

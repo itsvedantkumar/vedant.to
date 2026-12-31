@@ -45,8 +45,10 @@ again (`requireAdmin`, session only), so a proxy bypass still meets the same rul
 `requireAdmin` in `lib/auth/guard.ts` accepts one credential per request:
 
 - If an `x-enroll-token` header is sent, it is checked **instead of** the cookie. The attempt
-  is metered first (5 per 15 min per IP, then 50 per 15 min globally), and only then compared
-  in constant time. A denied budget refuses even the correct token. In production a missing
+  is metered before it is answered: 5 per 15 min per address (an IPv6 /64 counts as one), then
+  50 per 15 min globally. A denied budget refuses even the correct token, with one exception:
+  the correct token is not subject to the global budget when it has 32 characters or more, so
+  attempts by others cannot block recovery. The compare is constant-time. In production a missing
   limiter store, an Upstash error or an Upstash timeout all refuse (`limitStrict` turns
   Upstash's `reason: 'timeout'` pass into a failure). It is metered whether or not a token is
   configured, so the answer does not reveal whether recovery is open.
@@ -57,10 +59,16 @@ Policy (`lib/auth/enrollment.ts` and the credentials route):
 | Action                     | Passkey session | Enroll token |
 | -------------------------- | --------------- | ------------ |
 | Open the CMS               | yes             | no           |
-| Enroll, ≥ 1 passkey exists | yes             | yes          |
+| Enroll, ≥ 1 passkey exists | just signed in  | yes          |
 | Enroll the first passkey   | no              | yes          |
-| Remove a passkey           | yes             | yes          |
+| Remove a passkey           | just signed in  | yes          |
 | Remove the last passkey    | no              | yes          |
+
+**Just signed in** means a passkey sign-in at most 5 minutes ago (`signInAgainReason` in
+`lib/auth/enrollment.ts`, checked by both register routes and the removal). A passkey outlives
+every session, so an older session, a copied cookie or a browser left open cannot add one or
+remove one: the answer is 401 and the device page links to a new sign-in that comes back to it.
+The enroll token never needs a sign-in, so recovery does not depend on one.
 
 The last-passkey rule is enforced inside one atomic Redis script (`removeCredential` in
 `lib/webauthn/store.ts`), so two concurrent deletes cannot empty the set between them.
@@ -68,7 +76,7 @@ The last-passkey rule is enforced inside one atomic Redis script (`removeCredent
 request's verdict does not rely on the first.
 
 `/api/auth/status` reports whether passkeys are available, how many are enrolled, whether a
-session is active and whether that session may enroll. It never says whether a token is set.
+session is active and whether that session may enroll right now. It never says whether a token is set.
 
 ## Key files
 
@@ -77,10 +85,10 @@ session is active and whether that session may enroll. It never says whether a t
 | `proxy.ts`                             | The gate.                                                                  |
 | `lib/auth/session.ts`                  | Stateless HMAC-SHA256 `ks_session` cookie. Rejects any method but passkey. |
 | `lib/auth/guard.ts`                    | `requireAdmin`, `checkOrigin`, `checkContentType`, token metering.         |
-| `lib/auth/enrollment.ts`               | `enrollmentBlockedReason`.                                                 |
+| `lib/auth/enrollment.ts`               | `enrollmentBlockedReason`, `signInAgainReason`.                            |
 | `lib/auth/next-param.ts`               | `safeNext` open-redirect guard for `?next=`.                               |
 | `lib/auth/notify.ts`                   | Best-effort email alerts on credential changes.                            |
-| `lib/ratelimit.ts`                     | `makeRatelimit`, and `limitStrict` for buckets that guard a secret.        |
+| `lib/ratelimit.ts`                     | `makeRatelimit`, `limitStrict` for a secret's bucket, `takeDailySlot`.     |
 | `lib/webauthn/config.ts`               | rpID / origin pinning per environment.                                     |
 | `lib/webauthn/store.ts`                | Redis credential + challenge storage. Owns every `ks:*` key.               |
 | `app/api/auth/**`                      | Route handlers, all `runtime = 'nodejs'`.                                  |
@@ -96,9 +104,11 @@ on any problem and never throws, so a malformed cookie is declined instead of 50
 
 **Stateless session cookie, revoked by epoch.** The cookie is signed, not stored, and lives 12
 hours. Each one carries the session epoch it was minted under (`ks:session:epoch` in Redis,
-absent = 0; cookies from before epochs count as 0). Logout and a successful passkey removal
-bump the epoch (the removal inside its Lua script), which revokes every session at once, a
-copied cookie included. `requireAdmin`, and so `/api/keystatic` and every passkey route, refuses
+absent = 0; cookies from before epochs count as 0). Logout, a successful passkey removal and a
+passkey suspension bump the epoch (the last two in the same atomic step), which revokes every
+session at once, a copied cookie included. A login reads the epoch before it checks the passkey,
+and its last write goes through only while the passkey is still enrolled, so a removal during a
+login wins. The diary's setup code carries the epoch too and ends with the session that made it. `requireAdmin`, and so `/api/keystatic` and every passkey route, refuses
 a cookie from any other epoch; in production an unreadable epoch (no Redis, error, 2 s timeout)
 answers 503, while local dev without Upstash skips the check. Logout revokes only for a current
 session, so nobody without the session can log the owner out. `proxy.ts` stays Redis-free, so
@@ -178,19 +188,19 @@ replayed even under concurrent requests.
 
 ## Environment variables
 
-| Var                        | Required | Notes                                                                                             |
-| -------------------------- | -------- | ------------------------------------------------------------------------------------------------- |
-| `KEYSTATIC_SESSION_SECRET` | yes      | `openssl rand -hex 32`. Missing means 503 on all `/keystatic`. Rotating it kills every session.   |
-| `KEYSTATIC_ENROLL_TOKEN`   | no       | `openssl rand -hex 32`. Set only for first enrollment or recovery, then remove it.                |
-| `KEYSTATIC_RP_ID`          | no       | Overrides the pinned `vedant.to`.                                                                 |
-| `KEYSTATIC_ALERT_EMAIL`    | no       | Where credential alerts go. Falls back to `WHISPER_TO_EMAIL`. Needs `RESEND_API_KEY`.             |
-| `UPSTASH_REDIS_REST_URL`   | yes      | Credentials, challenges, the session epoch and the token limiter. WebAuthn routes 503 without it. |
-| `UPSTASH_REDIS_REST_TOKEN` | yes      | As above.                                                                                         |
+| Var                        | Required | Notes                                                                                               |
+| -------------------------- | -------- | --------------------------------------------------------------------------------------------------- |
+| `KEYSTATIC_SESSION_SECRET` | yes      | `openssl rand -hex 32`. Missing means 503 on all `/keystatic`. Rotating it kills every session.     |
+| `KEYSTATIC_ENROLL_TOKEN`   | no       | `openssl rand -hex 32` (32+ characters). Set only for first enrollment or recovery, then remove it. |
+| `KEYSTATIC_RP_ID`          | no       | Overrides the pinned `vedant.to`.                                                                   |
+| `KEYSTATIC_ALERT_EMAIL`    | no       | Where credential alerts go. Falls back to `WHISPER_TO_EMAIL`. Needs `RESEND_API_KEY`.               |
+| `UPSTASH_REDIS_REST_URL`   | yes      | Credentials, challenges, the session epoch and the token limiter. WebAuthn routes 503 without it.   |
+| `UPSTASH_REDIS_REST_TOKEN` | yes      | As above.                                                                                           |
 
 ## Enrolling a device
 
-With a passkey: unlock at `/auth/keystatic` on the admin host, go to `/auth/keystatic/enroll`,
-add the device.
+With a passkey: unlock at `/auth/keystatic` on the admin host, go to `/auth/keystatic/enroll`
+and add the device within 5 minutes; after that the page asks for another sign-in first.
 
 ## Recovery runbook (first device, or every device lost)
 

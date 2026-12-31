@@ -25,6 +25,17 @@ Dependabot checks npm monthly with a 7-day cooldown on new releases, groups ever
 fix into one PR, and ignores majors of `@types/node`, `eslint` and `typescript` (pinned by
 `engines` and by `eslint-config-next`'s peers).
 
+## Request limits
+
+- Every per-IP budget counts an address by its holder, an IPv6 /64 as one (`addressHolder` in
+  `lib/visitors/network.ts`); a new limiter keys on it too.
+- JSON bodies are read through `parseJson` (`lib/validation.ts`), which stops at 200,000 bytes
+  unless the route sets its own `maxBytes`, or through `readCapped` (`lib/request.ts`). Never
+  `req.json()` or `req.text()` on a public route.
+- Mail shares one quota of 100 a day with the passkey alerts, so each public sender takes a slot
+  of a daily allowance first (`takeDailySlot` in `lib/ratelimit.ts`): 50 whispers, 20
+  redacted-line notices.
+
 ## Allowlists
 
 - `.gitleaks.toml` extends the default rules and allows one line shape in

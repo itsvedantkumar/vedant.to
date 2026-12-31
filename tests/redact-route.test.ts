@@ -104,7 +104,7 @@ test('malformed bodies are 400 and never echo input', async () => {
 test('an oversized body is refused, whatever its length header claims', async () => {
   const body = { ...good, padding: 'x'.repeat(512 * 1024) };
   assert.equal((await POST(post(body))).status, 413);
-  assert.equal((await POST(post(body, { length: '10' }))).status, 400);
+  assert.equal((await POST(post(body, { length: '10' }))).status, 413);
 });
 
 async function withEnv(
@@ -142,4 +142,29 @@ test('production without Redis fails closed with 503', async (t) => {
     assert.equal(res.status, 503);
     assert.deepEqual(await res.json(), { error: 'unavailable' });
   });
+});
+
+test('reading stops once a body passes the cap', async () => {
+  let cancelled = false;
+  let chunks = 0;
+  const body = new ReadableStream<Uint8Array>({
+    // 6.4 MB if it is read to the end.
+    pull(controller) {
+      controller.enqueue(new Uint8Array(64 * 1024).fill(0x20));
+      if (++chunks === 100) controller.close();
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const res = await POST(
+    new NextRequest('http://localhost:3000/api/redact', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: 'http://localhost:3000' },
+      body,
+      duplex: 'half',
+    })
+  );
+  assert.equal(res.status, 413);
+  assert.ok(cancelled, 'the body stream was left open');
 });

@@ -181,7 +181,7 @@ function answers(
       activitySql('30d'),
       [activityRow(ID, ['2026-12-03', '2026-12-18']), activityRow(TWIN, ['2026-12-11'])],
     ],
-    [peopleSql(), [personRow(ID, person), personRow(TWIN, PERSON)]],
+    [peopleSql('30d'), [personRow(ID, person), personRow(TWIN, PERSON)]],
     [arrivalsSql('30d'), []],
   ]);
 }

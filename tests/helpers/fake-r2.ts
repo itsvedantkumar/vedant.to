@@ -284,6 +284,8 @@ export class FakeR2 {
           Key,
           VersionId,
           IsLatest,
+          // Written in order, one a millisecond.
+          LastModified: new Date(Number(VersionId.slice(1)) || 0),
           Size: (body as Uint8Array).length,
           ETag: `"${createHash('md5')
             .update(body as Uint8Array)

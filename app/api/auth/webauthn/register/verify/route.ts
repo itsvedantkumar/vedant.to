@@ -8,6 +8,7 @@ import {
   requireAdmin,
   sessionSecret,
 } from '@/lib/auth/guard';
+import { signInAgainReason } from '@/lib/auth/enrollment';
 import { notifySecurityEvent, requestContext } from '@/lib/auth/notify';
 import { bytesToB64Url, clearChallengeCookie } from '@/lib/auth/session';
 import { limitByIP, makeRatelimit } from '@/lib/ratelimit';
@@ -81,6 +82,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     // between a caller and a stored credential.
     const blocked = enrollmentBlockedReason(auth, await countCredentials());
     if (blocked) return failed(403, blocked);
+    const signInAgain = signInAgainReason(auth);
+    if (signInAgain) return failed(401, signInAgain);
 
     const { rpID, origins } = getRelyingParty(req);
 

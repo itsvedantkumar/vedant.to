@@ -32,7 +32,7 @@ test('an API error from Resend is logged by name and status, without the key', a
       { name: 'validation_error', statusCode: 403, message: 'domain is not verified' },
       { status: 403 }
     );
-  await notifySecurityEvent('new passkey', 'body');
+  assert.equal(await notifySecurityEvent('new passkey', 'body'), false);
   const logs = alertLogs();
   assert.equal(logs.length, 1);
   const line = JSON.stringify(logs[0]);
@@ -46,13 +46,13 @@ test('a network failure is logged and does not throw', async (t) => {
   globalThis.fetch = async () => {
     throw new TypeError('fetch failed');
   };
-  await notifySecurityEvent('new passkey', 'body');
+  assert.equal(await notifySecurityEvent('new passkey', 'body'), false);
   assert.equal(alertLogs().length, 1);
 });
 
 test('a delivered alert logs nothing', async (t) => {
   const alertLogs = spyAlertLogs(t);
   globalThis.fetch = async () => Response.json({ id: 'email-1' });
-  await notifySecurityEvent('new passkey', 'body');
+  assert.equal(await notifySecurityEvent('new passkey', 'body'), true);
   assert.equal(alertLogs().length, 0);
 });

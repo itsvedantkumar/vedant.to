@@ -5,7 +5,7 @@
 // owns each address, every address they used, their TLS fingerprints, and
 // each visit. The read over the range runs beside it for the links; its
 // failure costs only those.
-import { runHogQL, type PostHogQueryEnv } from '@/lib/posthog/query';
+import { cut, runHogQL, type PostHogQueryEnv } from '@/lib/posthog/query';
 import type { AnalyticsRange } from '@/lib/validation';
 import { sourceOf, visitorName } from '@/lib/visitors/labels';
 import type { LinkWhy } from '@/lib/visitors/links';
@@ -96,7 +96,6 @@ const VISIT_GAP_MS = 30 * 60_000;
 const OWNERS_AT_ONCE = 3;
 /** Each owner is two requests (RDAP and reverse DNS): a forged address list stays cheap. */
 const OWNERS_MAX = 4;
-const VALUE_MAX = 500;
 
 const DISPLAY: readonly string[] = [
   'device_pixel_ratio',
@@ -153,8 +152,8 @@ function personOf(cell: unknown): Record<string, unknown> {
 
 /**
  * Person properties as grouped text: strings as they are, anything else as
- * JSON, each cut at 500 characters (they come from the visitor's browser and
- * reach the page as text only).
+ * JSON, names and values cut (they come from the visitor's browser and reach
+ * the page as text only).
  */
 function propertiesOf(
   person: Record<string, unknown>
@@ -173,7 +172,7 @@ function propertiesOf(
     const value: unknown = person[key];
     if (value === null || value === undefined) continue;
     const words = typeof value === 'string' ? value : JSON.stringify(value);
-    groups[groupOf(key)].push({ key, value: words.slice(0, VALUE_MAX) });
+    groups[groupOf(key)].push({ key: cut(key), value: cut(words) });
   }
   return groups;
 }
@@ -249,7 +248,7 @@ async function ownersOf(v: Visitor): Promise<OwnerReport[]> {
   return found;
 }
 
-const cell = (v: unknown): string => (v === null || v === undefined ? '' : String(v));
+const cell = (v: unknown): string => (v === null || v === undefined ? '' : cut(v));
 
 /**
  * A reader without the script has only the server's page views, which carry no

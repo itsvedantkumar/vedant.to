@@ -12,6 +12,7 @@ import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { GetObjectCommand } from '@aws-sdk/client-s3';
 import sharp from 'sharp';
@@ -51,6 +52,7 @@ import {
   DIARY_VIDEO_UPLOAD_PARTS_MAX,
   DIARY_VIDEO_URL_MAX,
 } from '@/lib/validation';
+import { recoverDiary } from '@/scripts/diary-recover.mjs';
 import { isoIn } from '@/lib/diary/day';
 import { NOT_AUDIO, NOT_VIDEO } from '@/lib/diary/audio';
 
@@ -88,13 +90,13 @@ const ORIGIN = `http://${HOST}`;
 /** The stored hash of the data-key proof; the agent link never uses it. */
 const MANAGE = 'm'.repeat(43);
 
-type Diary = { id: string; token: string; key: CryptoKey };
+type Diary = { id: string; token: string; key: CryptoKey; recoveryJwk: JsonWebKey };
 let diary: Diary;
 
 /** A diary with one passkey and one agent connection, as the browser makes them. */
 async function makeDiary(): Promise<Diary> {
   const raw = newDataKeyBytes();
-  const { publicJwk } = await generateRecoveryKeyPair();
+  const { publicJwk, privateJwk } = await generateRecoveryKeyPair();
   const passkeyKek = await kekFromPrf(crypto.getRandomValues(new Uint8Array(32)));
   await fake.hset('diary:cred-cids', { ['c'.repeat(43)]: 'passkey' });
   await store.initDiary(
@@ -118,7 +120,7 @@ async function makeDiary(): Promise<Diary> {
     at: NOW - 86_400_000,
   });
   assert.equal(added, 'added');
-  return { id, token, key: await importDataKey(raw) };
+  return { id, token, key: await importDataKey(raw), recoveryJwk: privateJwk };
 }
 
 beforeEach(async () => {
@@ -734,6 +736,38 @@ test('a link unused for 90 days answers 410 once, then is gone', async () => {
   assert.equal((await rpc('tools/list')).status, 404);
 });
 
+test('an expired link opens nothing, however many requests arrive together', async () => {
+  await tool('add_entry', { text: 'only the owner reads this now' });
+  mock.timers.setTime(NOW + 90 * DAY_MS + 1);
+  const answers = await Promise.all(
+    Array.from({ length: 8 }, (_, i) =>
+      rpc('tools/call', { name: 'add_entry', arguments: { text: `late ${i}` } })
+    )
+  );
+  assert.deepEqual(
+    answers.map((r) => r.status),
+    answers.map(() => 410)
+  );
+  for (const r of answers) assert.match(r.json.error.message, EXPIRED);
+  assert.equal((await store.allEntries()).length, 1);
+  assert.equal(await store.getAgent(diary.id), null);
+  assert.equal(fake.hashes.has('diary:agent-used'), false, 'no use was recorded');
+});
+
+test('a link used while another request finds it expired goes on working', async () => {
+  mock.timers.setTime(NOW + 89 * DAY_MS + 1);
+  const activity = fake.hget.bind(fake);
+  // The use lands after this request read the link's activity.
+  const raced = mock.method(fake, 'hget', async (key: string, field: string) => {
+    const value = await activity(key, field);
+    if (key === 'diary:agent-used') await store.touchAgent(diary.id, Date.now());
+    return value;
+  });
+  assert.equal((await rpc('tools/list')).status, 200);
+  raced.mock.restore();
+  assert.ok(await store.getAgent(diary.id));
+});
+
 test('GET on an expired link says so in plain text', async () => {
   mock.timers.setTime(NOW + 89 * DAY_MS + 1);
   const get = await send({ method: 'GET' });
@@ -830,6 +864,67 @@ test('rate limits: per IP before the lookup, per agent, adds and deletes', async
   const timedOut = await rpc('tools/call', { name: 'delete_entry', arguments: { id } });
   assert.equal(timedOut.status, 503);
   assert.equal((await store.allEntries()).length, 1);
+});
+
+test('the text one link stores in a day has a byte budget of its own', async () => {
+  const charged: { id: string; rate: number }[] = [];
+  let room = true;
+  limiter.answer = (prefix, id, rate) => {
+    if (prefix !== 'diary-agent-entry-bytes') return { success: true };
+    charged.push({ id, rate });
+    return { success: room };
+  };
+  const saved = await tool('add_entry', { text: 'within the budget' });
+  assert.equal(saved.isError, undefined);
+  const [entry] = await store.allEntries();
+  assert.deepEqual(charged, [{ id: diary.id, rate: entry.ct.length }]);
+
+  room = false;
+  const refused = await tool('add_entry', { text: 'past the budget' });
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0].text, /4 MB of text in the last 24 hours/);
+  assert.match(refused.content[0].text, /nothing was saved/);
+  assert.equal((await store.allEntries()).length, 1);
+});
+
+test('a search reads a bounded part of the window and says how far back it got', async () => {
+  // Each entry is about 160 kB sealed, so the window holds about 12 MB.
+  const filler = '\u0001'.repeat(19_990);
+  await storeEntry(NOW - 20 * DAY_MS, 'heron, long ago');
+  for (let i = 0; i < 75; i++) {
+    await storeEntry(NOW - DAY_MS - i * 3_600_000, `${i} ${filler}`);
+  }
+  await storeEntry(NOW - 1_000, 'heron today');
+  let bytes = 0;
+  const run = fake.eval.bind(fake);
+  const hmget = fake.hmget.bind(fake);
+  mock.method(fake, 'eval', async (s: string, k: string[], a: string[]) => {
+    const answer = await run(s, k, a);
+    if (k[0] === 'diary:entries') bytes += JSON.stringify(answer).length;
+    return answer;
+  });
+  mock.method(fake, 'hmget', async (key: string, ...fields: string[]) => {
+    const answer = await hmget(key, ...fields);
+    bytes += JSON.stringify(answer).length;
+    return answer;
+  });
+  const found = await tool('search_entries', { query: 'heron' });
+  assert.ok(bytes < 11_000_000, `${bytes} bytes read`);
+  assert.deepEqual(
+    entriesOf(found).map((e) => e.text),
+    ['heron today']
+  );
+  assert.match(
+    found.content[0].text,
+    /Only entries back to 2026-12-0\d were searched.*read_entries/
+  );
+  assert.doesNotMatch(found.content[0].text, /in the last 30 days contain/);
+
+  bytes = 0;
+  const read = await tool('read_entries', { from: '2026-12-01', to: '2026-12-11' });
+  assert.ok(bytes < 3_000_000, `${bytes} bytes read`);
+  assert.equal(read.structuredContent?.more, true);
+  assert.ok(entriesOf(read).length > 0);
 });
 
 // --- GET and the bearer endpoint -----------------------------------------------
@@ -1039,6 +1134,30 @@ test('an uploaded photo is stored encrypted, attached, and only counted on reads
   const again = await tool('add_entry', { text: 'again', photos: [{ upload: photo }] });
   assert.equal(again.isError, true);
   assert.equal((await store.allEntries()).length, 1);
+});
+
+test('the recovery key opens tonight’s export, and an older one that lists passkey wraps', async () => {
+  const image = await jpeg();
+  const photo = String((await upload(image)).json.photo);
+  await tool('add_entry', { text: 'the lake', photos: [{ upload: photo }] });
+  await tool('add_entry', { text: 'the hill' });
+  const tonight = JSON.parse(JSON.stringify(await store.exportAll()));
+  const older = {
+    ...tonight,
+    keys: { ['c'.repeat(43)]: await store.getKeyWrap('c'.repeat(43)) },
+  };
+  assert.ok(older.keys['c'.repeat(43)]);
+  for (const backup of [tonight, older]) {
+    const files: string[] = [];
+    const out = await recoverDiary(backup, diary.recoveryJwk, TZ, {
+      read: (id) => r2.objects.get(`${BUCKET}/diary/photos/${id}`) ?? null,
+      write: (file) => void files.push(file),
+    });
+    assert.equal(out.entries, 2);
+    assert.deepEqual([out.failed, out.missingPhotos, out.failedPhotos], [[], 0, []]);
+    assert.match(out.pages[0].markdown, /the lake[^]*the hill/);
+    assert.deepEqual(files, [`${photo}.jpg`]);
+  }
 });
 
 test('a photo alone is an entry; reads say how many', async () => {
@@ -1339,6 +1458,54 @@ test('a cleanup whose R2 delete fails never blocks a photo save', async () => {
   const logged = errors.mock.calls.map((c) => c.arguments.join(' '));
   assert.ok(logged.includes('[diary] photo cleanup failed'), logged.join('\n'));
   assert.ok(logged.every((line) => !line.includes(first)));
+});
+
+test('linked files are held in memory a few at a time; past the queue a call is told to retry', async () => {
+  const image = await jpeg();
+  const gate = Promise.withResolvers<void>();
+  let open = 0;
+  let most = 0;
+  mock.method(photoTransport, 'resolve', async () => [
+    { address: '93.184.215.14', family: 4 },
+  ]);
+  mock.method(photoTransport, 'get', async () => {
+    most = Math.max(most, ++open);
+    await gate.promise;
+    open--;
+    return {
+      status: 200,
+      location: null,
+      length: null,
+      body: (async function* () {
+        yield image;
+      })(),
+      cancel: () => {},
+    };
+  });
+  const photos = Array.from({ length: 4 }, (_, i) => ({
+    url: `https://photos.example/${i}.jpg`,
+  }));
+  // Four entries of four photos: four files in flight, eight waiting, four refused.
+  const calls = Array.from({ length: 4 }, () => tool('add_entry', { photos }));
+  try {
+    const deadline = performance.now() + 5_000;
+    while (open < 4 && performance.now() < deadline) await setImmediate();
+    for (let i = 0; i < 50; i++) await setImmediate();
+    assert.equal(most, 4);
+  } finally {
+    gate.resolve();
+  }
+  const results = await Promise.all(calls);
+  assert.equal(most, 4);
+  const refused = results.filter((r) => r.isError);
+  assert.equal(refused.length, 1);
+  assert.equal(
+    refused[0].content[0].text,
+    'The diary is busy with other files; try again in a moment. Nothing was saved.'
+  );
+  assert.equal((await store.allEntries()).length, 3);
+  // The queue is empty again: the same call now goes through.
+  assert.equal((await tool('add_entry', { photos })).isError, undefined);
 });
 
 test('a full photo queue answers busy: 503 with Retry-After, or a tool error', async () => {

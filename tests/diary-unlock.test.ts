@@ -2,13 +2,13 @@
 // from the assertion and never sent with it, a registration sends only
 // whether PRF is enabled, refusals read as what the page says, and the idle
 // rule locks at 15 minutes, not before.
-import { mock, test } from 'node:test';
+import { mock, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import type {
   AuthenticationResponseJSON,
   RegistrationResponseJSON,
 } from '@simplewebauthn/browser';
-import { IDLE_LOCK_MS, idleExpired } from '@/lib/diary/idle';
+import { IDLE_CHECK_MS, IDLE_LOCK_MS, idleExpired, watchIdle } from '@/lib/diary/idle';
 import {
   enrollFailure,
   prfOutput,
@@ -60,6 +60,83 @@ test('idle locks at 15 minutes, not a moment before', () => {
   assert.equal(idleExpired(t0, t0 + IDLE_LOCK_MS - 1), false);
   assert.equal(idleExpired(t0, t0 + IDLE_LOCK_MS), true);
   assert.equal(IDLE_LOCK_MS, 15 * 60_000);
+});
+
+/** An open page under watchIdle, its clock and what it did. */
+function idlePage(t: TestContext) {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: 1_000_000 });
+  const win = new EventTarget();
+  const doc = Object.assign(new EventTarget(), {
+    visibilityState: 'visible' as DocumentVisibilityState,
+  });
+  const page = {
+    did: [] as string[],
+    busy: false,
+    lastActivity: { current: Date.now() },
+    input: (type = 'keydown') => win.dispatchEvent(new Event(type)),
+    show: (visibilityState: DocumentVisibilityState = 'visible') => {
+      doc.visibilityState = visibilityState;
+      doc.dispatchEvent(new Event('visibilitychange'));
+    },
+    stop: () => {},
+  };
+  page.stop = watchIdle({
+    win,
+    doc,
+    lastActivity: page.lastActivity,
+    busy: () => page.busy,
+    onIdle: () => page.did.push('lock'),
+    onReturn: () => page.did.push('ask'),
+  });
+  t.after(() => page.stop());
+  return page;
+}
+
+test('input keeps the page open; 15 minutes without any lock it', (t) => {
+  const page = idlePage(t);
+  t.mock.timers.tick(IDLE_LOCK_MS - IDLE_CHECK_MS);
+  page.input('pointerdown');
+  t.mock.timers.tick(IDLE_LOCK_MS - IDLE_CHECK_MS);
+  assert.deepEqual(page.did, []);
+  t.mock.timers.tick(IDLE_CHECK_MS);
+  assert.deepEqual(page.did, ['lock']);
+});
+
+test('the first input after the limit passed locks; it does not restart the clock', (t) => {
+  const page = idlePage(t);
+  const last = page.lastActivity.current;
+  page.lastActivity.current = last - IDLE_LOCK_MS;
+  page.input();
+  assert.deepEqual(page.did, ['lock']);
+  assert.equal(page.lastActivity.current, last - IDLE_LOCK_MS);
+});
+
+test('coming back asks the server about the session, but not once the page locked itself', (t) => {
+  const page = idlePage(t);
+  page.show('hidden');
+  assert.deepEqual(page.did, []);
+  page.show();
+  assert.deepEqual(page.did, ['ask']);
+  page.lastActivity.current -= IDLE_LOCK_MS;
+  page.show();
+  assert.deepEqual(page.did, ['ask', 'lock']);
+});
+
+test('a busy page neither locks nor stops counting input; stopping ends the watch', (t) => {
+  const page = idlePage(t);
+  page.busy = true;
+  page.lastActivity.current -= IDLE_LOCK_MS;
+  t.mock.timers.tick(IDLE_CHECK_MS);
+  page.input();
+  assert.deepEqual(page.did, []);
+  assert.equal(page.lastActivity.current, Date.now());
+  page.stop();
+  page.busy = false;
+  page.lastActivity.current -= IDLE_LOCK_MS;
+  page.input();
+  page.show();
+  t.mock.timers.tick(IDLE_CHECK_MS);
+  assert.deepEqual(page.did, []);
 });
 
 test('a registration sends whether PRF is enabled, and no other extension output', () => {

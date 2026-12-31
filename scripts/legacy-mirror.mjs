@@ -38,6 +38,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { site } from '../site.config.mjs';
 import { bakeArchive } from './legacy-static.mjs';
+import { pageFile } from './lib/legacy-content.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const OUT_SITE = join(ROOT, 'legacy/site');
@@ -304,11 +305,7 @@ async function main() {
   // ---- rewrite + write pages --------------------------------------------
   for (const [route, raw] of pages) {
     const html = transformPage(raw);
-    const rel =
-      route === '/'
-        ? 'index.html'
-        : `${route.replace(/^\//, '').replace(/\/$/, '')}.html`;
-    const dest = join(OUT_SITE, rel);
+    const dest = pageFile(OUT_SITE, route);
     if (!DRY) {
       mkdirSync(dirname(dest), { recursive: true });
       writeFileSync(dest, html, 'utf8');

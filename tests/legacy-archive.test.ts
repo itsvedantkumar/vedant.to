@@ -7,11 +7,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   archivePages,
   extractContent,
   fingerprint,
+  pageFile,
   parseAttributes,
   undoFills,
 } from '../scripts/lib/legacy-content.mjs';
@@ -104,6 +106,17 @@ test('every clip a page plays is in the archive', () => {
         assert.ok(existsSync(SITE_DIR + attrs.src.slice(1)), `${page}: ${attrs.src}`);
       }
     }
+  }
+});
+
+test('pageFile: a page’s file is always inside the archive', () => {
+  const dir = join('/tmp', 'legacy', 'site');
+  assert.equal(pageFile(dir, '/'), join(dir, 'index.html'));
+  assert.equal(pageFile(dir, '/blog/a-post'), join(dir, 'blog', 'a-post.html'));
+  assert.equal(pageFile(dir, '/blog/'), join(dir, 'blog.html'));
+  assert.equal(pageFile(dir, '/a/../b'), join(dir, 'b.html'));
+  for (const route of ['/../x', '/../../x/y', '/a/../../site-2/x', '/..\\x', '//../x']) {
+    assert.throws(() => pageFile(dir, route), /outside the archive/, route);
   }
 });
 

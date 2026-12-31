@@ -327,6 +327,77 @@ describe(
       );
     });
 
+    test('no store reply carries more than a page of entries, however large they are', async (t) => {
+      await store.initDiary(CID, wrap(), recovery(), MANAGE);
+      const letters = 'abcdefghijklmnopqrstuvwxyz0123';
+      const want = [...letters].map((c, i) => ({
+        id: id(c),
+        v: 1 as const,
+        iv: b64(16, c),
+        ct: b64(DIARY_ENTRY_CT_MAX, c),
+        a: 1_000 * (i + 1),
+      }));
+      for (const { id: entry, iv, ct, a } of want) {
+        assert.equal(await store.addEntry(entry, a, { iv, ct }), 'added');
+      }
+      // A malformed entry hides nothing after it.
+      await local.raw.send(['HSET', 'diary:entries', id('Z'), 'not json']);
+      await local.raw.send(['ZADD', 'diary:timeline', '5500', id('Z')]);
+
+      const send = globalThis.fetch;
+      let largest = 0;
+      t.mock.method(globalThis, 'fetch', async (...args: Parameters<typeof fetch>) => {
+        const res = await send(...args);
+        largest = Math.max(largest, (await res.clone().text()).length);
+        return res;
+      });
+      // The reply is base64: a third larger than what it carries.
+      const REPLY_MAX = 2_800_000;
+
+      const seen: string[] = [];
+      let before: number | undefined;
+      do {
+        const page = await store.listTimeline({ before, limit: 100 });
+        seen.push(...ids(page.entries));
+        before = page.next ?? undefined;
+      } while (before !== undefined);
+      assert.deepEqual(seen, ids(want).reverse());
+      assert.ok(largest < REPLY_MAX, `timeline: ${largest}`);
+
+      largest = 0;
+      const out = await store.exportAll();
+      assert.deepEqual(out.entries, want);
+      assert.ok(largest < REPLY_MAX, `export: ${largest}`);
+
+      largest = 0;
+      const range = await store.entriesBetween(0, 100_000, 100);
+      assert.deepEqual(range.entries, want.slice(0, range.entries.length));
+      assert.ok(range.entries.length > 5);
+      assert.equal(range.cut, true);
+      assert.ok(largest < REPLY_MAX, `range: ${largest}`);
+    });
+
+    test('an export of thousands of small entries and files misses none', async () => {
+      await store.initDiary(CID, wrap(), recovery(), MANAGE);
+      const n = 4_500;
+      const key = (i: number) => String(i).padStart(16, 'e');
+      const entries: string[] = [];
+      const files: string[] = [];
+      for (let i = 0; i < n; i++) {
+        entries.push(key(i), JSON.stringify({ v: 1, ...sealed('a'), a: i }));
+        files.push(key(i), JSON.stringify({ v: 1, e: key(i), ...photo(10, 1) }));
+      }
+      await local.raw.send(['HSET', 'diary:entries', ...entries]);
+      await local.raw.send(['HSET', 'diary:photos', ...files]);
+      const out = await store.exportAll();
+      assert.deepEqual(
+        ids(out.entries),
+        Array.from({ length: n }, (_, i) => key(i))
+      );
+      assert.equal(new Set(ids(out.photos)).size, n);
+      assert.equal((await store.claimedPhotoIds()).length, n);
+    });
+
     test('entries at the same instant all land, a millisecond apart, in one call', async () => {
       await store.initDiary(CID, wrap(), recovery(), MANAGE);
       await store.addEntry(id('a'), 1_000, sealed('a'));
@@ -401,15 +472,17 @@ describe(
       ] as const) {
         await store.addEntry(id(c), a, sealed(c));
       }
-      assert.deepEqual(ids(await store.entriesBetween(2_000, 4_000, 10)), [
-        id('b'),
-        id('c'),
+      const between = async (start: number, end: number, limit: number) => {
+        const { entries, cut } = await store.entriesBetween(start, end, limit);
+        return [ids(entries), cut];
+      };
+      assert.deepEqual(await between(2_000, 4_000, 10), [[id('b'), id('c')], false]);
+      assert.deepEqual(await between(1_000, 5_000, 2), [[id('a'), id('b')], true]);
+      assert.deepEqual(await between(1_000, 5_000, 4), [
+        [id('a'), id('b'), id('c'), id('d')],
+        false,
       ]);
-      assert.deepEqual(ids(await store.entriesBetween(1_000, 5_000, 2)), [
-        id('a'),
-        id('b'),
-      ]);
-      assert.deepEqual(ids(await store.entriesBetween(4_001, 9_000, 10)), []);
+      assert.deepEqual(await between(4_001, 9_000, 10), [[], false]);
       assert.deepEqual(ids(await store.allEntries()), [
         id('a'),
         id('b'),
@@ -506,22 +579,38 @@ describe(
       // A use after the caller's reading saves a link from expiry removal...
       assert.equal(
         await store.removeExpiredAgent(id('b'), 1_000, 1_000 + idle + 1),
-        false
+        'active'
       );
       assert.ok(await store.getAgent(id('b')));
       // ...and a keep does too, while one truly idle is removed, all three keys.
       assert.equal(await store.keepAgent(id('b'), 5_000 + idle), 5_000 + 2 * idle);
       assert.equal(
         await store.removeExpiredAgent(id('b'), 1_000, 5_000 + 2 * idle),
-        false
+        'active'
       );
       assert.equal(
         await store.removeExpiredAgent(id('b'), 1_000, 5_000 + 2 * idle + 1),
-        true
+        'removed'
       );
+      // Another request removed it first: gone is not the same as in use.
+      assert.equal(
+        await store.removeExpiredAgent(id('b'), 1_000, 5_000 + 2 * idle + 1),
+        'gone'
+      );
+      assert.equal(await store.removeAgent(id('b')), false);
       for (const key of ['diary:agents', 'diary:agent-kept', 'diary:agent-used']) {
         assert.equal(await local.raw.send(['HEXISTS', key, id('b')]), 0, key);
       }
+    });
+
+    test('a budget counted in bytes is spent by size, each id its own', async () => {
+      // Dynamic for the store's reason: lib/redis.ts reads its variables at import.
+      const { limitStrict, makeRatelimit } = await import('@/lib/ratelimit');
+      const budget = makeRatelimit('test-bytes', 1_000, '24 h');
+      assert.ok(budget);
+      assert.equal(await limitStrict(budget, 'a', 600), true);
+      assert.equal(await limitStrict(budget, 'a', 600), false);
+      assert.equal(await limitStrict(budget, 'b', 600), true);
     });
 
     test('an entry instant is read without its ciphertext', async () => {
@@ -562,7 +651,7 @@ describe(
         'v',
       ]);
       assert.deepEqual(out.recovery, recovery('R'));
-      assert.deepEqual(out.keys, { [CID]: wrap('A') });
+      assert.deepEqual(out.keys, {});
       assert.deepEqual(out.entries, [
         { id: id('a'), v: 1, ...sealed('a'), a: 1_000 },
         { id: id('b'), v: 1, ...sealed('b'), a: 2_000 },

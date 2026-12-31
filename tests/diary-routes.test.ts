@@ -1116,7 +1116,9 @@ test('the backup needs its token before it reads anything, and returns no diary 
     'v',
   ]);
   assert.equal(backup.v, 2);
-  assert.deepEqual(backup.keys, { [cid]: wrap });
+  // Nor does a passkey: its wrap stays out, so a removed one opens no backup.
+  assert.deepEqual(backup.keys, {});
+  assert.ok(!text.includes(wrap.ct) && !text.includes(cid));
   assert.equal(backup.entries.length, 1);
   assert.equal(backup.entries[0].id, id);
   assert.deepEqual(Object.keys(backup.entries[0]).sort(), ['a', 'ct', 'id', 'iv', 'v']);
@@ -1356,8 +1358,8 @@ test('the mirror needs its token before it reads anything, and answers counts on
   ]);
   assert.equal(out.files, 1);
   assert.equal(out.copied, 1);
-  // One command to Redis: the photo records.
-  assert.deepEqual(fake.calls, ['hgetall']);
+  // The photo records' ids, then the records: no entry is read.
+  assert.deepEqual(fake.calls, ['hkeys', 'eval']);
 });
 
 test('off the diary host the mirror is a 404 and touches nothing', async () => {
@@ -1444,8 +1446,8 @@ test('a store or listing failure answers 503 and logs no detail', async () => {
   freshMirror();
   const logged: unknown[] = [];
   mock.method(console, 'error', (...args: unknown[]) => logged.push(...args));
-  const redisDown = mock.method(fake, 'hgetall', async () => {
-    throw new Error('ERR hgetall failed near zebracorn42');
+  const redisDown = mock.method(fake, 'hkeys', async () => {
+    throw new Error('ERR hkeys failed near zebracorn42');
   });
   const res = await postMirror();
   assert.equal(res.status, 503);
@@ -2652,7 +2654,7 @@ test('a diary missing only its recovery record still counts as created', async (
   const mint = await mintSetup({ cookies: { ks_session: await cmsSession() } });
   assert.equal(mint.status, 409);
   const code = diaryCreds.newSetupCode();
-  await diaryCreds.putSetupCode(code);
+  await diaryCreds.putSetupCode(code, 0);
   const options = await enrollOptions({ setup: code });
   assert.equal(options.status, 409);
   assert.deepEqual(await options.json(), { error: 'diary already set up' });
@@ -2699,6 +2701,24 @@ test('a wrong, malformed or expired setup code adds nothing', async () => {
   );
   assert.equal(expired.status, 401);
   assert.equal((await enrollOptions({ setup: code })).status, 401);
+  assert.equal(await diaryCreds.hasDiaryCredentials(), false);
+});
+
+test('a setup code ends with the CMS sessions: a logout refuses it at both steps', async () => {
+  const code = await setupCode();
+  const device = dev.newAuthenticator(0);
+  const { nonce, options } = await startEnroll({ setup: code });
+  await webauthnStore.revokeSessions();
+
+  const step1 = await enrollOptions({ setup: code });
+  assert.equal(step1.status, 401);
+  assert.deepEqual(await step1.json(), { error: 'setup code expired' });
+  const step2 = await enrollVerify(
+    { setup: code, response: registration(device, options.challenge) },
+    nonce
+  );
+  assert.equal(step2.status, 401);
+  assert.deepEqual(await step2.json(), { error: 'setup code expired' });
   assert.equal(await diaryCreds.hasDiaryCredentials(), false);
 });
 

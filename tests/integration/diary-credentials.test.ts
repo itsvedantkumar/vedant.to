@@ -199,7 +199,7 @@ describe(
 
     test('a setup code works until it is burned, once', async () => {
       const code = creds.newSetupCode();
-      await creds.putSetupCode(code);
+      await creds.putSetupCode(code, 0);
       const ttl = await raw.send(['TTL', `diary:setup:${creds.setupCodeHash(code)}`]);
       assert.ok(typeof ttl === 'number' && ttl > 590 && ttl <= 600, String(ttl));
       assert.equal(await creds.setupCodeValid(code), true);

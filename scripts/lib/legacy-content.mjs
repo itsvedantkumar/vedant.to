@@ -13,7 +13,7 @@
 
 import { createHash } from 'node:crypto';
 import { readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 
 /**
  * Elements whose body is not content: never shown as text, or, for <form>,
@@ -181,4 +181,18 @@ export function archivePages(siteDir) {
   };
   walk(siteDir, '');
   return out.sort();
+}
+
+/**
+ * The file under `dir` that holds the page at `route` (`/blog/x` → `blog/x.html`).
+ * A route comes from the mirrored origin's sitemap, percent-decoded: one that
+ * would leave `dir` throws, so the mirror writes nowhere else.
+ */
+export function pageFile(dir, route) {
+  const name = route === '/' ? 'index' : route.replace(/^\//, '').replace(/\/$/, '');
+  const file = join(dir, `${name}.html`);
+  if (!file.startsWith(dir + sep) || /[\\\0]/.test(route)) {
+    throw new Error(`route outside the archive: ${JSON.stringify(route)}`);
+  }
+  return file;
 }

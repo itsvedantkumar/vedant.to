@@ -62,7 +62,14 @@ const tokenAuth: AdminGranted = { ok: true, via: 'token', session: null };
 const passkeySession: AdminGranted = {
   ok: true,
   via: 'session',
-  session: { v: 1, sub: 'admin', m: 'passkey', iat: 0, exp: 0, jti: 'b' },
+  session: {
+    v: 1,
+    sub: 'admin',
+    m: 'passkey',
+    iat: Math.floor(Date.now() / 1000),
+    exp: 0,
+    jti: 'b',
+  },
 };
 
 const CRED_ID = 'cred-abc123_XYZ';

@@ -30,7 +30,13 @@ export type LinkNode = {
   days: readonly string[];
 };
 
-/** Per id: the other ids of the same person, nearest first, and the distinct days of the whole set. */
+/**
+ * The most other ids named per id. One person has a handful; without a limit,
+ * k ids sent with one fingerprint would make k lists of k.
+ */
+const SAME_AS_MAX = 50;
+
+/** Per id: the other ids of the same person (the nearest `SAME_AS_MAX`), and the distinct days of the whole set. */
 export type Links = Map<string, { sameAs: SameAs[]; days: number }>;
 
 /** Indexes of visitors that all link to each other by one shared address, or one line. */
@@ -48,7 +54,8 @@ const KINDS = [
  * `nodes` within each), so each other id carries the link that reached it.
  * Pairs are never listed: visitors with one fingerprint and owner mark share a
  * hub per address and per home line (never on an iPhone or iPad), and a walk
- * opens each hub once, so k ids on one address cost k per walk, not k².
+ * opens each hub once and ends at `SAME_AS_MAX` ids, so its cost does not grow
+ * with how many ids are linked.
  */
 export function linkVisitors(nodes: readonly LinkNode[]): Links {
   const hubs = new Map<string, Hub>();
@@ -96,23 +103,29 @@ export function linkVisitors(nodes: readonly LinkNode[]): Links {
     const opened = new Set<Hub>();
     const reached = new Set([i]);
     const queue = [i];
-    for (let at = 0; at < queue.length; at++) {
+    walk: for (let at = 0; at < queue.length; at++) {
       for (const [kind, why] of KINDS) {
         const found: number[] = [];
+        const room = SAME_AS_MAX - sameAs.length;
         for (const hub of hubsOf[queue[at]][kind]) {
           if (opened.has(hub)) continue;
           opened.add(hub);
+          // A hub is in the order of `nodes`, so its first `room` are the ones to keep.
+          let taken = 0;
           for (const m of hub) {
+            if (taken === room) break;
             if (reached.has(m)) continue;
             reached.add(m);
             found.push(m);
+            taken++;
           }
         }
         found.sort((a, b) => a - b);
-        for (const m of found) {
+        for (const m of found.slice(0, room)) {
           queue.push(m);
           sameAs.push({ id: nodes[m].id, why });
         }
+        if (sameAs.length === SAME_AS_MAX) break walk;
       }
     }
     links.set(n.id, { sameAs, days });

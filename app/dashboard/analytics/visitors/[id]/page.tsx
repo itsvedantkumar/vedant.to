@@ -27,6 +27,7 @@ import {
 } from '@/lib/visitors/detail';
 import {
   deviceWords,
+  gpuWords,
   networkKindWords,
   osVersionOf,
   placeOf,
@@ -94,24 +95,6 @@ function spanWords(first: string, last: string, now: string): string {
 function clockWords(seconds: number): string {
   const s = Math.max(0, Math.round(seconds));
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
-}
-
-/**
- * The chip in a WebGL renderer string: `ANGLE (Qualcomm, Adreno (TM) 740,
- * OpenGL ES 3.2)` → `adreno 740`, `ANGLE (Apple, ANGLE Metal Renderer: Apple M2,
- * Unspecified Version)` → `apple m2`.
- */
-function gpuWords(raw: string): string {
-  const angle = raw.match(/^ANGLE \((.*)\)$/);
-  let chip = angle ? (angle[1].split(', ')[1] ?? angle[1]) : raw;
-  chip = chip
-    .replace(/^ANGLE [A-Za-z]+ Renderer: /, '')
-    .replace(/\((TM|R)\)/gi, '')
-    .replace(/\s*\(0x[0-9a-f]+\).*$/i, '')
-    .replace(/\s+(Direct3D|OpenGL|Vulkan|Metal)\b.*$/i, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return (chip || raw).toLowerCase();
 }
 
 const joined = (parts: (string | number | null | undefined)[], by = ' · '): string =>

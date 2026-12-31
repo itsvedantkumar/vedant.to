@@ -21,6 +21,9 @@ import {
 } from '@/tests/helpers/upstash-bridge';
 
 const isSet = (c: string[], key: string) => c[0].toLowerCase() === 'set' && c[1] === key;
+/** A script run on `key` first: EVAL script numkeys key …. */
+const isEval = (c: string[], key: string) =>
+  c[0].toLowerCase() === 'eval' && c[3] === key;
 
 const credential = (id: string): StoredCredential => ({
   id,
@@ -197,7 +200,7 @@ describe(
       const held = Promise.withResolvers<void>();
       const released = Promise.withResolvers<void>();
       bridge.state.gate = async (commands) => {
-        if (!commands.some((c) => isSet(c, 'ks:wa:cred:a'))) return;
+        if (!commands.some((c) => isEval(c, 'ks:wa:cred:a'))) return;
         bridge.state.gate = null;
         held.resolve();
         await released.promise;
@@ -212,6 +215,43 @@ describe(
       const cred = await store.getCredential('a');
       assert.equal(cred?.lastUsedAt, 42);
       assert.equal(cred?.suspended, true);
+    });
+
+    test('a metadata write that read a passkey before its removal writes nothing', async () => {
+      await store.saveCredential(credential('a'));
+      await store.saveCredential(credential('b'));
+      const held = Promise.withResolvers<void>();
+      const released = Promise.withResolvers<void>();
+      bridge.state.gate = async (commands) => {
+        if (!commands.some((c) => isEval(c, 'ks:wa:cred:a'))) return;
+        bridge.state.gate = null;
+        held.resolve();
+        await released.promise;
+      };
+
+      const metadataWrite = store.updateCredential('a', { lastUsedAt: 42 });
+      await held.promise;
+      assert.equal(await store.removeCredential('a', false), 'removed');
+      released.resolve();
+
+      assert.equal(await metadataWrite, false);
+      assert.equal(await raw.send(['EXISTS', ...keysOf('a')]), 0);
+    });
+
+    test('a metadata write keeps the shape of the record', async () => {
+      await store.saveCredential(credential('a'));
+      assert.equal(await store.updateCredential('a', { backedUp: true }), true);
+      assert.deepEqual(await store.getCredential('a'), {
+        ...credential('a'),
+        backedUp: true,
+      });
+    });
+
+    test('a suspension bumps the session epoch', async () => {
+      await store.saveCredential(credential('a'));
+      await store.suspendCredential('a');
+      assert.equal(await store.getSessionEpoch(), 1);
+      assert.equal((await store.getCredential('a'))?.suspended, true);
     });
 
     describe('saveCredential', () => {

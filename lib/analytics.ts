@@ -47,6 +47,70 @@ export function isTrackedPath(pathname: string): boolean {
   );
 }
 
+/** True for the address of a page of this site (`hostname`, or the site's own host) that analytics never sees. */
+export function isUntrackedUrl(url: unknown, hostname: string): boolean {
+  if (typeof url !== 'string' || !/^https?:/i.test(url)) return false;
+  try {
+    const at = new URL(url);
+    return (
+      (at.hostname === hostname || at.hostname === SITE_HOST) &&
+      !isTrackedPath(at.pathname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+type Bag = Record<string, unknown>;
+
+/** Takes every mention of an untracked page out of `bag`, and of the objects in it. */
+function dropUntracked(bag: Bag, hostname: string): void {
+  const before = bag.$prev_pageview_pathname;
+  if (typeof before === 'string' && !isTrackedPath(before)) {
+    for (const key of Object.keys(bag)) {
+      if (key.startsWith('$prev_pageview_')) delete bag[key];
+    }
+    // On a client-side navigation the title can still be the page's before.
+    delete bag.title;
+  }
+  for (const [key, value] of Object.entries(bag)) {
+    if (isUntrackedUrl(key, hostname)) {
+      delete bag[key];
+    } else if (typeof value === 'string') {
+      if (key.endsWith('pathname') && !isTrackedPath(value)) {
+        delete bag[key];
+      } else if (isUntrackedUrl(value, hostname)) {
+        if (key === 'arrival_ref') {
+          bag[key] = '$direct';
+        } else if (key.endsWith('referrer')) {
+          // As the server's page view says it (lib/posthog/capture.ts).
+          bag[key] = '$direct';
+          bag[key.replace(/referrer$/, 'referring_domain')] = '$direct';
+        } else {
+          delete bag[key];
+        }
+      }
+    } else if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      dropUntracked(value as Bag, hostname);
+    }
+  }
+}
+
+/** The parts of a posthog-js event that name pages. */
+type PageEvent = { properties?: Bag; $set?: Bag; $set_once?: Bag };
+
+/**
+ * A tracked page's event without what it says of an untracked one: posthog-js
+ * adds the page before, the session's and the person's first page, referrers
+ * and buffered heatmaps to later events. Changes `event` and returns it.
+ */
+export function withoutUntracked<T extends PageEvent>(event: T, hostname: string): T {
+  for (const bag of [event.properties, event.$set, event.$set_once]) {
+    if (bag) dropUntracked(bag, hostname);
+  }
+  return event;
+}
+
 /**
  * Whether the reader's selection touches an element that opted out of capture
  * (`ph-no-capture`: an opened redacted line). PostHog checks a copy only where
@@ -107,4 +171,38 @@ export type RecordingControl = {
 export function syncSessionRecording(client: RecordingControl, pathname: string): void {
   if (isTrackedPath(pathname)) client.startSessionRecording();
   else client.stopSessionRecording();
+}
+
+/** How long after leaving an untracked page its content may still be shown. */
+const LEAVE_MS = 1_000;
+
+/**
+ * The recorder's switch for client-side navigations, called with the path of
+ * each as it starts, when the page left is still on the screen. So on the way
+ * out of an untracked page recording waits (`later`) until the address has
+ * changed and the next page has had time to replace it.
+ */
+export function recorderSwitch(
+  client: RecordingControl,
+  pathname: () => string,
+  later: (run: () => void) => unknown = (run) => setTimeout(run, LEAVE_MS)
+): (next: string) => void {
+  let from = pathname();
+  let latest = 0;
+  return (next) => {
+    const turn = ++latest;
+    // The Back button changes the address before the page: `from` still knows.
+    const leaving = !isTrackedPath(from) || !isTrackedPath(pathname());
+    from = next;
+    if (!leaving || !isTrackedPath(next)) {
+      syncSessionRecording(client, next);
+      return;
+    }
+    const start = () => {
+      if (turn !== latest) return;
+      if (isTrackedPath(pathname())) client.startSessionRecording();
+      else later(start);
+    };
+    later(start);
+  };
 }

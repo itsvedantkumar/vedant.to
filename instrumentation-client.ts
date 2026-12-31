@@ -23,8 +23,8 @@
 // wins, the cookie is set back to it, and a `vid_restored` event names the id
 // it replaced, which links the page view the server just recorded under that id.
 // PostHog starts after the copies are read, at most 300 ms late.
-// Excluded: /keystatic, /dashboard, /auth, /api, /whisper
-// (lib/analytics.ts), surveys, network timing. Never starts on the diary or
+// Excluded: /keystatic, /dashboard, /auth, /api, /whisper, also as the page
+// before or a referrer (lib/analytics.ts), surveys, network timing. Never starts on the diary or
 // admin host (shouldInitAnalytics).
 // Sent via /mx (next.config.mjs rewrites, app/mx/array/[token]/config): CSP
 // stays same-origin, no third-party host.
@@ -32,9 +32,11 @@ import posthog from 'posthog-js';
 import {
   isTrackedPath,
   pathnameOf,
+  recorderSwitch,
   selectsUncaptured,
   shouldInitAnalytics,
   syncSessionRecording,
+  withoutUntracked,
 } from '@/lib/analytics';
 import { pageConsentState, whenConsented } from '@/lib/consent';
 import { browserStores, resolveVisitorId } from '@/lib/visitor-backup';
@@ -149,7 +151,7 @@ async function start(key: string): Promise<void> {
         return null;
       }
       seen(event.event);
-      return event;
+      return withoutUntracked(event, window.location.hostname);
     },
     loaded: (client) => {
       syncSessionRecording(client, window.location.pathname);
@@ -233,9 +235,11 @@ declare global {
   }
 }
 
+const switchRecorder = recorderSwitch(posthog, () => window.location.pathname);
+
 /** Next calls this on every App Router transition (Next 15.3+). */
 export function onRouterTransitionStart(url: string): void {
   // Before PostHog has started (start() waits on the stored ids) there is nothing to sync.
   if (!enabled || !posthog.__loaded) return;
-  syncSessionRecording(posthog, new URL(url, window.location.origin).pathname);
+  switchRecorder(new URL(url, window.location.origin).pathname);
 }

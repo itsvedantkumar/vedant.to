@@ -153,7 +153,7 @@ function answersOf(
 ): Map<string, unknown[][] | number> {
   return new Map<string, unknown[][] | number>([
     [activitySql('30d'), activity],
-    [peopleSql(), people],
+    [peopleSql('30d'), people],
     [arrivalsSql('30d'), arrivals],
   ]);
 }
@@ -168,7 +168,7 @@ test('readVisitors: the three queries joined by id, labels read as stored', asyn
   const read = await readVisitors(ENV, '30d');
   assert.deepEqual(
     asked.sort(),
-    [activitySql('30d'), arrivalsSql('30d'), peopleSql()].sort()
+    [activitySql('30d'), arrivalsSql('30d'), peopleSql('30d')].sort()
   );
   assert.equal(read.now, NOW);
   assert.equal(read.today, '2026-12-19');
@@ -365,12 +365,26 @@ test('readVisitors: when the server began counting, and whether the range starts
   assert.deepEqual(serverSince, { at: '2026-12-05T10:00:00.000000+05:30', clips: true });
 });
 
+test('readVisitors: a read that reaches its limit says so in the log', async (t) => {
+  const logged: string[] = [];
+  t.mock.method(console, 'error', (line: string) => logged.push(line));
+  const rows = Array.from({ length: 5000 }, (_, i) => activityRow(`v${i}`));
+  const answers = answersOf(rows.slice(1), []);
+  mockPostHog(t, answers);
+  await readVisitors(ENV, '30d');
+  assert.deepEqual(logged, []);
+  clearHogQLCache();
+  answers.set(activitySql('30d'), rows);
+  await readVisitors(ENV, '30d');
+  assert.deepEqual(logged, ['analytics: only the newest 5000 visitors were read']);
+});
+
 test('readVisitors: one failed query rejects; a reload within a minute asks PostHog nothing', async (t) => {
   const answers = answersOf([activityRow('a')], [personRow('a', READER)]);
-  answers.set(peopleSql(), 500);
+  answers.set(peopleSql('30d'), 500);
   const asked = mockPostHog(t, answers);
   await assert.rejects(readVisitors(ENV, '30d'), PostHogQueryError);
-  answers.set(peopleSql(), [personRow('a', READER)]);
+  answers.set(peopleSql('30d'), [personRow('a', READER)]);
   const first = await readVisitors(ENV, '30d');
   const before = asked.length;
   const again = await readVisitors(ENV, '30d');

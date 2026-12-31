@@ -19,13 +19,16 @@
  *   (tEXt/zTXt/iTXt other than XMP), and other JPEG APPn segments such as
  *   the multi-picture (MPF) data that holds iPhone depth and HDR gain maps.
  *
- * Decoding is bounded: PNG and WebP decode at full size, so one of more than
- * PHOTO_PIXELS_MAX pixels is refused from its header (a 34-byte WebP can
- * claim 16000 × 16000); JPEG keeps sharp's own limit, since it shrinks while
- * loading. One photo is processed at a time per instance (oneAtATime); at
- * most PHOTO_QUEUE_WAITING_MAX wait their turn, each holding its bytes, and
- * more are refused as busy. A job is given up after PHOTO_JOB_TIMEOUT_MS so
- * one that never finishes cannot hold the queue.
+ * Decoding is bounded: PNG, WebP and a JPEG in several scans (progressive)
+ * decode at full size, so one of more than PHOTO_PIXELS_MAX pixels is refused
+ * from its header (a 34-byte WebP can claim 16000 × 16000); a JPEG in one
+ * scan keeps sharp's own limit, since it shrinks while loading. What is
+ * stored as received is decoded by the owner's browser, so it has a limit
+ * too: PHOTO_PIXELS_MAX, or HEIC_PIXELS_MAX for HEIC/HEIF. One photo is
+ * processed at a time per instance (oneAtATime); at most
+ * PHOTO_QUEUE_WAITING_MAX wait their turn, each holding its bytes, and more
+ * are refused as busy. A job is given up, and its decode stopped, after
+ * PHOTO_JOB_TIMEOUT_MS so one that never finishes cannot hold the queue.
  *
  * Storage, shared by photos and audio files: the processed image, or an
  * audio file byte for byte, AES-GCM under the data key and bound to its id
@@ -78,10 +81,17 @@ import { r2 } from '@/lib/r2';
 export const PHOTO_SIDE_MAX = 3000;
 const QUALITY = 85;
 /**
- * The most pixels a PNG or WebP may have. Measured: a 7000 × 7000 16-bit
- * RGBA PNG (582 KB, under the upload cap) raises peak memory by about 310 MB.
+ * The most pixels an image may have, except HEIC and a JPEG in one scan.
+ * Measured: a 7000 × 7000 16-bit RGBA PNG (582 KB, under the upload cap)
+ * raises peak memory by about 310 MB; a progressive JPEG takes about 5 bytes
+ * a pixel, one in a single scan about 1.
  */
 export const PHOTO_PIXELS_MAX = 50_000_000;
+/**
+ * The most pixels a HEIC/HEIF may have: the largest a phone camera makes
+ * (16320 × 12240). It is never decoded here, and few browsers decode it.
+ */
+const HEIC_PIXELS_MAX = 200_000_000;
 /** Jobs that may wait behind the running one in a jobQueue; more are refused. */
 export const PHOTO_QUEUE_WAITING_MAX = 8;
 /** How long one job may take before its queue moves on. */
@@ -109,8 +119,8 @@ export class PhotoJobTimeout extends Error {
  * a lot of memory do not overlap; a failure does not stop the next. Rejects at
  * once with PhotoQueueBusy when PHOTO_QUEUE_WAITING_MAX calls are already
  * waiting behind the running one, and with PhotoJobTimeout when `work` takes
- * longer than PHOTO_JOB_TIMEOUT_MS (the work itself cannot be stopped; the
- * queue just stops waiting for it).
+ * longer than PHOTO_JOB_TIMEOUT_MS (the queue cannot stop the work itself,
+ * only stop waiting for it).
  */
 export function jobQueue(): <T>(work: () => Promise<T>) => Promise<T> {
   let queue: Promise<unknown> = Promise.resolve();
@@ -138,6 +148,35 @@ export function jobQueue(): <T>(work: () => Promise<T>) => Promise<T> {
 
 /** The queue image decodes share. */
 export const oneAtATime = jobQueue();
+
+/**
+ * `width` turns shared on this instance: the returned function runs `work`
+ * once one is free, and holds it until `work` settles, however long that
+ * takes. Rejects at once with PhotoQueueBusy when PHOTO_QUEUE_WAITING_MAX
+ * calls are already waiting.
+ */
+export function slots(width: number): <T>(work: () => Promise<T>) => Promise<T> {
+  let free = width;
+  const waiting: (() => void)[] = [];
+  return async <T>(work: () => Promise<T>): Promise<T> => {
+    if (free > 0) {
+      free--;
+    } else {
+      if (waiting.length >= PHOTO_QUEUE_WAITING_MAX) throw new PhotoQueueBusy();
+      const turn = Promise.withResolvers<void>();
+      waiting.push(turn.resolve);
+      await turn.promise;
+    }
+    try {
+      return await work();
+    } finally {
+      // The turn passes straight to the next in line, or is free again.
+      const next = waiting.shift();
+      if (next) next();
+      else free++;
+    }
+  };
+}
 
 /** The image type `bytes` start like, by magic bytes; null for anything else. */
 export function sniffPhoto(bytes: Uint8Array): DiaryPhotoType | null {
@@ -196,37 +235,58 @@ export async function processPhoto(input: Uint8Array): Promise<ProcessResult> {
   }
 }
 
+/** How far into a HEIC its size properties are looked for: its index comes first. */
+const HEIC_INDEX_BYTES = 65_536;
+
+/**
+ * The pixels a browser would decode by the container's own word, where that
+ * can differ from what sharp reads, or 0: a GIF's screen, which its frames
+ * need not fill, and the largest size (`ispe` box) a HEIC names, which sharp
+ * cannot always open.
+ */
+function claimedPixels(t: DiaryPhotoType, input: Uint8Array): number {
+  const bytes = Buffer.from(input.buffer, input.byteOffset, input.byteLength);
+  if (t === 'image/gif') {
+    return bytes.length < 10 ? 0 : bytes.readUInt16LE(6) * bytes.readUInt16LE(8);
+  }
+  if (t !== 'image/heic' && t !== 'image/heif') return 0;
+  const index = bytes.subarray(0, HEIC_INDEX_BYTES);
+  let most = 0;
+  // Box type, version and flags, then width and height.
+  for (let at = index.indexOf('ispe'); at >= 0; at = index.indexOf('ispe', at + 4)) {
+    if (at + 16 > index.length) break;
+    most = Math.max(most, index.readUInt32BE(at + 8) * index.readUInt32BE(at + 12));
+  }
+  return most;
+}
+
 async function compress(input: Uint8Array): Promise<ProcessResult> {
   const t = sniffPhoto(input);
   if (!t) return { ok: false, reason: NOT_AN_IMAGE };
-  const asReceived = async (): Promise<ProcessResult> => {
-    const meta = await sharp(input)
-      .metadata()
-      .catch(() => null);
-    const size = shown(meta?.width, meta?.pageHeight ?? meta?.height, meta?.orientation);
-    return { ok: true, photo: { bytes: new Uint8Array(input), t, ...size } };
-  };
-  if (t === 'image/heic' || t === 'image/heif' || t === 'image/gif') return asReceived();
-
-  // JPEG keeps sharp's default limit: it shrinks while loading.
-  const limitInputPixels = t === 'image/jpeg' ? undefined : PHOTO_PIXELS_MAX;
+  const heic = t === 'image/heic' || t === 'image/heif';
   // The header only: nothing is decoded yet.
   const meta = await sharp(input, { limitInputPixels: false })
     .metadata()
     .catch(() => null);
-  if (!meta) return UNREADABLE;
-  if ((meta.pages ?? 1) > 1) return asReceived();
-  if (
-    limitInputPixels !== undefined &&
-    (meta.width ?? 0) * (meta.height ?? 0) > limitInputPixels
-  ) {
+  // A HEIC sharp cannot open is still kept: the owner's device may show it.
+  if (!meta && !heic) return UNREADABLE;
+  const height = meta?.pageHeight ?? meta?.height;
+  const pixels = Math.max((meta?.width ?? 0) * (height ?? 0), claimedPixels(t, input));
+  const shrinksLoading = t === 'image/jpeg' && !meta?.isProgressive;
+  const max = heic ? HEIC_PIXELS_MAX : PHOTO_PIXELS_MAX;
+  if (!shrinksLoading && pixels > max) {
     return {
       ok: false,
-      reason: `the image has too many pixels (more than ${PHOTO_PIXELS_MAX / 1_000_000} million)`,
+      reason: `the image has too many pixels (more than ${max / 1_000_000} million)`,
     };
   }
+  if (!meta || heic || t === 'image/gif' || (meta.pages ?? 1) > 1) {
+    const size = shown(meta?.width, height, meta?.orientation);
+    return { ok: true, photo: { bytes: new Uint8Array(input), t, ...size } };
+  }
   try {
-    const fitted = sharp(input, { limitInputPixels })
+    const fitted = sharp(input, { limitInputPixels: shrinksLoading ? undefined : max })
+      .timeout({ seconds: PHOTO_JOB_TIMEOUT_MS / 1000 })
       .resize(PHOTO_SIDE_MAX, PHOTO_SIDE_MAX, { fit: 'inside', withoutEnlargement: true })
       .keepMetadata();
     const webp = t !== 'image/jpeg' && meta.hasAlpha;

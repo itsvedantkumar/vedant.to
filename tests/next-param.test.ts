@@ -32,6 +32,12 @@ test('keeps the diary setup page, and only that page under /auth', () => {
   assert.equal(safeNext('/auth/keystatic'), '/dashboard');
 });
 
+test('keeps the device page, and only that page', () => {
+  assert.equal(safeNext('/auth/keystatic/enroll'), '/auth/keystatic/enroll');
+  assert.equal(safeNext('/auth/keystatic/enroll/x'), '/dashboard');
+  assert.equal(safeNext('/auth/keystatic/enroll?x=1'), '/dashboard');
+});
+
 test('falls back when next is missing', () => {
   assert.equal(safeNext(null), '/dashboard');
   assert.equal(safeNext(undefined), '/dashboard');

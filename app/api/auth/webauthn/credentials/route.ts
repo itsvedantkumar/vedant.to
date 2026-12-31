@@ -5,6 +5,7 @@ import {
   jsonError,
   requireAdmin,
 } from '@/lib/auth/guard';
+import { signInAgainReason } from '@/lib/auth/enrollment';
 import { notifySecurityEvent, requestContext } from '@/lib/auth/notify';
 import { clearSessionCookie } from '@/lib/auth/session';
 import {
@@ -49,6 +50,9 @@ export async function DELETE(req: NextRequest): Promise<NextResponse> {
 
   const auth = await requireAdmin(req);
   if (!auth.ok) return jsonError(auth.status, auth.error);
+
+  const signInAgain = signInAgainReason(auth);
+  if (signInAgain) return jsonError(401, signInAgain);
 
   // base64url alphabet only: this value is interpolated into Redis keys and
   // into the alert email below.

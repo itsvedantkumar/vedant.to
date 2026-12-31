@@ -117,7 +117,7 @@ browser's stay is 30 visible seconds. Network: the stored `net_kind`.
   shared address (as the site or WebRTC saw it) or the same home or office line stay two
   rows, each naming the other `probably also`. They are never merged. iPhones and iPads of
   one model share a fingerprint, so there the shared address is required. The owner's ids
-  link only to each other.
+  link only to each other. A row names at most the 50 nearest.
 - **Name** (`visitorName`): a short name that stays the same on every load
   (`quiet-otter`), picked from two lists of 64 kind, neutral words by a hash (FNV-1a) of the
   PostHog id. 4,096 names, so two visitors can share one; the visitor's page also shows the
@@ -176,6 +176,18 @@ visitor id is the not-found page.
   themselves, for example as `you`, and leave the counts. It touches no one else's record
   (ids are random and never shown), and the old `own=1` cookie allowed the same. Decided
   19 Dec 2026 not to sign labels.
+- **Text a browser wrote** (paths, user agents, device words, referrers) is read at most 500
+  characters long (`TEXT_MAX` in `lib/posthog/query.ts`), in the queries and again in the
+  page; the longest in use on 31 Dec 2026 had 292. One visitor's maps hold at most 1,000
+  pages. The relabel script prints a stored label no version ever wrote as `(other)`.
+- **One read** holds the newest 5,000 ids seen in the range or the period before it; labels
+  and arrivals are read for those ids only. Reaching the limit logs
+  `analytics: only the newest 5000 visitors were read`.
+- **Excluded pages** (`UNTRACKED_PREFIXES` in `lib/analytics.ts`: admin, APIs, `/whisper`)
+  send no event, and no other event names one: the server's page view says `$direct` for such
+  a referrer, and the page script takes the page before, the session's first page, referrers
+  and heatmaps of such a page out of each event. Recording starts again about a second after
+  the next page is shown.
 - **Owner addresses** (`lib/visitors/owner.ts`): the address the platform saw
   (`x-vercel-forwarded-for`, never a header the client sets) on each visit of a marked
   browser, at sign-in and on each signed-in load of the analytics pages. Kept in Redis 7
@@ -186,11 +198,12 @@ visitor id is the not-found page.
   with a valid `vid` cookie and a browser user agent, under the page view's 120-an-hour cap
   per address. It names no visitor: it labels only its own cookie's person. Claimed
   addresses are looked up only behind a VPN or data centre, two a report; uncached ones at
-  most 6 a day per sender and 100 a day in all.
+  most 6 a day per sender (as below) and 100 a day in all.
 - **Network lookups:** proxycheck.io, cached in Redis 30 days (`visitors:net2:<ip>`, an IPv6
   address by its /64) with the place and point it reports. Only public, well-formed addresses are
   sent. At most 600 a UTC day (a
-  Redis counter), which leaves 400 of the free 1,000 a day for the whisper form. The key is
+  Redis counter), which leaves 400 of the free 1,000 a day for the whisper form, and at most
+  20 of them for one sender (an IPv4 address, or an IPv6 /48). The key is
   `PROXYCHECK_API_KEY` ([ops.md](ops.md#secrets)).
 - **Keys:** the PostHog personal key (query), the public PostHog project token (label
   writes), the proxycheck key, the Upstash pair, the session secret (owner mark). Logs carry

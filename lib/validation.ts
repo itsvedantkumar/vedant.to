@@ -18,6 +18,7 @@ import type {
   AuthenticationResponseJSON,
   RegistrationResponseJSON,
 } from '@simplewebauthn/server';
+import { readCapped } from '@/lib/request';
 import { isCalendarDay, isTimeZone } from '@/lib/diary/day';
 import {
   DIARY_AUDIO_PER_ENTRY,
@@ -63,7 +64,12 @@ export type ParseJsonOptions = {
   invalid?: FailureShape;
   /** Body was not JSON at all. Defaults to the `invalid` shape. */
   malformedJson?: FailureShape;
+  /** The longest body to read, in bytes; past it the answer is 413. */
+  maxBytes?: number;
 };
+
+/** Room for a WebAuthn response (each field up to 64 KB), the largest JSON body most routes take. */
+const JSON_BODY_MAX = 200_000;
 
 const DEFAULT_FAILURE = {
   status: 400,
@@ -108,17 +114,25 @@ export function parseInput<S extends z.ZodType>(
 
 /**
  * Read a JSON body and validate it. Never throws across the handler boundary:
- * a malformed body, an aborted stream and a schema mismatch all come back as a
- * `{ ok: false }` carrying the response to return.
+ * a malformed body, an aborted stream, a body over the cap and a schema mismatch
+ * all come back as a `{ ok: false }` carrying the response to return. Reading
+ * stops at the cap, whatever length the client declared.
  */
 export async function parseJson<S extends z.ZodType>(
-  req: { json(): Promise<unknown> },
+  req: { body: ReadableStream<Uint8Array> | null },
   schema: S,
   options: ParseJsonOptions = {}
 ): Promise<ParseResult<z.output<S>>> {
   let raw: unknown;
   try {
-    raw = await req.json();
+    const text = await readCapped(req, options.maxBytes ?? JSON_BODY_MAX);
+    if (text === null) {
+      return {
+        ok: false,
+        response: NextResponse.json({ error: 'too large' }, { status: 413 }),
+      };
+    }
+    raw = JSON.parse(text);
   } catch {
     return {
       ok: false,
@@ -660,8 +674,14 @@ export const diaryCredentialRecordSchema = z.object({
   prf: z.boolean(),
 });
 
-/** A setup code's record under `diary:setup:<hash>`: when it stops working. */
-export const diarySetupRecordSchema = z.object({ exp: epochMs });
+/**
+ * A setup code's record under `diary:setup:<hash>`: when it stops working,
+ * and the CMS session epoch it was minted under (absent: 0).
+ */
+export const diarySetupRecordSchema = z.object({
+  exp: epochMs,
+  ep: z.number().int().min(0).default(0),
+});
 
 /** `credential`: the one passkey the browser may offer (linking a new one). */
 export const diaryUnlockOptionsBodySchema = z.object({

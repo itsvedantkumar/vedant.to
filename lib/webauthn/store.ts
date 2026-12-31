@@ -94,7 +94,19 @@ export async function countCredentials(): Promise<number> {
   return db().scard(CREDS_SET);
 }
 
+/**
+ * A passkey that is enrolled: its record and its place in the set. Login asks
+ * here, so it accepts no passkey the device list cannot show and remove.
+ */
 export async function getCredential(id: string): Promise<StoredCredential | null> {
+  const [record, member] = await Promise.all([
+    readCredential(id),
+    db().sismember(CREDS_SET, id),
+  ]);
+  return member === 1 ? record : null;
+}
+
+async function readCredential(id: string): Promise<StoredCredential | null> {
   const client = db();
   const [record, susp] = await Promise.all([
     client.get<StoredCredential>(credKey(id)),
@@ -109,7 +121,7 @@ export async function getCredential(id: string): Promise<StoredCredential | null
 export async function listCredentials(): Promise<StoredCredential[]> {
   const ids = await listCredentialIds();
   if (ids.length === 0) return [];
-  const records = await Promise.all(ids.map((id) => getCredential(id)));
+  const records = await Promise.all(ids.map(readCredential));
   return records.filter((c): c is StoredCredential => c !== null);
 }
 
@@ -133,6 +145,19 @@ export async function saveCredential(cred: StoredCredential): Promise<void> {
 }
 
 /**
+ * Writes the record only while the passkey is still in the set, in one script:
+ * a removal that lands after updateCredential's read must win. ARGV[2] is the
+ * whole record, so cjson never touches it (see ctrKey).
+ */
+const UPDATE_CREDENTIAL_LUA = `
+if redis.call('SISMEMBER', KEYS[2], ARGV[1]) == 0 then return 0 end
+redis.call('SET', KEYS[1], ARGV[2])
+return 1
+`;
+
+/**
+ * False when the passkey is no longer enrolled, and then nothing is written.
+ *
  * `suspended` is deliberately excluded from the patch type: it has its own
  * key (suspKey) and its own setter (suspendCredential) below, precisely so
  * this read-modify-write can never be the thing that carries a stale copy of
@@ -141,14 +166,20 @@ export async function saveCredential(cred: StoredCredential): Promise<void> {
 export async function updateCredential(
   id: string,
   patch: Partial<Omit<StoredCredential, 'suspended'>>
-): Promise<void> {
-  const existing = await getCredential(id);
-  if (!existing) return;
-  await db().set(credKey(id), { ...existing, ...patch });
+): Promise<boolean> {
+  const existing = await readCredential(id);
+  if (!existing) return false;
+  const written = await db().eval(
+    UPDATE_CREDENTIAL_LUA,
+    [credKey(id), CREDS_SET],
+    [id, JSON.stringify({ ...existing, ...patch })]
+  );
+  return written === 1;
 }
 
 /**
- * Mark a credential suspended. A plain SET, not a CAS: suspension only ever
+ * Mark a credential suspended and, in the same transaction, revoke every
+ * session: one of them may be the clone's. A plain SET, not a CAS: suspension only ever
  * moves false -> true, so there is nothing to compare against — unlike the
  * counter, two concurrent callers writing `true` cannot disagree. Writing to
  * suspKey instead of credKey is what keeps this safe from updateCredential's
@@ -156,7 +187,7 @@ export async function updateCredential(
  * a suspension that happened between its read and its write.
  */
 export async function suspendCredential(id: string): Promise<void> {
-  await db().set(suspKey(id), true);
+  await db().multi().set(suspKey(id), true).incr(SESSION_EPOCH).exec();
 }
 
 /**

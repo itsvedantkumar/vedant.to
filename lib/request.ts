@@ -35,3 +35,29 @@ export function getTrustedIP(req: {
 }): string {
   return req.headers.get('x-vercel-forwarded-for')?.trim() || 'unknown';
 }
+
+/**
+ * The body as text, or null as soon as it passes `max` bytes. Content-Length
+ * is the client's claim and may be absent, so the cap is applied to the bytes
+ * as they arrive, and reading stops there instead of buffering the rest.
+ */
+export async function readCapped(
+  req: { body: ReadableStream<Uint8Array> | null },
+  max: number
+): Promise<string | null> {
+  if (!req.body) return '';
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}

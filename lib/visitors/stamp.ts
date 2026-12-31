@@ -12,6 +12,7 @@ import { getTrustedIP } from '@/lib/request';
 import { kindOf, type Did, type VisitorKind } from '@/lib/visitors/kind.mjs';
 import {
   addressHolder,
+  addressSender,
   isPublicAddress,
   lookupNetworks,
   type Network,
@@ -34,8 +35,14 @@ export type Stamp = {
 export const LABEL_WAIT_MS = 5_000;
 
 /**
+ * The most uncached addresses of one sender (`addressSender`) looked up per UTC
+ * day, so that no one spends the allowance every visitor shares.
+ */
+const OWN_PER_SENDER = 20;
+
+/**
  * Claimed (WebRTC) addresses taken per report; of those not cached, the most
- * looked up per UTC day in all, and per sender (an address, an IPv6 /64).
+ * looked up per UTC day in all, and per sender.
  */
 const REAL_PER_REPORT = 2;
 const REAL_PER_DAY = 100;
@@ -95,6 +102,17 @@ async function counted(
 }
 
 /**
+ * Whether the platform's address `ip`, not cached, may be looked up: within
+ * its sender's 20 a day. True without Redis, where nothing is counted.
+ */
+async function ownAllowed(ip: string, n: number): Promise<boolean> {
+  const store = redis as CountStore | null;
+  if (!store) return true;
+  const day = new Date().toISOString().slice(0, 10);
+  return counted(store, `visitors:net:by:${addressSender(ip)}:${day}`, n, OWN_PER_SENDER);
+}
+
+/**
  * Whether `n` uncached claimed addresses of a report from `ip` may be looked
  * up: within the sender's 6 a day, then the day's 100. False without Redis.
  */
@@ -105,7 +123,7 @@ async function realAllowed(ip: string, n: number): Promise<boolean> {
   return (
     (await counted(
       store,
-      `visitors:net:real-by:${addressHolder(ip)}:${day}`,
+      `visitors:net:real-by:${addressSender(ip)}:${day}`,
       n,
       REAL_PER_SENDER
     )) && (await counted(store, `visitors:net:real:${day}`, n, REAL_PER_DAY))
@@ -119,7 +137,7 @@ async function networksOf(
   realIps: readonly string[]
 ): Promise<Found> {
   const [networks] = await Promise.all([
-    lookupNetworks([ip]),
+    lookupNetworks([ip], { allow: (n) => ownAllowed(ip, n) }),
     owner ? recordOwnerAddress({ headers }) : undefined,
   ]);
   const net = networks.get(ip) ?? null;

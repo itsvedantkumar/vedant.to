@@ -36,8 +36,9 @@ function diaryUrlFor(req: NextRequest): string {
  * Refused once the diary exists (its first unlock created it); until then a
  * fresh code may set up again (its passkey replaces the one before), so a
  * first passkey that could not create the diary is never a dead end. Only
- * the code's SHA-256 is stored, for SETUP_TTL_SEC; the code travels in the
- * URL fragment, which no server or log sees.
+ * the code's SHA-256 is stored, for SETUP_TTL_SEC, with the epoch of the
+ * session that minted it, so revoking that session ends the code too. The code
+ * travels in the URL fragment, which no server or log sees.
  */
 export async function POST(req: NextRequest): Promise<NextResponse> {
   if (diaryOrigin(req)) return jsonError(404, 'not found');
@@ -56,7 +57,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       return jsonError(409, 'diary already set up');
     }
     const code = newSetupCode();
-    await putSetupCode(code);
+    await putSetupCode(code, auth.session?.ep ?? 0);
     return NextResponse.json(
       { url: `${diaryUrlFor(req)}/#setup=${code}`, expiresIn: SETUP_TTL_SEC },
       { headers: { 'Cache-Control': 'no-store' } }

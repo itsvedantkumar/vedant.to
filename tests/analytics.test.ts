@@ -12,6 +12,8 @@ import {
   shouldInitAnalytics,
   syncSessionRecording,
   UNTRACKED_PREFIXES,
+  recorderSwitch,
+  withoutUntracked,
 } from '@/lib/analytics';
 import { ADMIN_HOST, DIARY_HOST, SITE_HOST } from '@/lib/constants';
 
@@ -71,6 +73,118 @@ test('syncSessionRecording starts on public pages and stops on admin pages', () 
   syncSessionRecording(client, '/blog/some-post');
   syncSessionRecording(client, '/whisper');
   assert.deepEqual(calls, ['start', 'stop', 'start', 'stop']);
+});
+
+test('recorderSwitch: leaving an excluded page, recording starts only after the next page is shown', () => {
+  const calls: string[] = [];
+  const client = {
+    startSessionRecording: () => calls.push('start'),
+    stopSessionRecording: () => calls.push('stop'),
+  };
+  let shown = '/whisper';
+  const waiting: (() => void)[] = [];
+  const pass = () => waiting.splice(0).forEach((run) => run());
+  const go = recorderSwitch(
+    client,
+    () => shown,
+    (run) => waiting.push(run)
+  );
+  // A link: the address changes only when the next page is on the screen.
+  go('/blog');
+  assert.deepEqual(calls, []);
+  pass();
+  assert.deepEqual(calls, [], 'still on the excluded page');
+  shown = '/blog';
+  pass();
+  assert.deepEqual(calls, ['start']);
+  go('/quotes');
+  shown = '/quotes';
+  assert.deepEqual(calls, ['start', 'start'], 'between public pages, at once');
+
+  // The Back button: the address changes first.
+  go('/whisper');
+  shown = '/whisper';
+  assert.equal(calls.at(-1), 'stop');
+  shown = '/quotes';
+  go('/quotes');
+  assert.equal(calls.at(-1), 'stop');
+  pass();
+  assert.equal(calls.at(-1), 'start');
+
+  // Back on an excluded page before the wait is over: never started.
+  shown = '/whisper';
+  go('/whisper');
+  go('/blog');
+  go('/whisper');
+  pass();
+  assert.equal(calls.at(-1), 'stop');
+  assert.deepEqual(waiting, []);
+});
+
+test('withoutUntracked: an event names no excluded page, wherever it says it', () => {
+  const site = `https://${SITE_HOST}`;
+  const event = withoutUntracked(
+    {
+      properties: {
+        $current_url: `${site}/blog`,
+        $pathname: '/blog',
+        title: 'The title of the page before',
+        $pageview_id: 'b',
+        $prev_pageview_id: 'a',
+        $prev_pageview_pathname: '/whisper',
+        $prev_pageview_duration: 41,
+        $prev_pageview_max_scroll: 3,
+        $referrer: `${site}/whisper?x=1`,
+        $referring_domain: SITE_HOST,
+        $session_entry_url: `${site}/whisper`,
+        $session_entry_pathname: '/whisper',
+        $session_entry_referrer: 'https://news.example.org/a',
+        $session_entry_referring_domain: 'news.example.org',
+        $heatmap_data: { [`${site}/whisper`]: [{ x: 1 }], [`${site}/blog`]: [{ x: 2 }] },
+        $set: { $current_url: `${site}/whisper` },
+      },
+      $set: { device_cores: 8 },
+      $set_once: {
+        $initial_current_url: `${site}/whisper`,
+        $initial_pathname: '/whisper',
+        $initial_referrer: '$direct',
+        arrival_ref: `${site}/whisper`,
+      },
+    },
+    SITE_HOST
+  );
+  assert.deepEqual(event, {
+    properties: {
+      $current_url: `${site}/blog`,
+      $pathname: '/blog',
+      $pageview_id: 'b',
+      $referrer: '$direct',
+      $referring_domain: '$direct',
+      $session_entry_referrer: 'https://news.example.org/a',
+      $session_entry_referring_domain: 'news.example.org',
+      $heatmap_data: { [`${site}/blog`]: [{ x: 2 }] },
+      $set: {},
+    },
+    $set: { device_cores: 8 },
+    $set_once: { $initial_referrer: '$direct', arrival_ref: '$direct' },
+  });
+});
+
+test('withoutUntracked: an event of public pages is left as it is', () => {
+  const event = () => ({
+    properties: {
+      $current_url: `https://${SITE_HOST}/blog`,
+      title: 'Blog',
+      $prev_pageview_pathname: '/',
+      $prev_pageview_duration: 3,
+      $referrer: 'https://news.example.org/api/x',
+      $referring_domain: 'news.example.org',
+      $elements: [{ attr__href: '/blog/x' }],
+      nothing: null,
+    },
+    $set_once: { $initial_pathname: '/' },
+  });
+  assert.deepEqual(withoutUntracked(event(), SITE_HOST), event());
 });
 
 test('the owner cookie carries the signed mark to the site and its subdomains, out of scripts’ reach', () => {

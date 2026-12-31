@@ -66,6 +66,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     const challenge = await burnChallenge(nonce);
     if (!challenge || challenge.kind !== 'auth') return failed(400);
 
+    // Read before the passkey is checked, so a removal or logout that lands
+    // during this login leaves its session under the epoch it ended
+    // (requireAdmin compares the two).
+    const ep = await getSessionEpoch();
     const result = await verifyPasskeyAssertion({
       response,
       expectedChallenge: challenge.challenge,
@@ -73,9 +77,6 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     });
     if (!result.ok) return failed(result.status, result.error);
 
-    // Minted under the current epoch, so the next logout or passkey removal
-    // revokes it (requireAdmin compares the two).
-    const ep = await getSessionEpoch();
     const token = await signSession(
       { m: 'passkey', cid: result.credentialId, ep },
       secret

@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { setImmediate as settle } from 'node:timers/promises';
 import { stub } from '@/tests/alias-hook.mjs';
 import { setRedis } from '@/tests/fakes/redis';
+import { SITE_HOST } from '@/lib/constants';
 import type { PersonUpdate } from '@/lib/posthog/capture';
 
 stub('@/lib/redis', '@/tests/fakes/redis');
@@ -236,6 +237,27 @@ test('a page load becomes one server_pageview carrying everything the edge knows
       },
     },
   });
+});
+
+test('a page analytics never sees is not named as where a visit came from', async (t) => {
+  process.env.NEXT_PUBLIC_POSTHOG_KEY = TOKEN;
+  const from = async (referer: string) => {
+    const calls = mockFetch(t, () => Response.json({ status: 'Ok' }));
+    await pageview({ 'user-agent': CHROME, referer });
+    const { $referrer, $referring_domain } = sentEvent(calls).properties;
+    return [$referrer, $referring_domain];
+  };
+  for (const path of ['/whisper', '/whisper/?a=1', '/keystatic/x', '/dashboard']) {
+    assert.deepEqual(await from(`https://example.test${path}`), ['$direct', '$direct']);
+    assert.deepEqual(await from(`https://${SITE_HOST}${path}`), ['$direct', '$direct']);
+  }
+  // A public page of this site, and any page of another one, still count.
+  for (const [url, host] of [
+    ['https://example.test/blog/x', 'example.test'],
+    ['https://news.example.org/api/item', 'news.example.org'],
+  ]) {
+    assert.deepEqual(await from(url), [url, host]);
+  }
 });
 
 test('absent edge headers are left out, and a direct visit says so', async (t) => {
