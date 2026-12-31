@@ -7,7 +7,7 @@
 // Set INDEXNOW_FORCE=1 to run by hand.
 //
 // The key is whichever `public/<32 hex>.txt` file exists, so rotating it is a
-// one-file change (see README "Forking" and DEPLOY.md step 2).
+// one-file change (see docs/deploy.md step 2).
 
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';

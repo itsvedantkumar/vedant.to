@@ -14,7 +14,8 @@ an acknowledgement within 72 hours.
 ## Supported versions
 
 This is a continuously deployed site. Only the current `main` (live production)
-is supported. There are no released versions to back-port fixes to.
+is supported. Releases mark a point in time; fixes go to
+`main` only.
 
 ## Hardening in place
 
@@ -24,14 +25,14 @@ is supported. There are no released versions to back-port fixes to.
 - **Admin gate:** `/keystatic` CMS UI is behind WebAuthn passkeys only. Recovery
   is a temporary, metered `KEYSTATIC_ENROLL_TOKEN` set on Vercel. Sessions are
   signed, 12h, and revoked en masse by rotating the signing secret. See
-  [docs/auth.md](docs/auth.md).
+  [docs/auth.md](../docs/auth.md).
 - **Rate limiting** (Upstash Redis, fail-closed in production) on every abusable
   endpoint: enroll-token checks, passkey enrollment, `/api/whisper`, and `/api/redact`
   (5 attempts per IP per hour, 60 site-wide, spent atomically before key derivation).
   OG cards are static files built at deploy time; there is no runtime image endpoint.
 - **Redacted lines** are public only as ciphertext, sealed to a public key in this repo. The
   private key lives in Vercel env, encrypted under the reader's password with scrypt. See
-  [docs/ops.md](docs/ops.md#redacted-lines).
+  [docs/ops.md](../docs/ops.md#redacted-lines).
 - **Whisper anti-abuse:** submissions need an HMAC proof-of-page-load token
   (30min TTL, 3s minimum age, burned on use), are capped at 3 per IP per 24h and
   50 per day site-wide, and are screened for proxy/VPN origin via proxycheck.io.

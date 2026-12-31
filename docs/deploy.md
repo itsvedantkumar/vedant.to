@@ -87,12 +87,13 @@ link in `app/(site)/page.tsx`, `app/og/cards.ts`, the redacted block in `keystat
      key=$(openssl rand -hex 16) && printf '%s' "$key" > "public/$key.txt"
      ```
 
-   - `package.json` metadata (`name`, `author`), `LICENSE`, `SECURITY.md`.
+   - `package.json` metadata (`name`, `author`), `LICENSE`, `.github/SECURITY.md`.
    - Everything in `content/`. Keep at least one published post: the preview build's
      browser test opens the first one, and the health check probes `/blog`.
    - The prose of `app/(site)/sidequests/page.tsx`, the `/cal` redirect in
      `next.config.mjs` and `site.links` (see [Known gaps](#known-gaps)).
-   - Optional: `README.md` and `docs/` still name the original domain in examples.
+   - Optional: `README.md` and `docs/` still name the original domain in examples, and
+     `docs/images/` shows the original site.
 4. Make your own diary recovery key. Do this even if you won't use the diary: the
    committed public key belongs to the original owner, and a diary is wrapped to it at
    creation. The private half goes only to stdout; keep it out of the repo and the
@@ -283,7 +284,8 @@ What it then does (`docs/ops.md`): at 03:17 UTC it backs up the repo tarball, th
 bucket and the encrypted diary to `<backup-bucket>` (30 days, never fewer than 7); four
 times a day it checks the site, the diary host and the latest Production deployment; a
 failed Production deploy is mailed to `email.securityContact` within a minute. The
-whisper bucket is not backed up. Restore steps are in `README.md`, "Recovery".
+whisper bucket is not backed up. Restore steps are in
+`docs/ops.md`, "Recovery".
 
 ### 9. Optional
 
@@ -355,9 +357,8 @@ Owner-specific or hard to switch off in code today; not handled by `site.config.
   `site.diaryUrl`, and the health check fails unless the diary host answers 200 with
   `noindex`. Add the diary domain even if you never use it.
 - **Diary recovery key**: the committed `lib/diary/recovery-public-key.mjs` is the original
-  owner's until you run step 2.4. `docs/diary.md`'s recovery runbook uses the original
-  owner's local secrets tool; run the same `wrangler` and `scripts/diary-recover.mjs`
-  commands with `DIARY_RECOVERY_PRIVATE_KEY` from your password manager.
+  owner's until you run step 2.4. Its runbook in `docs/diary.md` reads
+  `DIARY_RECOVERY_PRIVATE_KEY` from the environment; take yours from your password manager.
 - **PostHog region**: the `/mx` rewrites in `next.config.mjs` and
   `app/mx/array/[token]/config/route.ts` point at PostHog's US hosts. An EU project needs
   them changed.

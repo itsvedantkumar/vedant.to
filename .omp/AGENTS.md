@@ -50,20 +50,22 @@ older training data: read `node_modules/next/dist/docs/` before using a Next API
   (docs/visitors.md).
 - Reader errors are the agent's job, not the owner's: at the start of real work here, query
   PostHog (project 505234) for `$exception` events of the last 14 days, grouped by
-  `properties.$exception_types[1]` and `$exception_values[1]`, through `mcp__secrets_run` with
-  the catalog's PostHog personal key (`mcp__secrets_list` query `posthog`; HogQL endpoint as in
-  `lib/posthog/query.ts`). Fix any that
-  come from this site's code; extension, bot and in-app-browser noise needs no action.
+  `properties.$exception_types[1]` and `$exception_values[1]`, with the PostHog personal
+  key (HogQL endpoint as in `lib/posthog/query.ts`). Fix any that come from this site's code;
+  extension, bot and in-app-browser noise needs no action.
 
 ## Docs
 
-- `README.md`: setup, gates, publishing, recovery.
+- `README.md`: the public page.
+- `docs/developing.md`: layout, gates, publishing.
+- `docs/deploy.md`: a fork from zero to live.
 - `docs/admin.md`: the admin host: editor, analytics dashboard and its HogQL queries.
 - `docs/visitors.md`: how analytics tells the owner, bots and real visitors apart; the
   rules and thresholds (`lib/visitors/judge.ts`, `labels.ts`) and the PostHog setup script.
 - `docs/auth.md`: `/keystatic` passkey gate and recovery runbook.
 - `docs/diary.md`: the diary: encryption, agent link (MCP), backups, recovery runbook.
-- `docs/ops.md`: Workers, backups, health checks, secrets, redacted lines, legacy archive.
+- `docs/ops.md`: Workers, backups, health checks, secrets, redacted lines, legacy archive,
+  recovery.
 - `docs/security.md`: scanners and allowlists.
 - `docs/style.md`: style guide for every screen; `STYLE_GUARDS` in `eslint.config.mjs` enforces it.
 - `.env.example`: every environment variable.

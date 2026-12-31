@@ -20,7 +20,7 @@
     "test": "node --experimental-strip-types --import ./tests/setup.mjs --test --test-timeout=60000 tests/*.test.ts",
     "test:file": "node --experimental-strip-types --import ./tests/setup.mjs --test --test-timeout=60000",
     "test:integration": "node --experimental-strip-types --import ./tests/setup.mjs --test --test-timeout=60000 tests/integration/*.test.ts",
-    "lighthouse": "next build && npx --yes @lhci/cli@0.16.1 autorun",
+    "lighthouse": "next build && npx --yes @lhci/cli@0.16.1 autorun --config=scripts/lighthouserc.json",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "images:sync": "node scripts/sync-images-to-r2.mjs",
@@ -33,7 +33,7 @@
     "legacy:upload": "node scripts/legacy-upload-r2.mjs",
     "legacy:deploy": "node scripts/legacy-deploy.mjs",
     "legacy:verify": "node scripts/legacy-verify.mjs",
-    "links": "lychee --accept 200,206,403,429 --timeout 45 --max-retries 3 'content/**/*.mdoc' README.md",
+    "links": "lychee --exclude-loopback --accept 200,206,403,429 --timeout 45 --max-retries 3 'content/**/*.mdoc' README.md",
     "e2e": "node scripts/e2e.mjs",
     "e2e:diary": "node --experimental-strip-types --import ./tests/setup.mjs --test --test-timeout=180000 tests/e2e/diary.test.ts",
     "e2e:dashboard": "node --experimental-strip-types --import ./tests/setup.mjs --test --test-timeout=180000 tests/e2e/dashboard.test.ts",
@@ -71,6 +71,12 @@
     "prettier": "^3.9.6",
     "tailwindcss": "^4.3.3",
     "typescript": "^5.9.3"
+  },
+  "prettier": {
+    "singleQuote": true,
+    "semi": true,
+    "trailingComma": "es5",
+    "printWidth": 90
   },
   "overrides": {
     "postcss": "^8.5.26",
