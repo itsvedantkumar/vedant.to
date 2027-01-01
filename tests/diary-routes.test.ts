@@ -227,17 +227,20 @@ async function enroll(a: Authenticator, label = 'test'): Promise<void> {
 
 /** Enrolls a passkey the way the CMS enroll flow stores one. */
 async function cmsEnroll(a: Authenticator): Promise<void> {
-  await webauthnStore.saveCredential({
-    id: b64u(a.id),
-    publicKey: b64u(a.cose),
-    counter: a.counter,
-    transports: ['internal'],
-    deviceType: 'multiDevice',
-    backedUp: true,
-    label: 'test',
-    createdAt: 1,
-    lastUsedAt: null,
-  });
+  await webauthnStore.saveCredential(
+    {
+      id: b64u(a.id),
+      publicKey: b64u(a.cose),
+      counter: a.counter,
+      transports: ['internal'],
+      deviceType: 'multiDevice',
+      backedUp: true,
+      label: 'test',
+      createdAt: 1,
+      lastUsedAt: null,
+    },
+    null
+  );
 }
 
 type Started = { nonce: string; challenge: string };
@@ -328,6 +331,8 @@ async function storeEntry(key: CryptoKey, a: number, text: string) {
 }
 
 const PHOTO_BUCKET = 'backups-bucket';
+/** The connection storePhoto and storeAudio upload for. */
+const UPLOADING_AGENT = 'A'.repeat(16);
 
 /** A photo uploaded the way the agent link stores one: pending until claimed. */
 async function storePhoto(key: CryptoKey) {
@@ -341,11 +346,12 @@ async function storePhoto(key: CryptoKey) {
     .toBuffer();
   const processed = await diaryPhotos.processPhoto(image);
   assert.ok(processed.ok);
+  fake.hsetRaw('diary:agents', UPLOADING_AGENT, '{}');
   const saved = await diaryPhotos.savePhoto(
     storage,
     key,
     processed.photo,
-    'A'.repeat(16)
+    UPLOADING_AGENT
   );
   assert.ok(saved.ok);
   return saved.ref;
@@ -388,11 +394,12 @@ async function storeAudio(key: CryptoKey) {
   const id = newEntryId();
   const body = await sealBytes(key, AUDIO_BYTES, audioAad(id));
   const t = 'audio/ogg' as const;
+  fake.hsetRaw('diary:agents', UPLOADING_AGENT, '{}');
   assert.equal(
     await diaryStore.addPendingPhoto(
       id,
       { b: body.length, t, w: 0, h: 0, at: Date.now() },
-      'A'.repeat(16)
+      UPLOADING_AGENT
     ),
     'added'
   );
@@ -497,8 +504,9 @@ const DAY_MS = 86_400_000;
 async function storedAgent(raw: Uint8Array<ArrayBuffer>, ago: number, label = 'old') {
   const { body } = await agentBody(raw, label);
   const { id, ...rest } = body;
+  const [cid] = fake.hashes.get('diary:cred-cids')?.keys() ?? [];
   assert.equal(
-    await diaryStore.addAgent(id, { v: 1, ...rest, at: Date.now() - ago }),
+    await diaryStore.addAgent(id, { v: 1, ...rest, at: Date.now() - ago }, cid),
     'added'
   );
   return id;
@@ -2747,6 +2755,44 @@ test('a passkey without PRF is refused, nothing is saved, and the code still wor
   assert.equal((await addPasskey(device, { setup: code })).status, 201);
 });
 
+test('a passkey its own record could not hold is refused, nothing is saved, and the code still works', async () => {
+  const code = await setupCode();
+  const fits = dev.newAuthenticator(0);
+  const longId = { ...fits, id: new Uint8Array(1024).fill(1) };
+  // A valid key with an unknown parameter that makes it too long to store.
+  const cose = new Uint8Array([
+    0xa6,
+    ...fits.cose.subarray(1),
+    ...[0x39, 0xff, 0xff, 0x59, 0x0f, 0xa0],
+    ...new Uint8Array(4000),
+  ]);
+  const longKey = { ...fits, cose };
+  for (const device of [longId, longKey]) {
+    const res = await addPasskey(device, { setup: code });
+    assert.equal(res.status, 400);
+    assert.deepEqual(await res.json(), { error: 'registration failed' });
+    assert.equal(await diaryCreds.hasDiaryCredentials(), false);
+  }
+  assert.equal((await addPasskey(fits, { setup: code })).status, 201);
+});
+
+test('a passkey with the longest id WebAuthn allows is listed, unlocks and can be removed', async () => {
+  const first = dev.newAuthenticator(0);
+  const { session } = await setUp(first);
+  const long = { ...dev.newAuthenticator(0), id: new Uint8Array(1023).fill(7) };
+  assert.equal((await addPasskey(long, { session })).status, 201);
+  const { passkeys } = (await (await listPasskeys(session)).json()) as {
+    passkeys: { id: string }[];
+  };
+  assert.deepEqual(
+    passkeys.map((p) => p.id).sort(),
+    [b64u(first.id), b64u(long.id)].sort()
+  );
+  await unlock(long);
+  assert.equal((await removePasskey(b64u(long.id), session)).status, 200);
+  assert.equal((await diaryCreds.listDiaryCredentials()).length, 1);
+});
+
 test('an enroll challenge is its own: an unlock challenge cannot register, nor the reverse', async () => {
   const code = await setupCode();
   const device = dev.newAuthenticator(0);
@@ -2981,6 +3027,45 @@ test('removing a passkey ends every session it opened, at once', async () => {
   }
   const kept = (await (await listEntries(aSession)).json()) as { entries: unknown[] };
   assert.equal(kept.entries.length, 1);
+});
+
+test('a passkey removed while its request to connect an agent is under way connects none', async () => {
+  const a = dev.newAuthenticator(0);
+  const { session: first, raw } = await setUp(a);
+  const b = dev.newAuthenticator(0);
+  assert.equal((await addPasskey(b, { session: first })).status, 201);
+  const { session: bSession } = await unlock(b);
+  const { session: aSession } = await unlock(a);
+
+  const { body } = await agentBody(raw);
+  const checked = call('/api/diary/agents', {
+    body,
+    cookies: { diary_session: bSession },
+  });
+  // The body arrives only after every check on the session has passed.
+  const late = new ReadableStream<Uint8Array>(
+    {
+      async pull(c) {
+        assert.equal((await removePasskey(b64u(b.id), aSession)).status, 200);
+        c.enqueue(new TextEncoder().encode(JSON.stringify(body)));
+        c.close();
+      },
+    },
+    { highWaterMark: 0 }
+  );
+  const res = await agentsRoute.POST(
+    new NextRequest(checked.url, {
+      method: 'POST',
+      headers: checked.headers,
+      body: late,
+      duplex: 'half',
+    })
+  );
+  assert.equal(res.status, 409);
+  assert.deepEqual(await res.json(), { error: 'no such passkey' });
+  assert.deepEqual(await diaryStore.listAgents(), []);
+  // The passkey still current connects one as before.
+  assert.equal((await connect(body, aSession)).status, 201);
 });
 
 test('a passkey suspended for a counter regression ends its sessions and shows so', async () => {

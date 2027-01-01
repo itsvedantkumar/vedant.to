@@ -207,6 +207,8 @@ describe(
           max,
           bytes,
           '1000',
+          '0',
+          '',
         ]);
       assert.equal(await add('a', 1_000), 1);
       assert.equal(await add('b', 2_000), 1);
@@ -417,6 +419,8 @@ describe(
           '10',
           '1000000',
           nudge,
+          '0',
+          '',
         ]);
       assert.equal(await add('z', '0'), -3);
       assert.equal(await local.raw.send(['HEXISTS', 'diary:entries', id('z')]), 0);
@@ -502,29 +506,37 @@ describe(
     });
 
     test('agents need a diary, never share an id, and stop at the limit', async () => {
-      assert.equal(await store.addAgent(id('a'), agent('a', 1)), 'uninitialized');
+      assert.equal(await store.addAgent(id('a'), agent('a', 1), CID), 'uninitialized');
       assert.equal(await local.raw.send(['EXISTS', 'diary:agents']), 0);
       await store.initDiary(CID, wrap(), recovery(), MANAGE);
 
-      assert.equal(await store.addAgent(id('a'), agent('first', 1)), 'added');
-      assert.equal(await store.addAgent(id('a'), agent('second', 2)), 'exists');
+      assert.equal(await store.addAgent(id('a'), agent('first', 1), CID), 'added');
+      assert.equal(await store.addAgent(id('a'), agent('second', 2), CID), 'exists');
       assert.equal((await store.getAgent(id('a')))?.label, 'first');
       const letters = 'bcdefghijklmnop';
       for (let i = 1; i < DIARY_AGENTS_MAX; i++) {
         assert.equal(
-          await store.addAgent(id(letters[i]), agent(`n${i}`, i + 1)),
+          await store.addAgent(id(letters[i]), agent(`n${i}`, i + 1), CID),
           'added'
         );
       }
-      assert.equal(await store.addAgent(id('z'), agent('over', 99)), 'full');
+      assert.equal(await store.addAgent(id('z'), agent('over', 99), CID), 'full');
       assert.equal(await store.getAgent(id('z')), null);
       assert.equal(await local.raw.send(['HLEN', 'diary:agents']), DIARY_AGENTS_MAX);
     });
 
+    test('a passkey removed or suspended a moment ago connects no agent', async () => {
+      await store.initDiary(CID, wrap(), recovery(), MANAGE);
+      await local.raw.send(['HDEL', 'diary:cred-cids', OTHER]);
+      assert.equal(await store.addAgent(id('a'), agent('a', 1), OTHER), 'gone');
+      assert.equal(await local.raw.send(['EXISTS', 'diary:agents']), 0);
+      assert.equal(await store.addAgent(id('a'), agent('a', 1), CID), 'added');
+    });
+
     test('agents list newest first with their last use; removal clears both', async () => {
       await store.initDiary(CID, wrap(), recovery(), MANAGE);
-      await store.addAgent(id('a'), agent('old', 1_000));
-      await store.addAgent(id('b'), agent('new', 2_000));
+      await store.addAgent(id('a'), agent('old', 1_000), CID);
+      await store.addAgent(id('b'), agent('new', 2_000), CID);
       await store.touchAgent(id('a'), 5_000);
       const listed = await store.listAgents();
       assert.deepEqual(
@@ -547,7 +559,7 @@ describe(
 
     test('keep marks only a connection that exists; removal clears it too', async () => {
       await store.initDiary(CID, wrap(), recovery(), MANAGE);
-      await store.addAgent(id('a'), agent('a', 1_000));
+      await store.addAgent(id('a'), agent('a', 1_000), CID);
       const idle = store.AGENT_IDLE_DAYS * 86_400_000;
       assert.equal(await store.keepAgent(id('a'), 7_000), 7_000 + idle);
       assert.equal(await store.keepAgent(id('b'), 7_000), null);
@@ -567,8 +579,8 @@ describe(
     test('keep and expiry removal each decide on the latest use and keep', async () => {
       await store.initDiary(CID, wrap(), recovery(), MANAGE);
       const idle = store.AGENT_IDLE_DAYS * 86_400_000;
-      await store.addAgent(id('a'), agent('a', 1_000));
-      await store.addAgent(id('b'), agent('b', 1_000));
+      await store.addAgent(id('a'), agent('a', 1_000), CID);
+      await store.addAgent(id('b'), agent('b', 1_000), CID);
       await store.touchAgent(id('b'), 5_000);
 
       // Past its idle days, keep does not revive a link: it removes it.
@@ -638,7 +650,7 @@ describe(
       await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
       await store.addEntry(id('b'), 2_000, sealed('b'));
       await store.addEntry(id('a'), 1_000, sealed('a'));
-      await store.addAgent(id('g'), agent('agent', 1));
+      await store.addAgent(id('g'), agent('agent', 1), CID);
       await store.touchAgent(id('g'), 3_000);
       const out = await store.exportAll();
       assert.equal(out.v, 2);
@@ -673,13 +685,43 @@ describe(
       JSON.parse(String(await local.raw.send(['HGET', 'diary:photos', photoId])));
     const AGENT = b64(16, 'n');
     const bytesAt = async (key: string) => Number(await local.raw.send(['GET', key]));
+    /** The diary, with the connection AGENT on. */
+    const initWithAgent = async () => {
+      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
+      assert.equal(await store.addAgent(AGENT, agent('phone', 1), CID), 'added');
+    };
+
+    test('a connection turned off stores no file and no entry; the owner still does', async () => {
+      await initWithAgent();
+      await store.addPendingPhoto(id('p'), photo(10), AGENT);
+      assert.equal(await store.removeAgent(AGENT), true);
+
+      assert.equal(await store.addPendingPhoto(id('q'), photo(20), AGENT), 'gone');
+      assert.equal(
+        await store.addEntry(id('a'), 1_000, sealed('a'), [id('p')], AGENT),
+        'gone'
+      );
+      assert.equal(await store.addEntry(id('a'), 1_000, sealed('a'), [], AGENT), 'gone');
+      assert.deepEqual(await store.allEntries(), []);
+      assert.equal(await local.raw.send(['HLEN', 'diary:photos']), 1);
+      assert.equal(await bytesAt('diary:photo-bytes'), 10);
+      // The file it stored before can still be undone.
+      assert.equal(await store.dropPendingPhoto(id('p'), AGENT), true);
+      assert.equal(await bytesAt('diary:photo-bytes'), 0);
+
+      assert.equal(
+        await store.addPendingPhoto(id('w'), photo(5), store.OWNER_UPLOADER),
+        'added'
+      );
+      assert.equal(await store.addEntry(id('b'), 1_000, sealed('b'), [id('w')]), 'added');
+    });
 
     test('an upload is pending, counted, and capped by the photo bytes', async () => {
       assert.equal(
         await store.addPendingPhoto(id('p'), photo(100), AGENT),
         'uninitialized'
       );
-      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
+      await initWithAgent();
       assert.equal(await store.addPendingPhoto(id('p'), photo(100), AGENT), 'added');
       assert.equal(await store.addPendingPhoto(id('p'), photo(100), AGENT), 'exists');
       assert.deepEqual(await record(id('p')), {
@@ -700,7 +742,7 @@ describe(
     });
 
     test('one connection stores at most a day’s photo budget in any 24 hours', async () => {
-      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
+      await initWithAgent();
       const DAY = 24 * HOUR;
       const max = store.PHOTO_AGENT_BYTES_PER_DAY;
       const now = Date.now();
@@ -710,6 +752,7 @@ describe(
       assert.equal(await store.addPendingPhoto(id('b'), photo(10, now), AGENT), 'added');
       // Another connection has its own budget.
       const other = b64(16, 'o');
+      await store.addAgent(other, agent('laptop', 2), CID);
       assert.equal(await store.addPendingPhoto(id('c'), photo(11, now), other), 'added');
       // A day after the early upload, its bytes have left the window.
       const later = photo(max - 10, now + 60_000);
@@ -719,7 +762,7 @@ describe(
     });
 
     test('an entry claims its pending photos in the same script, or nothing is stored', async () => {
-      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
+      await initWithAgent();
       await store.addPendingPhoto(id('p'), photo(10), AGENT);
       await store.addPendingPhoto(id('q'), photo(20), AGENT);
       await store.addPendingPhoto(id('o'), photo(30, Date.now() - HOUR - 1_000), AGENT);
@@ -736,7 +779,7 @@ describe(
       assert.ok(await store.pendingPhoto(id('p')));
 
       assert.equal(
-        await store.addEntry(id('a'), 1_000, sealed('a'), [id('p'), id('q')]),
+        await store.addEntry(id('a'), 1_000, sealed('a'), [id('p'), id('q')], AGENT),
         'added'
       );
       assert.equal((await record(id('p'))).e, id('a'));
@@ -759,7 +802,7 @@ describe(
     });
 
     test('deleting an entry moves its photos and their bytes to the trash', async () => {
-      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
+      await initWithAgent();
       await store.addPendingPhoto(id('p'), photo(10), AGENT);
       await store.addEntry(id('a'), 1_000, sealed('a'), [id('p')]);
       await store.addEntry(id('b'), 2_000, sealed('b'));
@@ -780,7 +823,7 @@ describe(
     });
 
     test('a dropped upload is undone in full; a claimed or trashed file is left alone', async () => {
-      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
+      await initWithAgent();
       const budget = `diary:photo-budget:${AGENT}`;
       const state = async () => ({
         photos: await local.raw.send(['HGETALL', 'diary:photos']),
@@ -814,7 +857,7 @@ describe(
     });
 
     test('the purge forgets stale photos only, even one claimed after it listed them', async () => {
-      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
+      await initWithAgent();
       const now = Date.now();
       await store.addPendingPhoto(id('s'), photo(1, now - 2 * HOUR), AGENT); // stale upload
       await store.addPendingPhoto(id('f'), photo(2, now), AGENT); // fresh upload
@@ -858,7 +901,7 @@ describe(
     });
 
     test('a video part keeps its kind through claim, drop, trash and purge, bytes exact', async () => {
-      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
+      await initWithAgent();
       const now = Date.now();
       for (const [c, b] of [
         ['p', 100],
@@ -932,7 +975,7 @@ describe(
 
     test('the room is the bytes counted toward the 100 GiB cap', async () => {
       assert.deepEqual(await store.photoRoom(), { used: 0, max: 100 * 1024 ** 3 });
-      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
+      await initWithAgent();
       await store.addPendingPhoto(id('p'), photo(123), AGENT);
       assert.deepEqual(await store.photoRoom(), { used: 123, max: 100 * 1024 ** 3 });
     });
@@ -940,7 +983,7 @@ describe(
     test('liveFiles keeps the claimed files only, in order, as livePhoto does', async () => {
       assert.deepEqual(await store.liveFiles([]), []);
       assert.deepEqual(await store.liveFiles([id('u')]), []);
-      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
+      await initWithAgent();
       for (const p of ['p', 'q', 'r', 's']) {
         await store.addPendingPhoto(id(p), photo(10), AGENT);
       }
@@ -965,7 +1008,7 @@ describe(
     test('pendingUploads gives this uploader’s waiting files in order, null for any other id', async () => {
       assert.deepEqual(await store.pendingUploads([], AGENT), []);
       assert.deepEqual(await store.pendingUploads([id('u')], AGENT), [null]);
-      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
+      await initWithAgent();
       const now = Date.now();
       const part = (b: number, at = now) => ({
         b,
@@ -1003,7 +1046,7 @@ describe(
     test('fileSizes gives each record’s bytes in order, null for an unknown or unreadable one', async () => {
       assert.deepEqual(await store.fileSizes([]), []);
       assert.deepEqual(await store.fileSizes([id('u')]), [null]);
-      await store.initDiary(CID, wrap('A'), recovery('R'), MANAGE);
+      await initWithAgent();
       await store.addPendingPhoto(id('p'), photo(10), AGENT);
       await store.addPendingPhoto(id('q'), photo(25), AGENT);
       await store.addEntry(id('a'), 1_000, sealed('a'), [id('q')]);

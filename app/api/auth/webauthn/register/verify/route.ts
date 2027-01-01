@@ -8,7 +8,7 @@ import {
   requireAdmin,
   sessionSecret,
 } from '@/lib/auth/guard';
-import { signInAgainReason } from '@/lib/auth/enrollment';
+import { FIRST_PASSKEY_NEEDS_TOKEN, signInAgainReason } from '@/lib/auth/enrollment';
 import { notifySecurityEvent, requestContext } from '@/lib/auth/notify';
 import { bytesToB64Url, clearChallengeCookie } from '@/lib/auth/session';
 import { limitByIP, makeRatelimit } from '@/lib/ratelimit';
@@ -20,7 +20,7 @@ import {
   isRedisUnavailable,
   saveCredential,
 } from '@/lib/webauthn/store';
-import { parseJson, registerVerifyBodySchema } from '@/lib/validation';
+import { credentialId, parseJson, registerVerifyBodySchema } from '@/lib/validation';
 import { challengeNonce } from '../../challenge';
 
 export const runtime = 'nodejs';
@@ -107,22 +107,35 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     const { credential, credentialDeviceType, credentialBackedUp } =
       verification.registrationInfo;
 
+    // The id inside the attestation, which the library does not compare with
+    // the posted one, is the id that is stored and must be removable.
+    if (!credentialId.safeParse(credential.id).success) {
+      return failed(400, 'registration failed');
+    }
+
     if (await getCredential(credential.id)) {
       return failed(409, 'this device is already enrolled');
     }
 
-    await saveCredential({
-      id: credential.id,
-      // base64url, never the raw Uint8Array — see lib/webauthn/store.ts.
-      publicKey: bytesToB64Url(credential.publicKey),
-      counter: credential.counter,
-      transports: credential.transports ?? response.response.transports,
-      deviceType: credentialDeviceType,
-      backedUp: credentialBackedUp,
-      label: sanitizeLabel(body.label),
-      createdAt: Date.now(),
-      lastUsedAt: null,
-    });
+    // Checked again with the write: a sign-out or a removal may have landed
+    // since requireAdmin.
+    const saved = await saveCredential(
+      {
+        id: credential.id,
+        // base64url, never the raw Uint8Array — see lib/webauthn/store.ts.
+        publicKey: bytesToB64Url(credential.publicKey),
+        counter: credential.counter,
+        transports: credential.transports ?? response.response.transports,
+        deviceType: credentialDeviceType,
+        backedUp: credentialBackedUp,
+        label: sanitizeLabel(body.label),
+        createdAt: Date.now(),
+        lastUsedAt: null,
+      },
+      auth.via === 'token' ? null : (auth.session?.ep ?? 0)
+    );
+    if (saved === 'revoked') return failed(401, 'unauthorized');
+    if (saved === 'first') return failed(403, FIRST_PASSKEY_NEEDS_TOKEN);
 
     // Out-of-band alert: if this enrollment wasn't you, you find out now. Sent
     // after the response so mail never delays it.

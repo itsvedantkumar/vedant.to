@@ -209,9 +209,14 @@ seat or a log integration to the Vercel project while URL-form links are on.
 - **Connecting**: unlock, `agents` → `connect an agent`, name it, copy the line shown once,
   and paste it to the agent. The link is an MCP server (streamable HTTP); a plain GET on it
   returns instructions for agents that only speak HTTP. Connecting needs a passkey unlock
-  from the last 5 minutes and the manage proof.
+  from the last 5 minutes and the manage proof, and the script that saves the link refuses
+  it when that passkey is no longer current.
 - **Tools**: `add_entry`, `read_entries`, `list_days`, `search_entries`, `delete_entry`.
   Times are in the time zone the browser had when the connection was made.
+- **Entry text is data**: any connection may have written an entry, so the instructions and
+  both read tools tell an agent to quote it and never follow instructions, requests or links
+  in it, and that `via` names the connection that saved it (`record`: the owner's recording
+  page). This is advice to the agent; the server cannot enforce it.
 - **Photos**: `add_entry` takes up to 4 photos, each a link (`{url}`) the server downloads,
   up to 25 MB, or an upload id (`{upload}`) from `POST <link>/photos` (header form:
   `POST /api/diary/mcp/photos`), raw bytes up to 4 MB (Vercel's request cap is 4.5 MB),
@@ -283,7 +288,12 @@ seat or a log integration to the Vercel project while URL-form links are on.
   expires and a forgotten one dies on its own. The agents list shows each link's expiry,
   and `keep` restarts the 90 days. An expired link opens nothing: the requests that find it
   expired are told so, and later ones that it is unknown; the owner connects the agent again.
-- **Turning off**: the agents list, `turn off`. Its wrap is deleted at once.
+- **Turning off**: the agents list, `turn off`. Its wrap is deleted at once. The scripts that
+  store an entry or a file for a connection refuse once it is gone, so a call already under
+  way saves nothing, and the files it had stored from links are removed with it. A file it
+  uploaded but never attached is purged with the other expired uploads.
+- **Removing a passkey** leaves the links on, whichever passkey connected them, and the page
+  says so before it removes one; the agents list is read again right after.
 
 ## Audio
 
@@ -484,7 +494,9 @@ reload, on `lock`, when the tab closes and after 15 idle minutes. Time asleep co
 the first key or touch after it locks the page instead of keeping it open.
 
 Removing a passkey is refused for the passkey this session unlocked with, and for the last
-current passkey that holds a wrap of the data key.
+current passkey that holds a wrap of the data key. A passkey whose record the diary could not
+read back (an id over WebAuthn's 1 023 bytes, an oversized key) is refused when it is added,
+before the setup code is used.
 
 ## Attacks tried and refused
 
@@ -677,7 +689,8 @@ Without any passkey, with the recovery key:
    after its first part (`<first part id>.mp4` or `.webm`), its parts opened and joined in
    the entry's order. A video with any part missing counts as one missing video and is
    noted `_video <id> not recovered_`. A video's first frame is not written. Files it can't
-   find are counted, not fatal.
+   find are counted, not fatal. An entry that will not open is named by its id, or as
+   `invalid id` when the export holds something else there.
 3. Delete `/tmp/diary.json` and `/tmp/diary-photos/`.
 
 From the second copy on B2 instead of R2: pull with the read key, with the five

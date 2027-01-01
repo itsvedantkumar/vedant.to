@@ -65,6 +65,7 @@ beforeEach(async () => {
     await wrapForRecovery(publicJwk, raw),
     'm'.repeat(43)
   );
+  fake.hsetRaw('diary:agents', AGENT, '{}');
   key = await importDataKey(raw);
 });
 

@@ -134,7 +134,8 @@ async function networksOf(
   headers: HeaderSource,
   ip: string,
   owner: boolean,
-  realIps: readonly string[]
+  realIps: readonly string[],
+  onClaims: (() => void) | undefined
 ): Promise<Found> {
   const [networks] = await Promise.all([
     lookupNetworks([ip], { allow: (n) => ownAllowed(ip, n) }),
@@ -149,6 +150,7 @@ async function networksOf(
       ...new Set(realIps.filter((a) => isPublicAddress(a) && addressHolder(a) !== own)),
     ].slice(0, REAL_PER_REPORT);
     if (claimed.length > 0) {
+      onClaims?.();
       const found = await lookupNetworks(claimed, {
         allow: (n) => realAllowed(ip, n),
       });
@@ -172,13 +174,16 @@ async function networksOf(
  * data centre, of the first of `realIps` (the WebRTC addresses the page script
  * found) that is neither; `your wifi` for another browser on an address the
  * owner used this week, on a home or office line; the kind from those and
- * what the visitor did (`did`).
+ * what the visitor did (`did`). `onClaims` is called just before any of
+ * `realIps` is looked up: from then on, how long this takes tells whether that
+ * address is cached, so its caller must not let the sender see it.
  */
 export async function stampOf(input: {
   headers: HeaderSource;
   ownerMark: string | undefined;
   did: Did;
   realIps: readonly string[];
+  onClaims?: () => void;
 }): Promise<Stamp> {
   const trusted = readerIp(input.headers);
   const ip = trusted !== null && isPublicAddress(trusted) ? trusted : null;
@@ -193,7 +198,7 @@ export async function stampOf(input: {
     const timer = setTimeout(() => timeout.resolve('timeout'), LABEL_WAIT_MS);
     try {
       const done = await Promise.race([
-        networksOf(input.headers, ip, owner, input.realIps),
+        networksOf(input.headers, ip, owner, input.realIps, input.onClaims),
         timeout.promise,
       ]);
       if (done === 'timeout')

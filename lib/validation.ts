@@ -163,6 +163,14 @@ const nonEmpty = z.string().min(1);
 const b64u = nonEmpty.max(4096);
 const b64uLarge = nonEmpty.max(65536);
 
+/**
+ * A WebAuthn credential id, base64url: at most the 1023 bytes the standard
+ * allows. One schema wherever an id is enrolled, signed in with or removed, so
+ * no passkey is ever stored that a removal would refuse. The alphabet matters:
+ * the id goes into Redis keys and an alert email.
+ */
+export const credentialId = nonEmpty.max(1364).regex(/^[A-Za-z0-9_-]+$/);
+
 const transports = z.array(
   z.enum(['ble', 'cable', 'hybrid', 'internal', 'nfc', 'smart-card', 'usb'])
 );
@@ -186,8 +194,8 @@ const authenticatorAttachment = z.enum(['cross-platform', 'platform']).optional(
 // --- WebAuthn ----------------------------------------------------------------
 
 export const authenticationResponseSchema = z.object({
-  id: b64u,
-  rawId: b64u,
+  id: credentialId,
+  rawId: credentialId,
   response: z.object({
     clientDataJSON: b64uLarge,
     authenticatorData: b64uLarge,
@@ -200,8 +208,8 @@ export const authenticationResponseSchema = z.object({
 });
 
 const registrationResponseSchema = z.object({
-  id: b64u,
-  rawId: b64u,
+  id: credentialId,
+  rawId: credentialId,
   response: z.object({
     clientDataJSON: b64uLarge,
     attestationObject: b64uLarge,
@@ -240,17 +248,8 @@ export const registerVerifyBodySchema = z.object({
   label: z.string().max(512).optional(),
 });
 
-/**
- * Credential id in the DELETE query string. Base64url alphabet only: the value
- * is interpolated into Redis keys and into an alert email.
- */
-export const credentialIdSchema = z.object({
-  id: z
-    .string()
-    .min(1)
-    .max(512)
-    .regex(/^[A-Za-z0-9_-]+$/),
-});
+/** The DELETE query string of the credentials route. */
+export const credentialIdSchema = z.object({ id: credentialId });
 
 // --- whisper -----------------------------------------------------------------
 
@@ -655,15 +654,12 @@ export const mcpToolCallParamsSchema = z.object({
 /** Diary passkeys at once. */
 export const DIARY_PASSKEYS_MAX = 10;
 
-/** A WebAuthn credential id, base64url. Interpolated into Redis fields. */
-export const diaryCredentialIdSchema = b64uUpTo(512);
-
 /** The one-time setup code: 32 random bytes. */
 export const diarySetupCodeSchema = b64uExact(43);
 
 /** A diary passkey as stored in `diary:creds`; counter and last use live beside it. */
 export const diaryCredentialRecordSchema = z.object({
-  id: diaryCredentialIdSchema,
+  id: credentialId,
   publicKey: b64uUpTo(4096),
   counter: z.number().int().min(0),
   transports: transports.optional(),
@@ -685,7 +681,7 @@ export const diarySetupRecordSchema = z.object({
 
 /** `credential`: the one passkey the browser may offer (linking a new one). */
 export const diaryUnlockOptionsBodySchema = z.object({
-  credential: diaryCredentialIdSchema.optional(),
+  credential: credentialId.optional(),
 });
 
 /** `setup` for the first passkey; without it, the diary session authorises. */

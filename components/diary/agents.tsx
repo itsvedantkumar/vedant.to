@@ -398,7 +398,7 @@ export function AgentsPanel({
         )}
       </section>
 
-      <PasskeysSection holder={holder} onExpired={onExpired} />
+      <PasskeysSection holder={holder} onRemoved={reload} onExpired={onExpired} />
     </div>
   );
 }

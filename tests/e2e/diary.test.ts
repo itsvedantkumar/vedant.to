@@ -1154,8 +1154,27 @@ test('an agent writes through its link; the page reads it and the server holds o
   const removeButtons = passkeys.getByRole('button', { name: /^remove / });
   assert.equal(await removeButtons.count(), 1);
   await removeButtons.click();
+  await passkeys.getByText('agent links stay on until you turn them off.').waitFor();
+  // A link connected from elsewhere since the page listed them.
+  const unseen = 'U'.repeat(16);
+  await local.raw.send([
+    'HSET',
+    'diary:agents',
+    unseen,
+    JSON.stringify({
+      v: 1,
+      hash: 'h'.repeat(43),
+      wrap: { v: 1, iv: 'i'.repeat(16), ct: 'c'.repeat(64), at: 1 },
+      label: 'unseen',
+      tz: ZONE,
+      at: await page.evaluate(() => Date.now()),
+    }),
+  ]);
   await passkeys.getByRole('button', { name: 'yes, remove' }).click();
   await passkeys.getByRole('listitem').nth(1).waitFor({ state: 'detached' });
+  // Removing a passkey lists the agents again.
+  await page.getByRole('button', { name: 'turn off unseen' }).waitFor();
+  await local.raw.send(['HDEL', 'diary:agents', unseen]);
   assert.equal(await local.raw.send(['HLEN', 'diary:creds']), 1);
   assert.equal(await local.raw.send(['HLEN', 'diary:keys']), 1);
   await page.getByRole('button', { name: 'diary', exact: true }).click();

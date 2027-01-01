@@ -6,6 +6,7 @@ import {
   requireAdmin,
 } from '@/lib/auth/guard';
 import { signInAgainReason } from '@/lib/auth/enrollment';
+import { clearGitHubCookies } from '@/lib/auth/keystatic-github';
 import { notifySecurityEvent, requestContext } from '@/lib/auth/notify';
 import { clearSessionCookie } from '@/lib/auth/session';
 import {
@@ -74,11 +75,13 @@ export async function DELETE(req: NextRequest): Promise<NextResponse> {
     after(() => notifySecurityEvent('a passkey was removed', alert));
     // The removal revoked every session, the caller's included (one script in
     // removeCredential). Clearing the cookie sends this browser back to the
-    // login page instead of leaving it a cookie the page gate still accepts.
-    return NextResponse.json(
-      { ok: true },
-      { headers: { ...NO_STORE, 'Set-Cookie': clearSessionCookie() } }
-    );
+    // login page instead of leaving it a cookie the page gate still accepts;
+    // the editor's GitHub sign-in ends with it.
+    const res = NextResponse.json({ ok: true }, { headers: NO_STORE });
+    for (const cookie of [clearSessionCookie(), ...clearGitHubCookies()]) {
+      res.headers.append('Set-Cookie', cookie);
+    }
+    return res;
   } catch (err) {
     if (isRedisUnavailable(err)) return jsonError(503, 'passkeys unavailable');
     return jsonError(503, 'unavailable');

@@ -27,6 +27,7 @@
 // records the task: the real one throws outside a Next request scope.
 import { beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import type {
   AuthenticationResponseJSON,
   RegistrationResponseJSON,
@@ -452,6 +453,88 @@ test('a session minted before a passkey removal is refused after it', async () =
   assert.equal((await listDevices(fresh)).status, 200);
 });
 
+test('a revocation or removal that lands during an enrollment wins: nothing is saved', async (t) => {
+  for (const [name, revoke] of [
+    ['sign-out', () => store.revokeSessions()],
+    ['removal of the last passkey', (id: string) => store.removeCredential(id, true)],
+  ] as const) {
+    fake.reset();
+    const device = newAuthenticator(1);
+    await enroll(device);
+    const session = await sessionFrom(device, 2);
+    const { nonce, challenge } = await started(await registerOptions({ session }));
+
+    const before = await store.countCredentials();
+    // The last read before the save, after the session was accepted.
+    const read = fake.sismember.bind(fake);
+    const paused = t.mock.method(fake, 'sismember', async (key: string, id: string) => {
+      const member = await read(key, id);
+      await revoke(b64u(device.id));
+      return member;
+    });
+    const res = await registerVerify(attest(newAuthenticator(0), challenge), {
+      session,
+      nonce,
+    });
+    paused.mock.restore();
+    assert.equal(res.status, 401, name);
+    assert.ok((await store.countCredentials()) <= before, `${name}: a passkey was saved`);
+    assert.equal(afterTasks.length, 1, `${name}: only the first enrollment is announced`);
+    afterTasks.length = 0;
+  }
+});
+
+test('the enroll token still enrolls when a revocation lands during it', async (t) => {
+  const { nonce, challenge } = await started(await registerOptions({ token: TOKEN }));
+  const read = fake.sismember.bind(fake);
+  t.mock.method(fake, 'sismember', async (key: string, id: string) => {
+    await store.revokeSessions();
+    return read(key, id);
+  });
+  const res = await registerVerify(attest(newAuthenticator(0), challenge), {
+    token: TOKEN,
+    nonce,
+  });
+  assert.equal(res.status, 200);
+  assert.equal(await store.countCredentials(), 1);
+});
+
+// --- one limit on a credential id, from enrollment to removal ----------------------
+
+/** A device whose credential id has `bytes` bytes; WebAuthn allows 1023. */
+const withIdOf = (bytes: number): Authenticator => ({
+  ...newAuthenticator(1),
+  id: new Uint8Array(randomBytes(bytes)),
+});
+
+test('a passkey with the longest id WebAuthn allows signs in and can be removed', async () => {
+  const kept = newAuthenticator(1);
+  const long = withIdOf(1023);
+  await enroll(kept);
+  await enroll(long);
+  const session = await sessionFrom(long, 2);
+  assert.equal((await removeDevice(long, session)).status, 200);
+  assert.equal(await store.getCredential(b64u(long.id)), null);
+});
+
+test('a passkey whose id could not be removed is never saved', async () => {
+  const long = withIdOf(1024);
+  const short = b64u(newAuthenticator(1).id);
+  for (const [name, named] of [
+    ['named as it is', {}],
+    // The posted id is short; the one inside the attestation is what is saved.
+    ['named otherwise', { id: short, rawId: short }],
+  ] as const) {
+    const { nonce, challenge } = await started(await registerOptions({ token: TOKEN }));
+    const res = await registerVerify(
+      { ...attest(long, challenge), ...named },
+      { token: TOKEN, nonce }
+    );
+    assert.equal(res.status, 400, name);
+    assert.equal(await store.countCredentials(), 0, name);
+  }
+});
+
 // Logout must not be a way for anyone who can send an Origin header to end the
 // owner's session: only a current session revokes.
 test('a logout without a current session revokes nothing', async () => {
@@ -471,15 +554,9 @@ test('a logout without a current session revokes nothing', async () => {
   assert.equal((await listDevices(session)).status, 200);
 });
 
-test('a logout whose session standing cannot be read still clears both cookies', async (t) => {
-  const device = newAuthenticator(1);
-  await enroll(device);
-  const session = await sessionFrom(device, 2);
-  t.mock.method(fake, 'get', async () => {
-    throw new Error('redis down');
-  });
-  // In production an unreadable epoch is a 503, not a pass.
-  const out = await withEnv({ NODE_ENV: 'production', VERCEL_ENV: 'production' }, () =>
+/** Sign-out as the admin page sends it in production, where Redis is required. */
+function logoutInProduction(session: string): Promise<Response> {
+  return withEnv({ NODE_ENV: 'production', VERCEL_ENV: 'production' }, () =>
     logoutRoute.POST(
       new NextRequest(`${ADMIN_URL}/api/auth/logout`, {
         method: 'POST',
@@ -493,9 +570,49 @@ test('a logout whose session standing cannot be read still clears both cookies',
       })
     )
   );
-  assert.equal(out.status, 503);
-  assert.equal(setCookies(out).get('ks_session'), '');
-  assert.ok(out.headers.getSetCookie().includes(clearOwnerCookie()));
+}
+
+test('a sign-out that could not revoke keeps the session, so the retry revokes it', async (t) => {
+  // The session's standing cannot be read, or the epoch cannot be written.
+  for (const command of ['get', 'incr'] as const) {
+    fake.reset();
+    const device = newAuthenticator(1);
+    await enroll(device);
+    const session = await sessionFrom(device, 2);
+    const down = t.mock.method(fake, command, async () => {
+      throw new Error('redis down');
+    });
+    const failed = await logoutInProduction(session);
+    down.mock.restore();
+    assert.equal(failed.status, 503, command);
+    assert.equal(setCookies(failed).has('ks_session'), false, command);
+    assert.ok(failed.headers.getSetCookie().includes(clearOwnerCookie()), command);
+
+    const retry = await logoutInProduction(session);
+    assert.equal(retry.status, 200, command);
+    assert.equal(setCookies(retry).get('ks_session'), '', command);
+    assert.equal(await sessionActive(session), false, `${command}: not revoked`);
+  }
+});
+
+test('sign-out and passkey removal end the editor’s GitHub sign-in in this browser', async () => {
+  const kept = newAuthenticator(1);
+  const lost = newAuthenticator(1);
+  await enroll(kept);
+  await enroll(lost);
+  const removed = await removeDevice(lost, await sessionFrom(kept, 2));
+  const out = await logout({ session: await sessionFrom(kept, 3) });
+  for (const [name, res] of [
+    ['removal', removed],
+    ['sign-out', out],
+  ] as const) {
+    assert.equal(res.status, 200, name);
+    for (const cookie of ['keystatic-gh-access-token', 'keystatic-gh-refresh-token']) {
+      const line = setCookieOf(res, cookie) ?? '';
+      assert.match(line, /^[^=]+=; /, `${name}: ${cookie} kept`);
+      assert.match(line, /; Path=\/; Max-Age=0; SameSite=Lax/, `${name}: ${cookie}`);
+    }
+  }
 });
 
 /** The whole Set-Cookie line `res` sent for cookie `name`. */

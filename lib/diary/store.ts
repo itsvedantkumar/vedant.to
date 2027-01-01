@@ -31,8 +31,9 @@
  *   diary:entry-photos hash  entry id → its photo ids, space separated, so
  *                             deleting an entry finds its photos without its key
  *
- * lib/diary/credentials.ts keeps the diary's passkeys in its own keys; LINK_LUA
- * reads its diary:cred-cids (credential hash → id of each current passkey).
+ * lib/diary/credentials.ts keeps the diary's passkeys in its own keys; INIT_LUA,
+ * LINK_LUA and ADD_AGENT_LUA read its diary:cred-cids (credential hash → id of
+ * each current passkey).
  *
  * The server stores when each entry is dated and how long it is, never its
  * text. An agent's request carries the secret that unwraps the data key, so
@@ -204,12 +205,13 @@ return redis.call('HSETNX', KEYS[2], ARGV[1], ARGV[2])
 
 /**
  * Adds an entry under a fresh id: -1 no diary, -2 full, -3 no free instant,
- * -4 a photo is not pending (unknown, expired, or claimed), 0 id taken,
- * 1 added. Instants are unique so the timeline pages exactly by
+ * -4 a photo is not pending (unknown, expired, or claimed), -5 the connection
+ * it is written for (ARGV[8], empty for the owner's own) was turned off,
+ * 0 id taken, 1 added. Instants are unique so the timeline pages exactly by
  * them: when another entry has this instant (two entries "at 7:30 pm"), the
  * entry takes the first free millisecond within ARGV[6] after it; its sealed
  * text and displayed time are unchanged. ARGV[2] is the stored JSON without
- * its closing brace; the script appends the instant it chose. ARGV[8..] are
+ * its closing brace; the script appends the instant it chose. ARGV[9..] are
  * photo ids, each pending since ARGV[7] or later: they are claimed for the
  * entry (their record's `e` set, out of the pending set, listed under the
  * entry). The hash, the timeline, the byte count and the photos change
@@ -218,6 +220,7 @@ return redis.call('HSETNX', KEYS[2], ARGV[1], ARGV[2])
  */
 export const ADD_ENTRY_LUA = `
 if redis.call('EXISTS', KEYS[1]) == 0 then return -1 end
+if ARGV[8] ~= '' and redis.call('HEXISTS', KEYS[8], ARGV[8]) == 0 then return -5 end
 if redis.call('ZCARD', KEYS[3]) >= tonumber(ARGV[4]) then return -2 end
 if tonumber(redis.call('GET', KEYS[4]) or '0') + #ARGV[2] > tonumber(ARGV[5]) then return -2 end
 if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 1 then return 0 end
@@ -233,7 +236,7 @@ if at > want + tonumber(ARGV[6]) then return -3 end
 local pending = '{"v":1,"e":null'
 local photos = {}
 local seen = {}
-for i = 8, #ARGV do
+for i = 9, #ARGV do
   if seen[ARGV[i]] then return -4 end
   seen[ARGV[i]] = true
   local since = redis.call('ZSCORE', KEYS[6], ARGV[i])
@@ -247,12 +250,12 @@ redis.call('HSET', KEYS[2], ARGV[1], value)
 redis.call('ZADD', KEYS[3], at, ARGV[1])
 redis.call('INCRBY', KEYS[4], #value)
 for i, record in ipairs(photos) do
-  local id = ARGV[i + 7]
+  local id = ARGV[i + 8]
   redis.call('HSET', KEYS[5], id, '{"v":1,"e":"' .. ARGV[1] .. '"' .. string.sub(record, #pending + 1))
   redis.call('ZREM', KEYS[6], id)
 end
 if #photos > 0 then
-  redis.call('HSET', KEYS[7], ARGV[1], table.concat(ARGV, ' ', 8))
+  redis.call('HSET', KEYS[7], ARGV[1], table.concat(ARGV, ' ', 9))
 end
 return 1
 `;
@@ -290,6 +293,7 @@ return 1
 /**
  * Stores an uploaded photo's record as pending: -1 no diary, -2 the diary's
  * photo cap would be passed, -3 the connection's daily budget would be,
+ * -4 the connection (ARGV[9], empty for the owner) was turned off,
  * 0 id taken, 1 added. ARGV[2] is the record JSON (`e` null), ARGV[3] the
  * upload ms, ARGV[4] its stored bytes. KEYS[5] is the connection's budget:
  * "<id>:<bytes>" members by upload ms; those at or before ARGV[7] have left
@@ -297,6 +301,7 @@ return 1
  */
 export const ADD_PHOTO_LUA = `
 if redis.call('EXISTS', KEYS[1]) == 0 then return -1 end
+if ARGV[9] ~= '' and redis.call('HEXISTS', KEYS[6], ARGV[9]) == 0 then return -4 end
 local bytes = tonumber(ARGV[4])
 if tonumber(redis.call('GET', KEYS[4]) or '0') + bytes > tonumber(ARGV[5]) then return -2 end
 redis.call('ZREMRANGEBYSCORE', KEYS[5], '-inf', ARGV[7])
@@ -366,9 +371,14 @@ end
 return n
 `;
 
-/** Adds an agent connection: -1 no diary, -2 at the limit, 0 id taken, 1 added. */
+/**
+ * Adds an agent connection, only for a passkey (ARGV[4]) that is still
+ * current, as LINK_LUA does: -3 no such passkey, -1 no diary, -2 at the
+ * limit, 0 id taken, 1 added.
+ */
 export const ADD_AGENT_LUA = `
 if redis.call('EXISTS', KEYS[1]) == 0 then return -1 end
+if redis.call('HEXISTS', KEYS[3], ARGV[4]) == 0 then return -3 end
 if redis.call('HLEN', KEYS[2]) >= tonumber(ARGV[3]) then return -2 end
 return redis.call('HSETNX', KEYS[2], ARGV[1], ARGV[2])
 `;
@@ -497,24 +507,33 @@ export async function linkKey(
 
 /**
  * Stores a sealed entry at instant `a`, or the first free millisecond after
- * it, claiming the pending photos `photos` for it. Refused before Redis sees
- * it when its ciphertext is larger than a read may accept, so one stored
- * entry can never make the diary unreadable.
+ * it, claiming the pending photos `photos` for it. `agent` is the connection
+ * it is written for, left out for the owner's own: 'gone' once that one was
+ * turned off. Refused before Redis sees it when its ciphertext is larger than
+ * a read may accept, so one stored entry can never make the diary unreadable.
  */
 export async function addEntry(
   id: string,
   a: number,
   sealed: Sealed,
-  photos: string[] = []
+  photos: string[] = [],
+  agent = ''
 ): Promise<
-  'added' | 'exists' | 'too-long' | 'busy' | 'full' | 'photo-gone' | 'uninitialized'
+  | 'added'
+  | 'exists'
+  | 'too-long'
+  | 'busy'
+  | 'full'
+  | 'photo-gone'
+  | 'gone'
+  | 'uninitialized'
 > {
   const value: StoredEntry = { v: 1, iv: sealed.iv, ct: sealed.ct, a };
   if (!diaryStoredEntrySchema.safeParse(value).success) return 'too-long';
   const open = JSON.stringify({ v: 1, iv: sealed.iv, ct: sealed.ct }).slice(0, -1);
   const result = await db().eval(
     ADD_ENTRY_LUA,
-    [RECOVERY, ENTRIES, TIMELINE, BYTES, PHOTOS, PHOTO_PENDING, ENTRY_PHOTOS],
+    [RECOVERY, ENTRIES, TIMELINE, BYTES, PHOTOS, PHOTO_PENDING, ENTRY_PHOTOS, AGENTS],
     [
       id,
       open,
@@ -523,6 +542,7 @@ export async function addEntry(
       String(DIARY_BYTES_MAX),
       String(NUDGE_MAX),
       String(Date.now() - PHOTO_PENDING_MS),
+      agent,
       ...photos,
     ]
   );
@@ -531,6 +551,7 @@ export async function addEntry(
   if (result === -2) return 'full';
   if (result === -3) return 'busy';
   if (result === -4) return 'photo-gone';
+  if (result === -5) return 'gone';
   return 'uninitialized';
 }
 
@@ -556,6 +577,7 @@ export async function deleteEntry(id: string): Promise<boolean> {
 /**
  * Records a photo, audio file or video part uploader `agent` (a connection,
  * or OWNER_UPLOADER) uploaded as pending; its bytes go to R2 right after.
+ * 'gone' when that connection was turned off.
  * The record is serialised here, `v` and `e` first and `b` before `k`, as
  * ADD_ENTRY_LUA and DROP_PHOTO_LUA expect; `k` is only written for a video part.
  */
@@ -563,10 +585,10 @@ export async function addPendingPhoto(
   id: string,
   { b, t, w, h, at, k }: Omit<PhotoRecord, 'v' | 'e'>,
   agent: string
-): Promise<'added' | 'exists' | 'full' | 'budget' | 'uninitialized'> {
+): Promise<'added' | 'exists' | 'full' | 'budget' | 'gone' | 'uninitialized'> {
   const result = await db().eval(
     ADD_PHOTO_LUA,
-    [RECOVERY, PHOTOS, PHOTO_PENDING, PHOTO_BYTES, photoBudget(agent)],
+    [RECOVERY, PHOTOS, PHOTO_PENDING, PHOTO_BYTES, photoBudget(agent), AGENTS],
     [
       id,
       JSON.stringify({ v: 1, e: null, b, t, w, h, at, ...(k && { k }) }),
@@ -576,12 +598,14 @@ export async function addPendingPhoto(
       String(PHOTO_AGENT_BYTES_PER_DAY),
       String(at - DAY_MS),
       String(DAY_MS),
+      agent === OWNER_UPLOADER ? '' : agent,
     ]
   );
   if (result === 1) return 'added';
   if (result === 0) return 'exists';
   if (result === -2) return 'full';
   if (result === -3) return 'budget';
+  if (result === -4) return 'gone';
   return 'uninitialized';
 }
 
@@ -904,18 +928,21 @@ export async function allEntries(): Promise<ListedEntry[]> {
   return all.sort((x, y) => x.a - y.a || (x.id < y.id ? -1 : 1));
 }
 
+/** Adds connection `id`, authorised by the passkey with credential hash `cid`. */
 export async function addAgent(
   id: string,
-  record: AgentRecord
-): Promise<'added' | 'exists' | 'full' | 'uninitialized'> {
+  record: AgentRecord,
+  cid: string
+): Promise<'added' | 'exists' | 'full' | 'gone' | 'uninitialized'> {
   const result = await db().eval(
     ADD_AGENT_LUA,
-    [RECOVERY, AGENTS],
-    [id, JSON.stringify(record), String(DIARY_AGENTS_MAX)]
+    [RECOVERY, AGENTS, CRED_CIDS],
+    [id, JSON.stringify(record), String(DIARY_AGENTS_MAX), cid]
   );
   if (result === 1) return 'added';
   if (result === 0) return 'exists';
   if (result === -2) return 'full';
+  if (result === -3) return 'gone';
   return 'uninitialized';
 }
 

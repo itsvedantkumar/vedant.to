@@ -137,10 +137,12 @@ export default function EnrollPage() {
   async function logout() {
     setError('');
     try {
-      await fetch('/api/auth/logout', {
+      const res = await fetch('/api/auth/logout', {
         method: 'POST',
         headers: JSON_HEADERS,
       });
+      if (!res.ok) throw new Error('log out failed, try again.');
+      setState('idle');
       await refresh();
       setCredentials(null);
     } catch (err) {

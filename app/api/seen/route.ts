@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { after, NextRequest, NextResponse } from 'next/server';
 import { OWNER_COOKIE, shouldInitAnalytics } from '@/lib/analytics';
 import { checkContentType } from '@/lib/auth/guard';
 import { consentState } from '@/lib/consent';
@@ -16,7 +16,7 @@ import {
   VISITOR_COOKIE,
 } from '@/lib/visitor-id';
 import { didMax, NOT_A_READER } from '@/lib/visitors/kind.mjs';
-import { readerIp, stampOf } from '@/lib/visitors/stamp';
+import { LABEL_WAIT_MS, readerIp, stampOf } from '@/lib/visitors/stamp';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -67,6 +67,11 @@ async function reportOf(req: NextRequest) {
  * posthog-js stored: a reader who agreed under the consent switch has no `vid`
  * until their next load), never one the body could name. A browser the proxy
  * saw come back (`vr`) has stayed, whatever level the report carries.
+ *
+ * The answer comes after the write, because the page script sends its next
+ * report then. Once a claimed address is looked up, it comes a fixed time
+ * later instead, the longest the labels may take: the sender learns nothing
+ * of an address it only names, and its reports still go in order.
  */
 export async function POST(req: NextRequest): Promise<NextResponse> {
   if (!fromThisSite(req) || !checkContentType(req)) return quiet();
@@ -106,20 +111,31 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     body.did ?? ''
   );
   const ips = body.ips ?? [];
-  const stamp = await stampOf({
-    headers: req.headers,
-    ownerMark: req.cookies.get(OWNER_COOKIE)?.value,
-    did,
-    realIps: ips,
-  });
-  await captureVisitorReport({
-    id,
-    host: req.nextUrl.host,
-    headers: req.headers,
-    did,
-    ips,
-    stamp,
-  });
+  const claims = Promise.withResolvers<true>();
+  const write = async () => {
+    const stamp = await stampOf({
+      headers: req.headers,
+      ownerMark: req.cookies.get(OWNER_COOKIE)?.value,
+      did,
+      realIps: ips,
+      onClaims: () => claims.resolve(true),
+    });
+    await captureVisitorReport({
+      id,
+      host: req.nextUrl.host,
+      headers: req.headers,
+      did,
+      ips,
+      stamp,
+    });
+  };
+  const written = write();
+  if (await Promise.race([claims.promise, written])) {
+    after(written);
+    const hold = Promise.withResolvers<void>();
+    setTimeout(hold.resolve, LABEL_WAIT_MS);
+    await hold.promise;
+  }
   const res = quiet();
   res.headers.append('Set-Cookie', didCookie(did || '0', hostname));
   return res;

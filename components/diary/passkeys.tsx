@@ -120,9 +120,12 @@ async function linkPasskey(
 
 export function PasskeysSection({
   holder,
+  onRemoved,
   onExpired,
 }: {
   holder: KeyHolder;
+  /** A passkey was removed: list the agents again, as it may have connected one. */
+  onRemoved: () => void;
   onExpired: () => void;
 }) {
   const [listing, setListing] = useState<Listing>({ kind: 'loading' });
@@ -207,6 +210,7 @@ export function PasskeysSection({
               now={listing.now}
               holder={holder}
               onChanged={reload}
+              onRemoved={onRemoved}
               onExpired={onExpired}
             />
           ))}
@@ -251,12 +255,14 @@ function PasskeyRow({
   now,
   holder,
   onChanged,
+  onRemoved,
   onExpired,
 }: {
   passkey: Passkey;
   now: number;
   holder: KeyHolder;
   onChanged: () => void;
+  onRemoved: () => void;
   onExpired: () => void;
 }) {
   const [state, setState] = useState<RowState>({ kind: 'idle' });
@@ -290,6 +296,7 @@ function PasskeyRow({
       }
       if (res.ok || res.status === 404) {
         onChanged();
+        onRemoved();
         return;
       }
       const refused = typeof error === 'string' ? REMOVE_REFUSED[error] : undefined;
@@ -388,7 +395,8 @@ function PasskeyRow({
         >
           <span>
             remove it? it stops opening the diary at once. a device still open with it
-            locks the next time it&apos;s opened or talks to the diary.
+            locks the next time it&apos;s opened or talks to the diary. agent links stay
+            on until you turn them off.
           </span>
           <span className="flex items-baseline gap-x-4">
             <button

@@ -313,6 +313,20 @@ export class FakeRedis {
       if (epoch) await this.incr(epoch);
       return 1;
     }
+    if (key.startsWith('ks:wa:cred:') && keys.length > 2) {
+      // SAVE_CREDENTIAL_LUA: -1 session revoked, 0 a session's first, 1 saved.
+      const [, set, ctr, susp, epoch] = keys;
+      const [id, record, counter, sessionEpoch] = args;
+      if (sessionEpoch !== '') {
+        if ((this.strings.get(epoch) ?? '0') !== sessionEpoch) return -1;
+        if (!this.sets.get(set)?.size) return 0;
+      }
+      this.strings.set(key, record);
+      this.strings.set(ctr, counter);
+      this.strings.delete(susp);
+      this.sets.set(set, (this.sets.get(set) ?? new Set<string>()).add(id));
+      return 1;
+    }
     if (key.startsWith('ks:wa:cred:')) {
       // UPDATE_CREDENTIAL_LUA: 0 not in the set, 1 written.
       if (!this.sets.get(keys[1])?.has(args[0])) return 0;
@@ -364,9 +378,10 @@ export class FakeRedis {
         return 1;
       }
       case diary.ADD_ENTRY_LUA: {
-        const [id, open, a, max, bytesMax, nudge, since, ...photoIds] = args;
-        const [, , , , photosKey, pendingKey, entryPhotosKey] = keys;
+        const [id, open, a, max, bytesMax, nudge, since, agent, ...photoIds] = args;
+        const [, , , , photosKey, pendingKey, entryPhotosKey, agentsKey] = keys;
         if (!diaryExists()) return -1;
+        if (agent !== '' && !this.hashes.get(agentsKey)?.has(agent)) return -5;
         const timeline = this.zsets.get(keys[2]) ?? new Map<string, number>();
         if (timeline.size >= Number(max)) return -2;
         const bytes = Number(this.strings.get(keys[3]) ?? 0);
@@ -435,9 +450,10 @@ export class FakeRedis {
         return 1;
       }
       case diary.ADD_PHOTO_LUA: {
-        const [id, record, at, size, max, budgetMax, windowStart] = args;
-        const [, photosKey, pendingKey, bytesKey, budgetKey] = keys;
+        const [id, record, at, size, max, budgetMax, windowStart, , agent] = args;
+        const [, photosKey, pendingKey, bytesKey, budgetKey, agentsKey] = keys;
         if (!diaryExists()) return -1;
+        if (agent !== '' && !this.hashes.get(agentsKey)?.has(agent)) return -4;
         const bytes = Number(this.strings.get(bytesKey) ?? 0);
         if (bytes + Number(size) > Number(max)) return -2;
         const budget = this.zsets.get(budgetKey) ?? new Map<string, number>();
@@ -499,8 +515,9 @@ export class FakeRedis {
         return n;
       }
       case diary.ADD_AGENT_LUA: {
-        const [id, record, max] = args;
+        const [id, record, max, cid] = args;
         if (!diaryExists()) return -1;
+        if (!this.hashes.get(keys[2])?.has(cid)) return -3;
         const agents = this.hash(keys[1]);
         if (agents.size >= Number(max)) return -2;
         if (agents.has(id)) return 0;

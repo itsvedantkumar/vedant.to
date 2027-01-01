@@ -8,6 +8,7 @@ import {
   CONSENT_EVENT,
   consentCookie,
   consentState,
+  needsUnaskedMark,
   pageConsentState,
   whenConsented,
 } from '@/lib/consent';
@@ -129,9 +130,11 @@ function page(initial: string, { refused = false } = {}) {
 
 test('analytics start at once for a counted reader and never for one who said no', () => {
   for (const [cookie, runs] of [
-    // The proxy counted this reader: it set the visitor id and asked nothing.
-    [`vid=${VID}`, 1],
-    [`a=1; vid=${VID}; b=2`, 1],
+    // The proxy counted this reader on this visit without asking.
+    ['consent=unasked', 1],
+    [`a=1; vid=${VID}; consent=unasked`, 1],
+    // An id lasts 400 days: it may predate the switch, or a no that expired.
+    [`vid=${VID}`, 0],
     ['consent=yes', 1],
     [`consent=yes; vid=${VID}`, 1],
     ['consent=no', 0],
@@ -147,8 +150,8 @@ test('analytics start at once for a counted reader and never for one who said no
   }
 });
 
-// Under `eu` the page script starts only on what the proxy left: a visitor id
-// (the reader was counted) or a yes. A load the proxy never saw left neither,
+// Under `eu` the page script starts only on what the proxy left: its word that
+// the reader need not be asked, or a yes. A load the proxy never saw left neither,
 // and the reader may be one the proxy would have asked.
 for (const [name, cookie, refused] of [
   // Chrome's speculation rules prerender the page: `sec-purpose: prefetch;prerender`.
@@ -176,14 +179,20 @@ for (const [name, cookie, refused] of [
   });
 }
 
-test('eu: a malformed visitor id counts for nothing', () => {
-  for (const cookie of ['vid=', 'vid=x', `vid=${VID.toUpperCase()}`, `xvid=${VID}`]) {
-    assert.notEqual(
-      pageConsentState({ mode: 'eu', cookieHeader: cookie }),
-      'collect',
-      cookie
-    );
+test('eu: the unasked mark is the proxy’s to renew: another country asks again', () => {
+  const cookieHeader = consentCookie('unasked', 'example.com').split(';')[0];
+  assert.equal(consentState({ mode: 'eu', country: 'IN', cookieHeader }), 'collect');
+  assert.equal(consentState({ mode: 'eu', country: 'DE', cookieHeader }), 'ask');
+  assert.equal(
+    consentCookie('unasked', 'example.com'),
+    'consent=unasked; Path=/; SameSite=Lax; Secure'
+  );
+  // Set once a session, and never over an answer.
+  assert.equal(needsUnaskedMark({ mode: 'eu', cookieHeader: `vid=${VID}` }), true);
+  for (const answered of [cookieHeader, 'consent=yes']) {
+    assert.equal(needsUnaskedMark({ mode: 'eu', cookieHeader: answered }), false);
   }
+  assert.equal(needsUnaskedMark({ mode: 'off', cookieHeader: '' }), false);
 });
 
 test('off, unset or any other value never gates the page script', () => {

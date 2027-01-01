@@ -14,8 +14,8 @@
 // collected too. Under the consent switch
 // (lib/consent.ts), a reader asked first gets nothing (no PostHog, facts,
 // fingerprint, reports or id copies) until they agree in the banner, a reader
-// who said no never does, and a load the proxy did not handle (no visitor id,
-// no answer) is not counted.
+// who said no never does, and a load the proxy did not handle (no answer, and
+// no word from it that none is needed) is not counted.
 // The person is the server's visitor id (the `vid` cookie proxy.ts sets,
 // lib/visitor-id.ts), so the script's events and the server's page views share it.
 // Copies of the id live in localStorage, IndexedDB and Cache Storage

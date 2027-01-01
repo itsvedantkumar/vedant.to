@@ -73,7 +73,13 @@ The enroll token never needs a sign-in, so recovery does not depend on one.
 The last-passkey rule is enforced inside one atomic Redis script (`removeCredential` in
 `lib/webauthn/store.ts`), so two concurrent deletes cannot empty the set between them.
 `/register/options` and `/register/verify` both re-check the enrollment rule; the second
-request's verdict does not rely on the first.
+request's verdict does not rely on the first. The save checks it once more in its own atomic
+script (`saveCredential`): a session's passkey is stored only while that session's epoch is
+still current and another passkey exists, so a sign-out or removal during an enrollment wins.
+The enroll token skips both conditions.
+
+Enrollment, sign-in and removal share one limit on a credential id (`credentialId` in
+`lib/validation.ts`, WebAuthn's own 1023 bytes), so every stored passkey can be removed.
 
 `/api/auth/status` reports whether passkeys are available, how many are enrolled, whether a
 session is active and whether that session may enroll right now. It never says whether a token is set.
@@ -86,6 +92,7 @@ session is active and whether that session may enroll right now. It never says w
 | `lib/auth/session.ts`                  | Stateless HMAC-SHA256 `ks_session` cookie. Rejects any method but passkey. |
 | `lib/auth/guard.ts`                    | `requireAdmin`, `checkOrigin`, `checkContentType`, token metering.         |
 | `lib/auth/enrollment.ts`               | `enrollmentBlockedReason`, `signInAgainReason`.                            |
+| `lib/auth/keystatic-github.ts`         | Binds the editor's GitHub sign-in to the browser; ends it at sign-out.     |
 | `lib/auth/next-param.ts`               | `safeNext` open-redirect guard for `?next=`.                               |
 | `lib/auth/notify.ts`                   | Best-effort email alerts on credential changes.                            |
 | `lib/ratelimit.ts`                     | `makeRatelimit`, `limitStrict` for a secret's bucket, `takeDailySlot`.     |
@@ -111,12 +118,23 @@ and its last write goes through only while the passkey is still enrolled, so a r
 login wins. The diary's setup code carries the epoch too and ends with the session that made it. `requireAdmin`, and so `/api/keystatic` and every passkey route, refuses
 a cookie from any other epoch; in production an unreadable epoch (no Redis, error, 2 s timeout)
 answers 503, while local dev without Upstash skips the check. Logout revokes only for a current
-session, so nobody without the session can log the owner out. `proxy.ts` stays Redis-free, so
+session, so nobody without the session can log the owner out. When the revocation fails it
+answers 503 and leaves the session cookie, so signing out again can finish the job; both
+sign-out buttons show the failure. `proxy.ts` stays Redis-free, so
 the Keystatic page checks the session itself on load: a revoked cookie gets the login page, and
 every `/api/keystatic` call, the GitHub token refresh included, is refused. Not covered: an
 editor already open changes screens without a server request, so it keeps working until a
-reload; and the GitHub access token Keystatic keeps in a browser cookie talks to GitHub
-directly and lives until GitHub expires it.
+reload. Sign-out and a passkey removal also expire the GitHub cookies Keystatic keeps
+(`keystatic-gh-access-token`, `keystatic-gh-refresh-token`) in the browser that asked. The token
+itself is not revoked at GitHub: a copy held elsewhere lives until GitHub expires it, or until
+the app's authorization is revoked in the GitHub account's settings.
+
+**The editor's GitHub sign-in ends only where it started.** Keystatic takes an OAuth callback
+without a `state`, so `lib/auth/keystatic-github.ts` adds one to every sign-in that lacks it,
+in the same HttpOnly `ks-<state>` cookie Keystatic uses for the others. A callback with a code
+but without its cookie never uses the code and goes to `/keystatic`, where a signed-out editor
+starts a new sign-in. The return from installing the GitHub App (`state=close`) only closes its
+tab: the editor keeps the sign-in it has.
 
 **`SameSite=Lax`, not `Strict`.** Keystatic's GitHub OAuth callback arrives as a top-level
 cross-site GET. `Strict` would drop the cookie and 401 the handoff.

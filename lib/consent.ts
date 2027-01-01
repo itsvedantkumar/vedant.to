@@ -1,11 +1,11 @@
 // The consent switch, NEXT_PUBLIC_ANALYTICS_CONSENT: `off` (unset, and any
 // value but `eu`) counts every reader as before; `eu` asks readers in the EU,
 // the EEA, Britain and Switzerland first. proxy.ts decides by the reader's
-// country and sets `consent=ask` for those it must ask; the page script
-// (instrumentation-client.ts) never knows the country and reads that cookie
-// instead (pageConsentState); the banner (components/consent-banner.tsx)
-// stores the answer. Imports only lib/visitor-id: the page script loads this too.
-import { visitorBootstrap } from '@/lib/visitor-id';
+// country and sets `consent=ask` for those it must ask, `consent=unasked` for
+// those it need not; the page script (instrumentation-client.ts) never knows
+// the country and reads that cookie instead (pageConsentState); the banner
+// (components/consent-banner.tsx) stores the answer. Imports nothing: the page
+// script loads this too.
 
 export const CONSENT_COOKIE = 'consent';
 
@@ -19,7 +19,8 @@ export const CONSENT_EVENT = 'consent:answered';
  */
 export type ConsentState = 'collect' | 'ask' | 'declined' | 'unknown';
 
-export type ConsentAnswer = 'ask' | 'yes' | 'no';
+/** What the `consent` cookie holds: the reader's answer, or the proxy's own word. */
+export type ConsentAnswer = 'ask' | 'unasked' | 'yes' | 'no';
 
 /**
  * Where the GDPR or its British and Swiss counterparts apply: the EU members,
@@ -34,9 +35,10 @@ const ASKED = new Set(
   )
 );
 
-/** How long each answer is kept: `ask` for the session, a yes 400 days, a no 180. */
+/** How long each is kept: the proxy's `ask` and `unasked` for the session, a yes 400 days, a no 180. */
 const KEPT: Record<ConsentAnswer, string> = {
   ask: '',
+  unasked: '',
   yes: '; Max-Age=34560000',
   no: '; Max-Age=15552000',
 };
@@ -48,7 +50,7 @@ function answerIn(cookieHeader: string): ConsentAnswer | null {
     .split(/;\s*/)
     .find((entry) => entry.startsWith(prefix))
     ?.slice(prefix.length);
-  return raw === 'ask' || raw === 'yes' || raw === 'no' ? raw : null;
+  return raw === 'ask' || raw === 'unasked' || raw === 'yes' || raw === 'no' ? raw : null;
 }
 
 /**
@@ -71,12 +73,25 @@ export function consentState(opts: {
 }
 
 /**
+ * Whether the proxy, counting a reader under `eu`, has yet to say so to the
+ * page script, which knows no country: `consent=unasked`, for the session. The
+ * proxy itself decides by the country again on every load.
+ */
+export function needsUnaskedMark(opts: {
+  mode: string | undefined;
+  cookieHeader: string;
+}): boolean {
+  return opts.mode === 'eu' && answerIn(opts.cookieHeader) === null;
+}
+
+/**
  * Whether the page script counts this reader, from `document.cookie` alone.
- * Under `eu` it counts only on what the proxy left: a yes, or a visitor id
- * with no question pending (the proxy counted the reader and set it). A load
- * the proxy never handled (a prerender or prefetch, a landing on an untracked
- * path followed by in-app navigation, a browser that keeps no cookies) left
- * neither, and its reader may be one the proxy would ask: `unknown`.
+ * Under `eu` it counts only on a yes or on the proxy's `unasked`, never on a
+ * visitor id: that lasts 400 days, so it may predate the switch, come from
+ * another country or outlive a no. A load the proxy never handled (a prerender
+ * or prefetch, a landing on an untracked path followed by in-app navigation, a
+ * browser that keeps no cookies) left neither, and its reader may be one the
+ * proxy would ask: `unknown`.
  */
 export function pageConsentState(opts: {
   mode: string | undefined;
@@ -84,10 +99,9 @@ export function pageConsentState(opts: {
 }): ConsentState {
   if (opts.mode !== 'eu') return 'collect';
   const answer = answerIn(opts.cookieHeader);
-  if (answer === 'yes') return 'collect';
+  if (answer === 'yes' || answer === 'unasked') return 'collect';
   if (answer === 'no') return 'declined';
-  if (answer === 'ask') return 'ask';
-  return visitorBootstrap(opts.cookieHeader) ? 'collect' : 'unknown';
+  return answer ?? 'unknown';
 }
 
 /**

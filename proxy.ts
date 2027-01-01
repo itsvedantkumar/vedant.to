@@ -7,7 +7,7 @@ import {
   ownerCookie,
   shouldInitAnalytics,
 } from '@/lib/analytics';
-import { consentCookie, consentState } from '@/lib/consent';
+import { consentCookie, consentState, needsUnaskedMark } from '@/lib/consent';
 import { sessionStanding } from '@/lib/auth/guard';
 import {
   SESSION_COOKIE,
@@ -394,7 +394,8 @@ function hostnameOf(req: NextRequest): string {
  * view goes to PostHog after the response, so a reader whose browser blocks
  * the script is still counted. A reader the consent switch (lib/consent.ts)
  * must ask first, or who said no, gets neither: only the `consent=ask` cookie
- * the page script shows the banner by, until they answer.
+ * the page script shows the banner by, until they answer. One it need not ask
+ * gets `consent=unasked`, which lets the page script start.
  *
  * What the reader did goes with the page view: a return visit (a valid id
  * came in) counts as staying, and the `vd` level the page script last
@@ -405,10 +406,12 @@ function hostnameOf(req: NextRequest): string {
  */
 function visit(req: NextRequest, event: NextFetchEvent): NextResponse {
   const hostname = hostnameOf(req);
+  const mode = process.env.NEXT_PUBLIC_ANALYTICS_CONSENT;
+  const cookieHeader = req.headers.get('cookie') ?? '';
   const consent = consentState({
-    mode: process.env.NEXT_PUBLIC_ANALYTICS_CONSENT,
+    mode,
     country: req.headers.get('x-vercel-ip-country'),
-    cookieHeader: req.headers.get('cookie') ?? '',
+    cookieHeader,
   });
   if (consent !== 'collect') {
     const res = NextResponse.next();
@@ -418,13 +421,14 @@ function visit(req: NextRequest, event: NextFetchEvent): NextResponse {
   }
   const own = req.cookies.get(VISITOR_COOKIE)?.value;
   const firstLoad = !isVisitorId(own);
-  const id = firstLoad
-    ? (adoptedId(req.headers.get('cookie') ?? '') ?? newVisitorId())
-    : own;
+  const id = firstLoad ? (adoptedId(cookieHeader) ?? newVisitorId()) : own;
   const reported = didOf(req.cookies.get(DID_COOKIE)?.value);
   const did = reported === 'c' ? 'c' : !firstLoad || reported === 's' ? 's' : '';
   const res = NextResponse.next();
   res.headers.append('Set-Cookie', visitorCookie(id, hostname));
+  if (needsUnaskedMark({ mode, cookieHeader })) {
+    res.headers.append('Set-Cookie', consentCookie('unasked', hostname));
+  }
   // Raised only where the script has reported; `did` is never below it.
   if (reported !== null && did !== reported) {
     res.headers.append('Set-Cookie', didCookie(did || '0', hostname));
@@ -474,13 +478,17 @@ function canonical(req: NextRequest): NextResponse | null {
   return res;
 }
 
-/** `pathname` with only unreserved escapes decoded and dot segments resolved. */
+/**
+ * `pathname` with only unreserved escapes decoded, dot segments resolved and
+ * one leading slash: Next cuts the origin off a same-host Location, and a path
+ * that starts with two slashes would then name another host.
+ */
 function canonicalPath(pathname: string): string {
   const spelled = pathname.replace(/%[0-9A-Fa-f]{2}/g, (escape) => {
     const char = String.fromCharCode(parseInt(escape.slice(1), 16));
     return /[A-Za-z0-9._~-]/.test(char) ? char : escape;
   });
-  return new URL(`http://h${spelled}`).pathname;
+  return new URL(`http://h${spelled}`).pathname.replace(/^\/{2,}/, '/');
 }
 
 /**

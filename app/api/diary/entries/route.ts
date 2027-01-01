@@ -46,6 +46,8 @@ const REFUSED = {
   full: [409, 'diary full'],
   busy: [409, 'busy'],
   'too-long': [413, 'too large'],
+  // Only for an agent's connection, which this route never names.
+  gone: [404, 'not found'],
   uninitialized: [409, 'not set up'],
 } as const;
 

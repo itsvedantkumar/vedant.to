@@ -16,7 +16,11 @@ import {
 } from '@/lib/diary/guard';
 import { DIARY_CHALLENGE_COOKIE, clearDiaryChallengeCookie } from '@/lib/diary/session';
 import { limitByIP, makeRatelimit } from '@/lib/ratelimit';
-import { diaryEnrollVerifyBodySchema, parseJson } from '@/lib/validation';
+import {
+  diaryCredentialRecordSchema,
+  diaryEnrollVerifyBodySchema,
+  parseJson,
+} from '@/lib/validation';
 import { getDiaryRelyingParty } from '@/lib/webauthn/config';
 import { burnChallenge } from '@/lib/webauthn/store';
 
@@ -32,7 +36,8 @@ const ratelimit = makeRatelimit('diary-enroll-verify', 30, '10 m');
  * Finishes adding a diary passkey. Authorised again here, not only at
  * /options. A passkey that cannot make PRF outputs is refused before
  * anything is saved or the setup code is used, so the owner can try again
- * and save it where PRF works. The setup code is used up atomically only
+ * and save it where PRF works; so is one whose record the store could not
+ * read back. The setup code is used up atomically only
  * once the registration is proven. Mints no session: the page unlocks with
  * the new passkey next.
  */
@@ -93,26 +98,26 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     if (response.clientExtensionResults.prf?.enabled !== true) {
       return answer({ error: 'no prf' }, 400);
     }
+    const { credential, credentialDeviceType, credentialBackedUp } =
+      verification.registrationInfo;
+    const record = diaryCredentialRecordSchema.safeParse({
+      id: credential.id,
+      publicKey: bytesToB64Url(credential.publicKey),
+      counter: credential.counter,
+      transports: credential.transports ?? response.response.transports,
+      deviceType: credentialDeviceType,
+      backedUp: credentialBackedUp,
+      label: deviceLabel(req.headers.get('user-agent')),
+      createdAt: Date.now(),
+      prf: true,
+    });
+    if (!record.success) return answer({ error: FAILED }, 400);
     if (setup !== undefined && !(await burnSetupCode(setup))) {
       return answer({ error: 'setup code expired' }, 401);
     }
-
-    const { credential, credentialDeviceType, credentialBackedUp } =
-      verification.registrationInfo;
-    const saved = await saveDiaryCredential(
-      {
-        id: credential.id,
-        publicKey: bytesToB64Url(credential.publicKey),
-        counter: credential.counter,
-        transports: credential.transports ?? response.response.transports,
-        deviceType: credentialDeviceType,
-        backedUp: credentialBackedUp,
-        label: deviceLabel(req.headers.get('user-agent')),
-        createdAt: Date.now(),
-        prf: true,
-      },
-      { first: auth.via === 'setup' }
-    );
+    const saved = await saveDiaryCredential(record.data, {
+      first: auth.via === 'setup',
+    });
     if (saved === 'saved') return answer({ ok: true, id: credential.id }, 201);
     const error =
       saved === 'exists'

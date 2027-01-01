@@ -423,7 +423,7 @@ export async function savePhoto<
   agent: string
 ): Promise<
   | { ok: true; ref: { id: string; t: T; w: number; h: number } }
-  | { ok: false; why: 'full' | 'budget' | 'uninitialized' | 'storage' }
+  | { ok: false; why: 'full' | 'budget' | 'gone' | 'uninitialized' | 'storage' }
 > {
   const id = newEntryId();
   const aad =
@@ -444,9 +444,10 @@ export async function savePhoto<
  * purged (so they stop counting toward the cap; a cleanup that fails is
  * logged and left for the next save or the nightly backup, never in the way
  * of this one), then its record (which enforces the diary's cap and the
- * uploader's daily budget, and refuses a taken id before anything is
- * written, so a stored object is never overwritten), then its bytes. A file
- * no entry claims within the hour is purged later, bytes and all.
+ * uploader's daily budget, and refuses a connection turned off meanwhile, and
+ * a taken id before anything is written, so a stored object is never
+ * overwritten), then its bytes. A file no entry claims within the hour is
+ * purged later, bytes and all.
  *
  * When the R2 write fails the answer is `storage`: the record is dropped
  * (dropPendingPhoto: pending entry, byte count and budget go with it), then
@@ -468,7 +469,10 @@ export async function storeSealed(
   agent: string
 ): Promise<
   | { ok: true }
-  | { ok: false; why: 'exists' | 'full' | 'budget' | 'uninitialized' | 'storage' }
+  | {
+      ok: false;
+      why: 'exists' | 'full' | 'budget' | 'gone' | 'uninitialized' | 'storage';
+    }
 > {
   const now = Date.now();
   const cleanup = await purgeStalePhotos(storage, now, PURGE_ON_SAVE, {
@@ -536,7 +540,10 @@ export async function reserveSealed(
   now = new Date()
 ): Promise<
   | { ok: true; url: string }
-  | { ok: false; why: 'exists' | 'full' | 'budget' | 'uninitialized' | 'storage' }
+  | {
+      ok: false;
+      why: 'exists' | 'full' | 'budget' | 'gone' | 'uninitialized' | 'storage';
+    }
 > {
   const { signer } = storage;
   // Before anything is written: with no way to sign, there is nothing to undo.

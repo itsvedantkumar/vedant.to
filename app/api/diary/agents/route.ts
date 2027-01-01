@@ -51,7 +51,9 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
 /**
  * Connects an agent. The browser made the link's secret, wrapped the data key
  * under it and sends only the secret's hash and that wrap; the secret itself
- * never reaches the server until an agent uses the link.
+ * never reaches the server until an agent uses the link. The store checks in
+ * the same script that the passkey is still current, so a removal racing this
+ * request connects nothing.
  */
 export async function POST(req: NextRequest): Promise<NextResponse> {
   const auth = await requireDiaryAccess(req, { body: DIARY_BODY_MAX, manage: true });
@@ -66,14 +68,20 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
   const { id, hash, wrap, label, tz } = parsed.data;
   try {
-    const result = await addAgent(id, { v: 1, hash, wrap, label, tz, at: Date.now() });
+    const result = await addAgent(
+      id,
+      { v: 1, hash, wrap, label, tz, at: Date.now() },
+      auth.session.cid
+    );
     if (result === 'added') return diaryJson({ ok: true }, 201, auth.refresh);
     const error =
       result === 'exists'
         ? 'already exists'
         : result === 'full'
           ? 'too many agents'
-          : 'not set up';
+          : result === 'gone'
+            ? 'no such passkey'
+            : 'not set up';
     return diaryJson({ error }, 409, auth.refresh);
   } catch (err) {
     return diaryUnavailable(err);

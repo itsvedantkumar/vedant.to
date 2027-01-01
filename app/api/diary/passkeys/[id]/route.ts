@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { FRESH_UNLOCK_SEC, removeDiaryCredential } from '@/lib/diary/credentials';
 import { credentialHash } from '@/lib/diary/crypto.mjs';
 import { diaryJson, diaryUnavailable, requireDiaryAccess } from '@/lib/diary/guard';
-import { diaryCredentialIdSchema, parseInput } from '@/lib/validation';
+import { credentialId, parseInput } from '@/lib/validation';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -23,7 +23,7 @@ export async function DELETE(
 ): Promise<NextResponse> {
   const auth = await requireDiaryAccess(req, { manage: true });
   if (!auth.ok) return auth.response;
-  const id = parseInput((await params).id, diaryCredentialIdSchema, {
+  const id = parseInput((await params).id, credentialId, {
     includeIssues: false,
   });
   if (!id.ok) return id.response;

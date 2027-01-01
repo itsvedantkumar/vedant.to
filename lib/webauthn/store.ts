@@ -126,22 +126,50 @@ export async function listCredentials(): Promise<StoredCredential[]> {
 }
 
 /**
- * One transaction: verify trusts the record alone, so a failure part-way would
- * leave a credential that logs in but is missing from the index, where the UI
- * cannot show, count or delete it.
+ * Save a credential, all of it or nothing, in one atomic script.
+ *
+ * ARGV[4] is the epoch of the session that authorised the enrollment, empty
+ * for the enroll token. A session saves only while its epoch is still the
+ * current one and a passkey exists, checked here because a revocation or a
+ * removal may land after the route's own checks. ARGV[2] is the whole record,
+ * so cjson never touches it (see ctrKey).
  *
  * The counter key is seeded with the record and any suspension is cleared, so a
  * re-enrolled credential id never inherits a stale counter or a clone-suspect
  * flag from whatever used that id before.
+ *
+ * Returns 1 saved, 0 refused as a session's first credential, -1 session revoked.
  */
-export async function saveCredential(cred: StoredCredential): Promise<void> {
-  await db()
-    .multi()
-    .set(credKey(cred.id), cred)
-    .set(ctrKey(cred.id), cred.counter)
-    .del(suspKey(cred.id))
-    .sadd(CREDS_SET, cred.id)
-    .exec();
+const SAVE_CREDENTIAL_LUA = `
+if ARGV[4] ~= '' then
+  if (redis.call('GET', KEYS[5]) or '0') ~= ARGV[4] then return -1 end
+  if redis.call('SCARD', KEYS[2]) == 0 then return 0 end
+end
+redis.call('SET', KEYS[1], ARGV[2])
+redis.call('SET', KEYS[3], ARGV[3])
+redis.call('DEL', KEYS[4])
+redis.call('SADD', KEYS[2], ARGV[1])
+return 1
+`;
+
+/** `sessionEpoch`: the authorising session's epoch, or null for the enroll token. */
+export async function saveCredential(
+  cred: StoredCredential,
+  sessionEpoch: number | null
+): Promise<'saved' | 'first' | 'revoked'> {
+  const result = await db().eval(
+    SAVE_CREDENTIAL_LUA,
+    [credKey(cred.id), CREDS_SET, ctrKey(cred.id), suspKey(cred.id), SESSION_EPOCH],
+    [
+      cred.id,
+      JSON.stringify(cred),
+      String(cred.counter),
+      sessionEpoch === null ? '' : String(sessionEpoch),
+    ]
+  );
+  if (result === 1) return 'saved';
+  if (result === 0) return 'first';
+  return 'revoked';
 }
 
 /**

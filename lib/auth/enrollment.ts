@@ -25,6 +25,9 @@ export function signInAgainReason(
 
 export type EnrollmentAuth = Pick<AdminGranted, 'via'>;
 
+export const FIRST_PASSKEY_NEEDS_TOKEN =
+  'the first passkey can only be enrolled with KEYSTATIC_ENROLL_TOKEN';
+
 /**
  * Who may add a new passkey. Pure policy, no I/O — kept in its own module so it
  * stays directly testable.
@@ -44,5 +47,5 @@ export function enrollmentBlockedReason(
 ): string | null {
   if (auth.via === 'token') return null;
   if (existingCredentials > 0) return null;
-  return 'the first passkey can only be enrolled with KEYSTATIC_ENROLL_TOKEN';
+  return FIRST_PASSKEY_NEEDS_TOKEN;
 }

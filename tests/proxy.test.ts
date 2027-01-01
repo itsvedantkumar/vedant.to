@@ -834,6 +834,23 @@ test('admin host: encoded and dot-segment paths go to their canonical, gated spe
   assert.equal(there.status, 401);
 });
 
+test('a canonical spelling never starts with two slashes', async () => {
+  // Next sends a same-host Location without its origin, so a path that starts
+  // with two slashes would name another host.
+  const tail = 'other.example/x%2F..%2F..%2F..%2F..%2F%64ashboard';
+  for (const path of [`//${tail}`, `///${tail}`, `/.//${tail}`, `/a/..//${tail}`]) {
+    for (const send of [
+      () => inProduction(() => proxy(onAdmin(path, NAVIGATE))),
+      () => proxy(request(path, NAVIGATE)),
+    ]) {
+      const res = await send();
+      assert.equal(res.status, 308, path);
+      const to = new URL(res.headers.get('location') ?? '');
+      assert.equal(to.pathname, `/${tail.replace('%64', 'd')}`, path);
+    }
+  }
+});
+
 test('admin host: Keystatic’s own encoded separators reach the editor unchanged', async () => {
   const cookie = await signSession({ m: 'passkey', cid: 'abc' }, SECRET);
   const path = '/keystatic/branch/feat%2Fx/collection/quotes/item/a%2Cb';
@@ -1284,6 +1301,11 @@ test('consent on: a reader who agreed, or one outside Europe, is counted as befo
     tracked(() => proxy(onSite('/', { ...PAGE, 'x-vercel-ip-country': 'IN' })))
   );
   assert.match(siteCookieId(fromIN), UUID);
+  // The page script counts on this mark, never on the id alone.
+  const marks = (res: Response) =>
+    res.headers.getSetCookie().filter((c) => c.startsWith('consent='));
+  assert.deepEqual(marks(fromIN), ['consent=unasked; Path=/; SameSite=Lax; Secure']);
+  assert.deepEqual(marks(agreed), []);
   await settled();
   assert.equal(sent.length, 2);
 });

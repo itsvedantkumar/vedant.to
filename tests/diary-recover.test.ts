@@ -341,6 +341,30 @@ test('an unreadable entry is listed by id and the rest are still written', async
   assert.match(files['2026-12-11.md'], /## 7:42 am/);
 });
 
+test('nothing in an export reaches the terminal but ids and printable text', async (t) => {
+  const { exportObj, privateJwk } = await makeDiary();
+  const { id: _, ...sealed } = exportObj.entries[0];
+  const planted = {
+    ...exportObj,
+    entries: [...exportObj.entries, { ...sealed, id: '\u001b[2J\u001b]0;x\u0007' }],
+  };
+  const { exportPath, outDir } = await setup(t, planted);
+  const run = runCli([exportPath, outDir, '--tz', KOLKATA], privateJwk);
+  assert.equal(run.status, 1);
+  assert.match(run.stdout, /recovered 4 entries/);
+  assert.equal(run.stderr, '1 entries failed: invalid id\n');
+
+  // Nor a version, or a broken file, quoted in the reason it stops.
+  const other = await setup(t, { ...exportObj, v: '\u001b[2J' });
+  const broken = await setup(t, exportObj);
+  writeFileSync(broken.exportPath, '\u001b[2J');
+  for (const path of [other.exportPath, broken.exportPath]) {
+    const stopped = runCli([path, outDir + '-none'], privateJwk);
+    assert.equal(stopped.status, 1);
+    assert.match(stopped.stderr, /^cannot recover: [\x20-\x7e]+\n$/);
+  }
+});
+
 // On 2026-12-12 (Kolkata): an entry with text and two photos, then one with
 // a photo and no text.
 const PHOTO_DAY = '2026-12-12.md';

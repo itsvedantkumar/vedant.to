@@ -7,11 +7,14 @@
 // the labels stamped from it and raises the `vd` cookie, never lowers it.
 import { afterEach, beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { setImmediate as turn } from 'node:timers/promises';
 import { stub } from '@/tests/alias-hook.mjs';
+import { afterTasks } from '@/tests/fakes/next-server';
 import { setRedis } from '@/tests/fakes/redis';
 import { VisitorRedis } from '@/tests/helpers/fake-visitor-redis';
 import type { Network } from '@/lib/visitors/network';
 
+stub('next/server', '@/tests/fakes/next-server');
 stub('@/lib/redis', '@/tests/fakes/redis');
 
 const SECRET = 'seen-route-test-secret-at-least-32-chars';
@@ -22,6 +25,7 @@ process.env.KEYSTATIC_SESSION_SECRET = SECRET;
 const { POST } = await import('@/app/api/seen/route');
 const { NextRequest } = await import('next/server');
 const { signOwnerMark, signSession } = await import('@/lib/auth/session');
+const { LABEL_WAIT_MS } = await import('@/lib/visitors/stamp');
 const { ADMIN_HOST, DIARY_HOST, SITE_HOST } = await import('@/lib/constants');
 
 const TOKEN = 'phc_seen_route_test_token';
@@ -336,9 +340,11 @@ test('only a signed owner mark makes a report yours', async (t) => {
 
 test('behind a VPN, a WebRTC address it names decides the network', async (t) => {
   const sent = capturing(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   redis.store.set(`visitors:net2:${IP}`, VPN);
   redis.store.set('visitors:net2:1.1.1.70', HOME);
-  await report({ did: 's', ips: ['192.168.1.2', '1.1.1.70'] });
+  const answer = report({ did: 's', ips: ['192.168.1.2', '1.1.1.70'] });
+  await turns();
   const [{ properties }] = sent;
   assert.equal(properties.webrtc_ips, '192.168.1.2,1.1.1.70');
   assert.deepEqual(properties.$set, {
@@ -353,4 +359,55 @@ test('behind a VPN, a WebRTC address it names decides the network', async (t) =>
     real_ip: '1.1.1.70',
     scripted: true,
   });
+  t.mock.timers.tick(LABEL_WAIT_MS);
+  assert.match(didCookie(await answer) ?? '', /^vd=s;/);
+});
+
+/** Lets every promise already able to settle do so; no timer runs. */
+async function turns(): Promise<void> {
+  for (let i = 0; i < 50; i++) await turn();
+}
+
+test('the answer to claimed addresses takes the same time whatever is known of them', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(console, 'error', () => {});
+  // PostHog answers at once; the address lookup never does.
+  t.mock.method(globalThis, 'fetch', (url: string) =>
+    String(url).includes('posthog')
+      ? Promise.resolve(Response.json({ status: 'Ok' }))
+      : new Promise(() => {})
+  );
+  redis.store.set(`visitors:net2:${IP}`, VPN);
+  redis.store.set('visitors:net2:1.1.1.70', HOME);
+  for (const [name, address] of [
+    ['known', '1.1.1.70'],
+    ['unknown', '1.1.1.71'],
+  ]) {
+    afterTasks.length = 0;
+    let answered = false;
+    const answer = report({ ips: [address] }).then((res) => {
+      answered = true;
+      return res;
+    });
+    await turns();
+    assert.equal(answered, false, `${name}: answered early`);
+    t.mock.timers.tick(LABEL_WAIT_MS - 1);
+    await turns();
+    assert.equal(answered, false, `${name}: answered before the fixed time`);
+    t.mock.timers.tick(1);
+    await turns();
+    assert.equal(answered, true, `${name}: answered late`);
+    assert.equal((await answer).status, 204);
+    // The platform keeps the function alive for the write, answered or not.
+    assert.equal(afterTasks.length, 1, name);
+  }
+});
+
+test('a report that costs no lookup of a claim is answered once it is written', async (t) => {
+  const sent = capturing(t);
+  // A home line: its claims are never looked up. The platform's own address is no claim.
+  await report({ ips: ['1.1.1.70'] });
+  redis.store.set(`visitors:net2:${IP}`, VPN);
+  await report({ ips: [IP] });
+  assert.equal(sent.length, 2);
 });

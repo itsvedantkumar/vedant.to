@@ -198,7 +198,9 @@ visitor id is the not-found page.
   with a valid `vid` cookie and a browser user agent, under the page view's 120-an-hour cap
   per address. It names no visitor: it labels only its own cookie's person. Claimed
   addresses are looked up only behind a VPN or data centre, two a report; uncached ones at
-  most 6 a day per sender (as below) and 100 a day in all.
+  most 6 a day per sender (as below) and 100 a day in all. A report whose claims are looked up
+  is answered a fixed 5 seconds later (`LABEL_WAIT_MS`), whatever the lookup took; the page
+  script sends its next report only then, so reports stay in order.
 - **Network lookups:** proxycheck.io, cached in Redis 30 days (`visitors:net2:<ip>`, an IPv6
   address by its /64) with the place and point it reports. Only public, well-formed addresses are
   sent. At most 600 a UTC day (a

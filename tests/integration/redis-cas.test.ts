@@ -20,7 +20,6 @@ import {
   type LocalUpstash,
 } from '@/tests/helpers/upstash-bridge';
 
-const isSet = (c: string[], key: string) => c[0].toLowerCase() === 'set' && c[1] === key;
 /** A script run on `key` first: EVAL script numkeys key …. */
 const isEval = (c: string[], key: string) =>
   c[0].toLowerCase() === 'eval' && c[3] === key;
@@ -77,20 +76,20 @@ describe(
 
     describe('removeCredential', () => {
       test('an id not in the set is missing, and nothing changes', async () => {
-        await store.saveCredential(credential('a'));
+        await store.saveCredential(credential('a'), null);
         assert.equal(await store.removeCredential('z', true), 'missing');
         assert.equal(await store.countCredentials(), 1);
       });
 
       test('the last credential is refused without allowLast, and kept whole', async () => {
-        await store.saveCredential(credential('a'));
+        await store.saveCredential(credential('a'), null);
         assert.equal(await store.removeCredential('a', false), 'last');
         assert.equal(await store.countCredentials(), 1);
         assert.equal((await store.getCredential('a'))?.publicKey, 'pk-a');
       });
 
       test('the last credential goes with allowLast, with every key it owns', async () => {
-        await store.saveCredential(credential('a'));
+        await store.saveCredential(credential('a'), null);
         await store.suspendCredential('a');
         assert.equal(await store.removeCredential('a', true), 'removed');
         assert.equal(await store.countCredentials(), 0);
@@ -98,8 +97,8 @@ describe(
       });
 
       test('one of several goes without allowLast; the others stay', async () => {
-        await store.saveCredential(credential('a'));
-        await store.saveCredential(credential('b'));
+        await store.saveCredential(credential('a'), null);
+        await store.saveCredential(credential('b'), null);
         await store.suspendCredential('a');
         assert.equal(await store.removeCredential('a', false), 'removed');
         assert.deepEqual(await raw.send(['SMEMBERS', 'ks:wa:creds']), ['b']);
@@ -111,7 +110,7 @@ describe(
         // Enrollment treats an empty set as "no passkeys yet" and opens the
         // bootstrap path, so a reader must never see 0 while the last
         // credential is merely being refused.
-        await store.saveCredential(credential('a'));
+        await store.saveCredential(credential('a'), null);
         const removals: Promise<string>[] = [];
         const reads: Promise<number>[] = [];
         for (let i = 0; i < 200; i++) {
@@ -128,13 +127,13 @@ describe(
       test('a removal bumps the session epoch in the same script; a refusal does not', async () => {
         // Removing a passkey revokes every session. Done inside the script, a
         // removal can never land without its revocation.
-        await store.saveCredential(credential('a'));
+        await store.saveCredential(credential('a'), null);
         assert.equal(await store.getSessionEpoch(), 0);
         assert.equal(await store.removeCredential('z', false), 'missing');
         assert.equal(await store.removeCredential('a', false), 'last');
         assert.equal(await store.getSessionEpoch(), 0);
 
-        await store.saveCredential(credential('b'));
+        await store.saveCredential(credential('b'), null);
         assert.equal(await store.removeCredential('a', false), 'removed');
         assert.equal(await store.getSessionEpoch(), 1);
         assert.equal(await store.removeCredential('b', true), 'removed');
@@ -196,7 +195,7 @@ describe(
     test('a suspension survives a metadata write that read the record before it', async () => {
       // The verify route's success path reads the credential, then writes
       // lastUsedAt; a concurrent clone check can suspend in between.
-      await store.saveCredential(credential('a'));
+      await store.saveCredential(credential('a'), null);
       const held = Promise.withResolvers<void>();
       const released = Promise.withResolvers<void>();
       bridge.state.gate = async (commands) => {
@@ -218,8 +217,8 @@ describe(
     });
 
     test('a metadata write that read a passkey before its removal writes nothing', async () => {
-      await store.saveCredential(credential('a'));
-      await store.saveCredential(credential('b'));
+      await store.saveCredential(credential('a'), null);
+      await store.saveCredential(credential('b'), null);
       const held = Promise.withResolvers<void>();
       const released = Promise.withResolvers<void>();
       bridge.state.gate = async (commands) => {
@@ -239,7 +238,7 @@ describe(
     });
 
     test('a metadata write keeps the shape of the record', async () => {
-      await store.saveCredential(credential('a'));
+      await store.saveCredential(credential('a'), null);
       assert.equal(await store.updateCredential('a', { backedUp: true }), true);
       assert.deepEqual(await store.getCredential('a'), {
         ...credential('a'),
@@ -248,28 +247,40 @@ describe(
     });
 
     test('a suspension bumps the session epoch', async () => {
-      await store.saveCredential(credential('a'));
+      await store.saveCredential(credential('a'), null);
       await store.suspendCredential('a');
       assert.equal(await store.getSessionEpoch(), 1);
       assert.equal((await store.getCredential('a'))?.suspended, true);
     });
 
     describe('saveCredential', () => {
+      test('a session’s save needs its own epoch and a passkey already there', async () => {
+        // Refused in the script itself, so nothing can land in between.
+        assert.equal(await store.saveCredential(credential('a'), 0), 'first');
+        assert.equal(await store.saveCredential(credential('a'), null), 'saved');
+        assert.equal(await store.saveCredential(credential('b'), 0), 'saved');
+        await store.revokeSessions();
+        assert.equal(await store.saveCredential(credential('c'), 0), 'revoked');
+        assert.equal(await raw.send(['EXISTS', ...keysOf('c')]), 0);
+        assert.equal(await store.countCredentials(), 2);
+        assert.equal(await store.saveCredential(credential('c'), 1), 'saved');
+        // The enroll token is bound to no session.
+        assert.equal(await store.saveCredential(credential('d'), null), 'saved');
+      });
+
       test('writes the record, counter and index, and clears an old suspension', async () => {
         await raw.send(['SET', 'ks:wa:susp:a', 'true']);
-        await store.saveCredential({ ...credential('a'), counter: 7 });
+        await store.saveCredential({ ...credential('a'), counter: 7 }, null);
         assert.equal(await raw.send(['SISMEMBER', 'ks:wa:creds', 'a']), 1);
         assert.equal(await raw.send(['GET', 'ks:wa:ctr:a']), '7');
         assert.equal(await raw.send(['EXISTS', 'ks:wa:susp:a']), 0);
         assert.equal((await store.getCredential('a'))?.suspended, undefined);
       });
 
-      test('a failure part-way leaves no record that the index does not list', async () => {
-        // verify trusts the record alone, so a record outside the index is a
-        // login credential the UI cannot show, count or delete.
+      test('a save that fails leaves no record that the index does not list', async () => {
         bridge.state.gate = async (commands) =>
-          commands.some((c) => isSet(c, 'ks:wa:ctr:a')) ? 'fail' : undefined;
-        await assert.rejects(store.saveCredential(credential('a')));
+          commands.some((c) => isEval(c, 'ks:wa:cred:a')) ? 'fail' : undefined;
+        await assert.rejects(store.saveCredential(credential('a'), null));
         assert.equal(await raw.send(['EXISTS', 'ks:wa:cred:a']), 0);
         assert.equal(await raw.send(['SISMEMBER', 'ks:wa:creds', 'a']), 0);
       });

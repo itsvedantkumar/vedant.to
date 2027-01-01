@@ -69,6 +69,9 @@ import {
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
+/** Entry ids: 16 base64url characters. The export may hold anything else. */
+const ID = /^[A-Za-z0-9_-]{16}$/;
+
 const USAGE =
   'usage: node scripts/diary-recover.mjs <export.json> <out-dir> [--tz <zone>] [--photos <dir of photo, audio and video objects>]';
 
@@ -124,7 +127,8 @@ const KINDS = {
  *   failedVideos: string[],
  * }>}
  *   one page per day, oldest first, each the whole file's text; `entries`
- *   counts the entries opened, `failed` names the ids that would not open;
+ *   counts the entries opened, `failed` names the ids that would not open
+ *   (`invalid id` for one that has not the format of an id);
  *   `photos` counts the photos written, `missingPhotos` those with no object,
  *   `failedPhotos` names those whose object would not open; `audio`,
  *   `missingAudio` and `failedAudio` say the same of the audio files, and
@@ -221,7 +225,8 @@ export async function recoverDiary(exportObj, privateJwk, tz, store) {
       days.set(day, [...(days.get(day) ?? []), section]);
       entries++;
     } catch {
-      failed.push(String(entry.id));
+      const id = String(entry.id);
+      failed.push(ID.test(id) ? id : 'invalid id');
     }
   }
   const pages = [...days.keys()].sort().map((day) => ({
@@ -340,7 +345,9 @@ async function main(args) {
           }
     );
   } catch (err) {
-    console.error(`cannot recover: ${err instanceof Error ? err.message : String(err)}`);
+    // The message may quote the export: only printable characters reach the terminal.
+    const why = err instanceof Error ? err.message : String(err);
+    console.error(`cannot recover: ${why.replace(/[^\x20-\x7e]/g, '?')}`);
     return 1;
   }
 

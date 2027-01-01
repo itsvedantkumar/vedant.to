@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { clearOwnerCookie } from '@/lib/analytics';
+import { clearGitHubCookies } from '@/lib/auth/keystatic-github';
 import { clearSessionCookie } from '@/lib/auth/session';
 import { checkOrigin, jsonError, requireAdmin } from '@/lib/auth/guard';
 import { isProduction } from '@/lib/env';
@@ -9,12 +10,12 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 /**
- * The browser's session cookie and owner mark are cleared whatever happens to
- * the server-side revocation: a signed-out browser is no longer "you".
+ * The owner mark and the editor's GitHub sign-in are cleared whatever happens
+ * to the server-side revocation: this browser is no longer "you".
  */
 function cleared(res: NextResponse): NextResponse {
-  res.headers.append('Set-Cookie', clearSessionCookie());
   res.headers.append('Set-Cookie', clearOwnerCookie());
+  for (const cookie of clearGitHubCookies()) res.headers.append('Set-Cookie', cookie);
   res.headers.set('Cache-Control', 'no-store');
   return res;
 }
@@ -23,7 +24,8 @@ function cleared(res: NextResponse): NextResponse {
  * Clears the cookies and bumps the session epoch, which revokes every session,
  * including a copy of this cookie held elsewhere. Only a current session
  * revokes: anyone can send an Origin header, and logout must not be a way to
- * end the owner's session without holding it.
+ * end the owner's session without holding it. When the revocation fails, the
+ * session cookie stays: the retry needs it to revoke.
  */
 export async function POST(req: NextRequest): Promise<NextResponse> {
   if (!checkOrigin(req)) return jsonError(403, 'bad origin');
@@ -41,5 +43,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     }
   }
 
-  return cleared(NextResponse.json({ ok: true }));
+  return cleared(
+    NextResponse.json({ ok: true }, { headers: { 'Set-Cookie': clearSessionCookie() } })
+  );
 }

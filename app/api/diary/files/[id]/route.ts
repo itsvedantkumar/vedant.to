@@ -37,6 +37,8 @@ const REFUSED = {
   exists: [409, 'exists'],
   full: [409, 'no room'],
   budget: [429, 'daily storage budget used up'],
+  // Only for an agent's connection, which this route never names.
+  gone: [404, 'not found'],
   uninitialized: [409, 'not set up'],
   storage: [503, 'could not store the file'],
 } as const;

@@ -155,6 +155,26 @@ test('pull writes the newest export and every file of an entry, byte for byte, a
   assert.equal(mode(join(dest, 'photos')), 0o700);
 });
 
+test('an entry id that is none, in an export, is never printed', async (t) => {
+  const { put, storage } = await mirror();
+  const planted = '\u001b[2J';
+  const photos = [record(PHOTO, planted), record('Z'.repeat(16), planted)];
+  const entries = [{ id: planted, v: 1, iv: 'i', ct: 'c', a: 1 }];
+  await put(
+    'backups/diary-2026-12-13.json',
+    JSON.stringify({ ...JSON.parse(NEWEST), entries, photos })
+  );
+  const out = quiet(t);
+  const dir = tempDir(t);
+  assert.equal(await main([join(dir, 'all')], () => storage, '2026-12-13'), 1);
+  assert.equal(
+    await main([join(dir, 'one'), '--entry', E1], () => storage, '2026-12-13'),
+    2
+  );
+  assert.ok(out.length > 2);
+  for (const line of out) assert.match(line, /^[\x20-\x7e]+$/);
+});
+
 test('pull --date takes that night export and its files', async (t) => {
   const { storage } = await mirror();
   const dest = join(tempDir(t), 'b2');
