@@ -46,7 +46,7 @@
     "@keystatic/core": "^0.6.10",
     "@keystatic/next": "^5.0.5",
     "@simplewebauthn/browser": "^13.3.0",
-    "@simplewebauthn/server": "^13.3.3",
+    "@simplewebauthn/server": "^14.2.1",
     "@upstash/ratelimit": "^2.0.8",
     "@upstash/redis": "^1.38.3",
     "next": "^16.4.6",
